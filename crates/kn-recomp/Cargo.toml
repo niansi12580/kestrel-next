@@ -1,0 +1,22 @@
+[package]
+name = "kn-recomp"
+description = "Surgical pure-CPU and SIMD Rust recompilation of hot Xbox title functions (alloc, lod, lookup, spatial, sync, clear_slots)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true
