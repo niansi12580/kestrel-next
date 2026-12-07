@@ -296,7 +296,7 @@
     "setting.water_surface_wave_sim_quality.label": "Simulation des vagues",
     "setting.water_tessellation_quality.about": "Tessellation de l'eau.",
     "setting.water_tessellation_quality.label": "Tessellation de l'eau",
-    "setting.wave_mode.about": "Largeur d'onde SIMD des shaders : Auto choisit Wave32 sur NVIDIA et AMD RDNA 3/4 (RX 7000/9000) et Wave64 sur RDNA 2 (RX 6000). Actif au prochain démarrage.",
+    "setting.wave_mode.about": "Largeur d'onde SIMD des shaders : Auto choisit Wave32/64 hybride natif sur AMD RDNA 3/4 (RX 7000/9000), Wave64 sur RDNA 2 (RX 6000) et Wave32 sur NVIDIA. Actif au prochain démarrage.",
     "setting.wave_mode.label": "Largeur Wave shader",
     "setting.weapon_max_texture_quality.about": "Qualité maximale des textures des armes.",
     "setting.weapon_max_texture_quality.label": "Textures armes",

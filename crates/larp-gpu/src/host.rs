@@ -2331,10 +2331,11 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
-        // Wave lane selection: NVIDIA (32) and AMD RDNA 3 / RDNA 4 (native SIMD32 + VOPD)
-        // default to Wave32 (`other-wave32` / `amd-wave32` pre-verified manifest profiles),
-        // while AMD RDNA 2 / older keep Wave64 (`rdna2-wave64` / `amd-wave64`), unless
-        // overridden via `LARP_HOST_MAX_WAVE` or `settings.ini` `wave_mode`.
+        // Wave lane selection: NVIDIA (`max == 32`) runs Wave32 (`other-wave32`), while AMD RDNA 3 /
+        // RDNA 4 (`32..=64`) defaults to `64` (hybrid native `Wave32/64`: PS/VS & Wave32-CS run in
+        // native RDNA 3/4 Wave32 dual-issue while console Wave64 tiled shadow/hair compute runs in
+        // bit-exact hardware Wave64) and RDNA 2 runs `rdna2-wave64`, unless overridden via
+        // `LARP_HOST_MAX_WAVE` or `settings.ini` `wave_mode`.
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
@@ -2352,8 +2353,14 @@ fn create() -> windows::core::Result<Host> {
                 generation,
                 requested,
             );
+            let dual_native = is_amd
+                && matches!(generation, Some(crate::amdgen::AmdGen::Rdna3 | crate::amdgen::AmdGen::Rdna4))
+                && o1.WaveLaneCountMin <= 32
+                && max == 64;
+            DUAL_WAVE_NATIVE.store(dual_native, Ordering::Relaxed);
             tracing::info!(
                 lanes = max,
+                dual_wave_native = dual_native,
                 requested = ?requested,
                 generation = generation.map_or("other", crate::amdgen::AmdGen::name),
                 "host device: shaders translated for waves of this many lanes"
@@ -16189,6 +16196,9 @@ pub fn borderless_status() -> String {
 
 /// Requested shader wave width from `settings.ini` (`0` = auto, `32` = Wave32, `64` = Wave64).
 static WAVE_MODE_ASKED: AtomicU32 = AtomicU32::new(0);
+/// True on AMD RDNA 3 / RDNA 4 when running hybrid native `Wave32/64` (`max_wave == 64` with
+/// native `Wave32` PS/VS/Wave32-CS + native `Wave64` console-Wave64 CS).
+static DUAL_WAVE_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn parse_wave_request(raw: &str) -> Option<u32> {
     let s = raw.trim();
@@ -16209,9 +16219,24 @@ pub fn ask_wave_mode(lanes: Option<u32>) {
     WAVE_MODE_ASKED.store(lanes.unwrap_or(0), Ordering::Relaxed);
 }
 
+/// Short HUD badge for the active shader wave execution mode (`Wave32/64`, `Wave32`, or `Wave64`).
+pub(crate) fn wave_badge() -> &'static str {
+    if DUAL_WAVE_NATIVE.load(Ordering::Relaxed) {
+        "Wave32/64"
+    } else if larp_shader::emit::host_max_wave() == 32 {
+        "Wave32"
+    } else {
+        "Wave64"
+    }
+}
+
 /// The menu's status line for the shader wave width option.
 pub fn wave_mode_status() -> String {
-    format!("Active this run: Wave{}.", larp_shader::emit::host_max_wave())
+    if DUAL_WAVE_NATIVE.load(Ordering::Relaxed) {
+        "Active this run: Wave32/64 (hybrid native).".to_owned()
+    } else {
+        format!("Active this run: Wave{}.", larp_shader::emit::host_max_wave())
+    }
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.

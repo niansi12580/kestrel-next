@@ -296,7 +296,7 @@
     "setting.water_surface_wave_sim_quality.label": "水面波浪模拟",
     "setting.water_tessellation_quality.about": "水面曲面细分。",
     "setting.water_tessellation_quality.label": "水面曲面细分",
-    "setting.wave_mode.about": "着色器编译目标 SIMD 波宽：自动模式在 NVIDIA 与 AMD RDNA 3 / RDNA 4（RX 7000 / RX 9000）上启用原生 Wave32 双发射加速，在 RDNA 2（RX 6000）上保持 Wave64。下次启动生效。",
+    "setting.wave_mode.about": "着色器编译目标 SIMD 波宽：自动模式在 AMD RDNA 3 / RDNA 4（RX 7000 / RX 9000）上启用原生 Wave32/64 混合直跑（像素/顶点跑原生 Wave32 双发射，主机 Wave64 分块阴影与毛发计算跑硬件原生 Wave64 零光块），在 RDNA 2 上保持 Wave64，在 NVIDIA 上运行 Wave32。下次启动生效。",
     "setting.wave_mode.label": "着色器 Wave 模式",
     "setting.weapon_max_texture_quality.about": "武器最高纹理品质。",
     "setting.weapon_max_texture_quality.label": "武器纹理上限",

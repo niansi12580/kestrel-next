@@ -296,7 +296,7 @@
     "setting.water_surface_wave_sim_quality.label": "Dalga simülasyonu",
     "setting.water_tessellation_quality.about": "Su mozaiklemesi.",
     "setting.water_tessellation_quality.label": "Su mozaiklemesi",
-    "setting.wave_mode.about": "Gölgelendirici SIMD dalga genişliği: Otomatik mod NVIDIA ve AMD RDNA 3/4 (RX 7000/9000) üzerinde Wave32, RDNA 2 üzerinde Wave64 seçer. Sonraki başlatmada etkinleşir.",
+    "setting.wave_mode.about": "Gölgelendirici SIMD dalga genişliği: Otomatik mod AMD RDNA 3/4 (RX 7000/9000) üzerinde hibrit Wave32/64, RDNA 2 üzerinde Wave64 ve NVIDIA üzerinde Wave32 seçer. Sonraki başlatmada etkinleşir.",
     "setting.wave_mode.label": "Gölgelendirici Wave modu",
     "setting.weapon_max_texture_quality.about": "Silahların en yüksek doku kalitesi.",
     "setting.weapon_max_texture_quality.label": "Silah doku sınırı",

@@ -296,7 +296,7 @@
     "setting.water_surface_wave_sim_quality.label": "Water wave simulation",
     "setting.water_tessellation_quality.about": "Tessellation of water.",
     "setting.water_tessellation_quality.label": "Water tessellation",
-    "setting.wave_mode.about": "SIMD wave lane width shaders are translated for: auto selects native Wave32 on NVIDIA and AMD RDNA 3 / RDNA 4 (RX 7000 / RX 9000) and Wave64 on RDNA 2 (RX 6000). Takes effect at the next start.",
+    "setting.wave_mode.about": "SIMD wave lane width shaders are translated for: auto runs hybrid native Wave32/64 on AMD RDNA 3 / RDNA 4 (RX 7000 / RX 9000: PS/VS in native Wave32, console Wave64 shadow/hair compute in hardware Wave64), Wave64 on RDNA 2 (RX 6000), and Wave32 on NVIDIA. Takes effect at the next start.",
     "setting.wave_mode.label": "Shader wave width",
     "setting.weapon_max_texture_quality.about": "Highest texture quality of weapons.",
     "setting.weapon_max_texture_quality.label": "Weapon texture limit",

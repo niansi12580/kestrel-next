@@ -462,7 +462,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "wave_mode",
         page: Page::Picture,
         label: "Shader wave width",
-        about: "SIMD wave lane width shaders are translated for: auto picks native Wave32 on NVIDIA and AMD RDNA 3 / RDNA 4 (RX 7000 / RX 9000) and Wave64 on RDNA 2 (RX 6000). Takes effect at the next start.",
+        about: "SIMD wave lane width shaders are translated for: auto runs hybrid native Wave32/64 on AMD RDNA 3 / RDNA 4 (RX 7000 / RX 9000: PS/VS & Wave32 compute in native Wave32, console Wave64 shadow/hair compute in bit-exact hardware Wave64), Wave64 on RDNA 2 (RX 6000), and Wave32 on NVIDIA. Takes effect at the next start.",
         target: Target::WaveMode,
         choices: &[
             c("auto", 0.0),
