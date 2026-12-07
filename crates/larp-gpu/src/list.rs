@@ -93,6 +93,73 @@ struct Allocator {
     kind: u32,
 }
 
+/// Ultra-low-overhead exclusive cell for per-CommandList state and uploads.
+/// D3D12 command lists are recorded by a single thread at a time; this avoids
+/// Win32 `SRWLOCK` / `std::sync::Mutex` overhead across 100,000+ calls/frame
+/// while preserving full memory safety via an L1-cached `AtomicBool` guard.
+struct ExclusiveCell<T> {
+    busy: std::sync::atomic::AtomicBool,
+    value: std::cell::UnsafeCell<T>,
+}
+
+// SAFETY: Exclusive access is serialized by `busy` with Acquire/Release ordering.
+unsafe impl<T: Send> Send for ExclusiveCell<T> {}
+unsafe impl<T: Send> Sync for ExclusiveCell<T> {}
+
+impl<T: Default> Default for ExclusiveCell<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+struct ExclusiveGuard<'a, T> {
+    cell: &'a ExclusiveCell<T>,
+}
+
+impl<T> ExclusiveCell<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            busy: std::sync::atomic::AtomicBool::new(false),
+            value: std::cell::UnsafeCell::new(value),
+        }
+    }
+
+    #[inline(always)]
+    fn lock(&self) -> ExclusiveGuard<'_, T> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.busy.swap(true, Acquire) {
+            while self.busy.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+                std::hint::spin_loop();
+            }
+        }
+        ExclusiveGuard { cell: self }
+    }
+}
+
+impl<T> std::ops::Deref for ExclusiveGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: `busy` is exclusively held by this guard.
+        unsafe { &*self.cell.value.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for ExclusiveGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `busy` is exclusively held by this guard.
+        unsafe { &mut *self.cell.value.get() }
+    }
+}
+
+impl<T> Drop for ExclusiveGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.cell.busy.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The layout the title's inlined code reads.
 #[repr(C)]
 struct List {
@@ -114,9 +181,9 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: ExclusiveCell<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: ExclusiveCell<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -144,13 +211,14 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
+#[inline(always)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    f(list, &mut state.lock());
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -166,7 +234,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -229,7 +297,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.lock();
     Some(f(host, &mut state))
 }
 
@@ -470,10 +538,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
     }
 }
@@ -573,10 +638,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
     }
     write(WRITE_ENDED);
@@ -650,9 +712,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut *list.uploads.lock());
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -744,9 +806,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = std::mem::take(&mut *list.uploads.lock());
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -858,7 +920,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            ExclusiveCell::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -907,7 +969,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    uploads.lock().clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -2009,7 +2071,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads.lock().push(block);
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }

@@ -75,6 +75,36 @@ pub(crate) fn driver_version(umd: i64) -> String {
     format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
 }
 
+/// Selects the shader translation wave lane width for a D3D12 device supporting
+/// `[min_wave, max_wave]`, given optional explicit request (`LARP_HOST_MAX_WAVE` / `settings.ini`
+/// `wave_mode`, where `Some(32)` or `Some(64)` requests a width and `None` / `Some(0)` selects
+/// automatically) and detected AMD generation (`None` on NVIDIA / Intel / unknown AMD IDs).
+///
+/// - NVIDIA / Intel (`max_wave == 32`): always `32` (`other-wave32` manifest profile).
+/// - AMD RDNA 3 (RX 7000) & RDNA 4 (RX 9000): native dual-issue SIMD32 / VOPD architectures;
+///   defaults to `32` (`amd-wave32` verified manifest profile) when `min_wave <= 32 <= max_wave`.
+/// - AMD RDNA 2 (RX 6000), RDNA 1, or unknown AMD IDs: defaults to `max_wave` (`64`, matching
+///   `rdna2-wave64` / `amd-wave64` verified manifest profiles).
+pub(crate) fn preferred_wave_lanes(
+    min_wave: u32,
+    max_wave: u32,
+    is_amd: bool,
+    generation: Option<AmdGen>,
+    requested: Option<u32>,
+) -> u32 {
+    let valid = |n: u32| n >= min_wave && n <= max_wave && n.is_power_of_two();
+    if let Some(req) = requested.filter(|&n| n > 0 && valid(n)) {
+        return req;
+    }
+    if is_amd
+        && matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna4))
+        && valid(32)
+    {
+        return 32;
+    }
+    max_wave
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +161,24 @@ mod tests {
         assert_eq!(driver_version(v(32, 0, 32029, 2010)), "32.0.32029.2010");
         assert_eq!(driver_version(v(32, 0, 23033, 1002)), "32.0.23033.1002");
         assert_eq!(driver_version(v(32, 0, 21045, 29003)), "32.0.21045.29003");
+    }
+
+    #[test]
+    fn preferred_wave_lanes_selects_wave32_on_nvidia_rdna3_rdna4_and_wave64_on_rdna2() {
+        // NVIDIA RTX (32..=32): always Wave32, ignores unsupported Wave64 override.
+        assert_eq!(preferred_wave_lanes(32, 32, false, None, None), 32);
+        assert_eq!(preferred_wave_lanes(32, 32, false, None, Some(64)), 32);
+
+        // AMD RDNA 3 (RX 7000) & RDNA 4 (RX 9000) (32..=64): auto selects Wave32, honors Wave64 override.
+        assert_eq!(preferred_wave_lanes(32, 64, true, Some(AmdGen::Rdna3), None), 32);
+        assert_eq!(preferred_wave_lanes(32, 64, true, Some(AmdGen::Rdna3), Some(0)), 32);
+        assert_eq!(preferred_wave_lanes(32, 64, true, Some(AmdGen::Rdna4), None), 32);
+        assert_eq!(preferred_wave_lanes(32, 64, true, Some(AmdGen::Rdna3), Some(64)), 64);
+
+        // AMD RDNA 2 (RX 6000) & unknown AMD IDs: auto keeps Wave64 (`rdna2-wave64` / `amd-wave64`),
+        // honors explicit Wave32 override.
+        assert_eq!(preferred_wave_lanes(32, 64, true, Some(AmdGen::Rdna2), None), 64);
+        assert_eq!(preferred_wave_lanes(32, 64, true, None, None), 64);
+        assert_eq!(preferred_wave_lanes(32, 64, true, Some(AmdGen::Rdna2), Some(32)), 32);
     }
 }

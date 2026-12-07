@@ -1,22 +1,24 @@
 //! Standalone pure-CPU and SIMD surgical hot-function recompilation layer for
 //! Kestrel-Next.
 //!
-//! Replaces 15 zero-overlap hot CPU/SIMD functions in native Rust with zero
+//! Replaces 18 zero-overlap hot CPU/SIMD functions in native Rust with zero
 //! conflicts against `larp`'s `heapfeed`, `pieces`, `material_bind`,
 //! `descriptor_tables`, `stream_pager`, `copyback`, `mips`, or `subrender` hooks:
 //!
 //! - [`alloc`] (3 functions): `AllocLcmBump` (`+0x31e30`), `AlignDownRel`
 //!   (`+0x55b0c00`), `AlignUpRel` (`+0x55b0890`).
 //! - [`lod`] (2 functions): `ComputeLodScale` (`+0x5070530`),
-//!   `GetLodMultipliers` (`+0x1a7930`).
+//!   `GetLodMultipliers` (`+0x1a7930`) + Adaptive CPU Steady-FPS LOD Governor.
 //! - [`lookup`] (2 functions): `LookupShaderParamSet` (`+0x1d7580`),
 //!   `OpenHashLookupU32` (`+0x47dc0`).
 //! - [`spatial`] (2 functions): `SpatialRadiusCullAvx2` (`+0x54c03e0`),
 //!   `SpatialSegmentCullAvx2` (`+0x2987e60`) with runtime `AVX-512` → `AVX2+FMA`
 //!   → `Scalar` dispatch.
-//! - [`sync`] (5 functions): `CriticalSectionLock` (`+0x4b40`),
-//!   `MpmcPriorityPop` (`+0x4d9d9f0`), `MpmcDrainQueue` (`+0x4d9d900`),
-//!   `MarkStreamingBit` (`+0x4d9ed60`), `MarkStreamingBitRaw` (`+0x4d9edf0`).
+//! - [`sync`] (8 functions): `CriticalSectionLock` (`+0x4b40`),
+//!   `CriticalSectionLockFast` (`+0x19ba0`), `NodeSpinLock` (`+0x4f4b5f0`),
+//!   `NodeSpinTryLock` (`+0x4f4b630`), `MpmcPriorityPop` (`+0x4d9d9f0`),
+//!   `MpmcDrainQueue` (`+0x4d9d900`), `MarkStreamingBit` (`+0x4d9ed60`),
+//!   `MarkStreamingBitRaw` (`+0x4d9edf0`).
 //! - [`clear_slots`] (1 function): `ClearBoundDescriptorSlots` (`+0x4da9ec0`)
 //!   with runtime `AVX-512` → `AVX2` → `Scalar` zero-skipping scan.
 
@@ -190,7 +192,7 @@ impl Config {
             + (if self.lod { 2 } else { 0 })
             + (if self.lookup { 2 } else { 0 })
             + (if self.spatial { 2 } else { 0 })
-            + (if self.sync { 5 } else { 0 })
+            + (if self.sync { 8 } else { 0 })
             + (if self.clear { 1 } else { 0 })
     }
 
@@ -986,10 +988,10 @@ mod tests {
 
     #[test]
     fn config_default_and_env_override_parsing() {
-        // Default (`LARP_RECOMP` unset) enables all 6 pure-CPU/SIMD modules (15 functions).
+        // Default (`LARP_RECOMP` unset) enables all 6 pure-CPU/SIMD modules (18 functions).
         let def = Config::parse(None, None, None, None, None, None, None);
         assert_eq!(def, Config::all());
-        assert_eq!(def.enabled_target_count(), 15);
+        assert_eq!(def.enabled_target_count(), 18);
 
         // Master "0" / "off" disables all modules.
         assert_eq!(

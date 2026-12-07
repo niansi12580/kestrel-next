@@ -649,9 +649,14 @@ mod sampler {
                 rt_lat_tone,
             ));
 
-            // Host pipeline count, live compile badge, and session duration.
+            // Host pipeline count (with active shader wave width), live compile badge, and session duration.
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(larp_core::i18n::text("perf.pipelines"), fmt_count(made + loaded), Tone::Value));
+            let wave = larp_shader::emit::host_max_wave();
+            rows.push(line(
+                larp_core::i18n::text("perf.pipelines"),
+                format!("Wave{wave} · {}", fmt_count(made + loaded)),
+                Tone::Value,
+            ));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(

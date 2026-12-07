@@ -1134,12 +1134,142 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static TABLE_FILL_NULL_CBV: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn fast_table_fill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_FAST_TABLE_FILL")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    })
+}
+
+#[inline(always)]
+unsafe fn copy_desc_32b(dst: *mut u8, src: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128};
+        let lo = _mm_loadu_si128(src.cast());
+        let hi = _mm_loadu_si128(src.add(16).cast());
+        _mm_storeu_si128(dst.cast(), lo);
+        _mm_storeu_si128(dst.add(16).cast(), hi);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, 32);
+    }
+}
+
+/// Software-prefetched 256-bit fast path for `descriptor_table_fill` (`+0x4d9efd0`):
+/// hoists `srv`/`uav`/`cbv` counts, prefetches 2 slots ahead across the 75 KiB
+/// binding block arrays to hide L2/L3 pointer-chasing latency on multi-core CPUs,
+/// and falls back cleanly to `original` whenever any dirty/null-resolve edge case
+/// is encountered.
+#[inline(always)]
+unsafe fn try_fast_table_fill_gfx(block: u64, layout: u64, table: u64, null_cbv_slot: usize) -> bool {
+    if block < 0x1_3000 || layout == 0 || table == 0 || null_cbv_slot == 0 {
+        return false;
+    }
+    unsafe {
+        let lp = layout as *const u8;
+        if (*lp.add(10) | *lp.add(12)) != 0 {
+            return false;
+        }
+        let srv_n = *lp.add(11) as usize;
+        let uav_n = *lp.add(13) as usize;
+        let cbv_n = *lp.add(15) as usize;
+        let words = lp.add(24).cast::<u32>();
+        let bp = block as *const u8;
+        let tp = table as *mut u8;
+
+        // 1. SRVs: dirty u16 at `bp - 0xC580 + slot*2`, view* at `bp - 0x12740 + slot*8`, desc at `[view + 0x18]`.
+        let srv_dirty = bp.sub(0xC580).cast::<u16>();
+        let srv_views = bp.sub(0x1_2740).cast::<usize>();
+        for i in 0..srv_n {
+            #[cfg(target_arch = "x86_64")]
+            if i + 2 < srv_n {
+                let look = (words.add(i + 2).read_unaligned() & 0x7FF) as usize;
+                std::arch::x86_64::_mm_prefetch(
+                    srv_views.add(look).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+            let w = words.add(i).read_unaligned();
+            let slot = (w & 0x7FF) as usize;
+            if srv_dirty.add(slot).read_unaligned() != 0 {
+                return false;
+            }
+            let view = srv_views.add(slot).read_unaligned();
+            if view == 0 {
+                return false;
+            }
+            let src = *((view + 0x18) as *const *const u8);
+            let dst_off = ((w >> 11) & 0x7FE0) as usize;
+            copy_desc_32b(tp.add(dst_off), src);
+        }
+
+        // 2. UAVs: view* at `bp - 0xEDC0 + slot*8`, desc at `[view + 0x18]`.
+        let uav_words = words.add(srv_n);
+        let uav_views = bp.sub(0xEDC0).cast::<usize>();
+        for i in 0..uav_n {
+            #[cfg(target_arch = "x86_64")]
+            if i + 2 < uav_n {
+                let look = (uav_words.add(i + 2).read_unaligned() & 0x7FF) as usize;
+                std::arch::x86_64::_mm_prefetch(
+                    uav_views.add(look).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+            let w = uav_words.add(i).read_unaligned();
+            let slot = (w & 0x7FF) as usize;
+            let view = uav_views.add(slot).read_unaligned();
+            if view == 0 {
+                return false;
+            }
+            let src = *((view + 0x18) as *const *const u8);
+            let dst_off = ((w >> 11) & 0x7FE0) as usize;
+            copy_desc_32b(tp.add(dst_off), src);
+        }
+
+        // 3. CBVs: dirty u16 at `bp - 0xB6C0 + slot*2`, obj* at `bp - 0xD240 + slot*8`, desc* at `[obj + 0x38]` or `[null_cbv_slot]`.
+        let cbv_words = uav_words.add(uav_n);
+        let cbv_dirty = bp.sub(0xB6C0).cast::<u16>();
+        let cbv_objs = bp.sub(0xD240).cast::<usize>();
+        for i in 0..cbv_n {
+            let w = cbv_words.add(i).read_unaligned();
+            let slot = (w & 0x7FF) as usize;
+            if cbv_dirty.add(slot).read_unaligned() != 0 {
+                return false;
+            }
+            let obj = cbv_objs.add(slot).read_unaligned();
+            let desc_ptr_slot = if obj == 0 { null_cbv_slot } else { obj + 0x38 };
+            let src = *(desc_ptr_slot as *const *const u8);
+            if src.is_null() {
+                return false;
+            }
+            let dst_off = ((w >> 11) & 0x7FE0) as usize;
+            copy_desc_32b(tp.add(dst_off), src);
+        }
+    }
+    true
+}
 
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread
 /// (`larp_gpu::tablefill`).
 fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+    if N == 0 && fast_table_fill_enabled() {
+        let null_cbv = TABLE_FILL_NULL_CBV.load(Ordering::Relaxed);
+        // SAFETY: `null_cbv` is set only for verified retail `0x4d9efd0`; if any
+        // entry requires lazy resolution or null-SRV synthesis, falls back cleanly
+        // to `original` which overwrites the freshly allocated transient table.
+        if unsafe { try_fast_table_fill_gfx(block, layout, table, null_cbv) } {
+            larp_hle::tablefill::filled(table, layout);
+            return table;
+        }
+    }
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
@@ -1176,6 +1306,10 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
         tables.layout_at,
         tables.table_at,
     );
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex == RETAIL_BUILD && tables.fills[0].rva == 0x4D9_EFD0 {
+        TABLE_FILL_NULL_CBV.store(base + 0x75E_7598, Ordering::Relaxed);
+    }
     let fills = [
         ("descriptor_table_fill", table_filled_gfx as *const () as usize),
         ("cctx_descriptor_table_fill_impl", table_filled_compute as *const () as usize),

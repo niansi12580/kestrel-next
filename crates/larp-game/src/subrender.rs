@@ -186,9 +186,17 @@ pub struct Subrender {
     pub async_queue: AsyncQueue,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
-    /// is made; a context without one indexes with -1. The mask is a byte,
-    /// so the recording threads are eight at most.
+    /// is made; a context without one indexes with -1. The aligned 4-byte
+    /// word at `[mask]` (`0x75ddb7c..0x75ddb80`, cleared as a 32-bit dword at
+    /// shutdown `+0x24723af`) supports up to 14+ recording threads once the
+    /// alloc/free sites below are widened from 8-bit to 32-bit.
     pub context_slots: Site,
+    /// Inline lock-free `alloc_context_slot` (`+0x583645c..+0x5836482`, 38 B)
+    /// and `free_context_slot` (`+0x2483abf..+0x2483ac6`, 7 B): widened in
+    /// place from `byte` (`u8`) to `dword` (`u32`) when >8 recording threads
+    /// are active.
+    pub context_slot_alloc: Site,
+    pub context_slot_free: Site,
     /// A texture's state record has two pointers per queue slot, five of
     /// each (`first_use_rec` at +0, `worker_xrec` at +0x28): the six
     /// instructions that address them by the slot, in this order: in
@@ -246,6 +254,27 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
+    context_slot_alloc: Site {
+        rva: 0x583_645C,
+        old: &[
+            0x8A, 0x0D, 0x1A, 0x77, 0xDA, 0x01, // mov cl, byte ptr [mask]
+            0x89, 0xCA,                         // mov edx, ecx
+            0x41, 0x89, 0xC8,                   // mov r8d, ecx
+            0x89, 0xC8,                         // mov eax, ecx
+            0xF6, 0xDA,                         // neg dl
+            0x20, 0xCA,                         // and dl, cl
+            0x41, 0x28, 0xD0,                   // sub r8b, dl
+            0xF0, 0x44, 0x0F, 0xB0, 0x05, 0x03, 0x77, 0xDA, 0x01, // lock cmpxchg byte ptr [mask], r8b
+            0x38, 0xC1,                         // cmp cl, al
+            0x89, 0xC1,                         // mov ecx, eax
+            0x75, 0xE3,                         // jne retry
+            0x0F, 0xB6, 0xC2,                   // movzx eax, dl
+        ],
+    },
+    context_slot_free: Site {
+        rva: 0x248_3ABF,
+        old: &[0xF0, 0x08, 0x05, 0xB6, 0xA0, 0x15, 0x05], // lock or byte ptr [mask], al
+    },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
         Site { rva: 0x4DB_D7E0, old: &[0x4D, 0x89, 0x64, 0xFD, 0x00] },
@@ -321,11 +350,8 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     },
     flag_at: 0x1110,
     index_at: 0x1294,
-    // Far enough up that an added thread's element lies behind everything
-    // of the build's in the arrays that have rows or fields behind them
-    // (the dirty words' three rows of six; a phase object's viewports with
-    // its other fields after them), and five in a row because rows of five
-    // and of six lie back to back: two index bytes 5, 6, 7, 10, 12 or 14
-    // apart would share an element.
-    added: &[21, 22, 23, 24, 25],
+    // Two non-colliding runs `[21..=25]` and `[40..=43]` (9 added slots -> up
+    // to 14 recording threads, fitting the 4-bit waiter tag `(tid + 1) << 28`
+    // and avoiding every multi-row stride gap `{5, 6, 7, 10, 12, 14}`).
+    added: &[21, 22, 23, 24, 25, 40, 41, 42, 43],
 };

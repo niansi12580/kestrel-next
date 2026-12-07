@@ -131,7 +131,8 @@ impl std::hash::Hasher for FxHasher {
 }
 
 type FxMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
-type TrackCells = [std::sync::atomic::AtomicU64; 6];
+const TRACK_CELL_LEN: usize = 18;
+type TrackCells = [std::sync::atomic::AtomicU64; TRACK_CELL_LEN];
 
 #[repr(align(64))]
 struct TrackShard {
@@ -161,9 +162,9 @@ thread_local! {
 }
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
-/// (5 to 7).
+/// (5 to 13).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
+    let at = ((slot - BUILT) * 2 + kind).min(TRACK_CELL_LEN - 1);
     let tls_idx = (entry >> 5) & 3;
     let cached_ptr = TLS_TRACK.with(|tls| {
         let arr = tls.get();
@@ -191,7 +192,7 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
     let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(FxMap::default);
     let cells = *map.entry(entry).or_insert_with(|| {
-        let leaked = Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6]));
+        let leaked = Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; TRACK_CELL_LEN]));
         shard.count.fetch_add(1, Ordering::Release);
         leaked
     });
@@ -698,12 +699,21 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
 }
 
 /// `mov byte [rax + flag], 1` as the title has it, then the index byte:
-/// the thread's number (sil) for the build's five, an added one's from
-/// `added`, which are consecutive.
+/// the thread's number (sil) for the build's five, or an added one's from
+/// `added` (`[21..=25]` for threads 5..=9 and `[40..=43]` for threads 10..=13).
 fn index_store_stub(s: &Subrender) -> Vec<u8> {
     let mut stub = s.index_store.old.to_vec();
-    stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x04]); // cmp sil, 5; jb +4
-    stub.extend([0x40, 0x80, 0xC6, s.added[0] - BUILT as u8]); // add sil, first - 5
+    if s.added.len() > 5 {
+        let d1 = s.added[0] - BUILT as u8;
+        let d2 = s.added[5] - (BUILT as u8 + 5) - d1;
+        stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x0E]); // cmp sil, 5; jb +14
+        stub.extend([0x40, 0x80, 0xFE, BUILT as u8 + 5, 0x72, 0x04]); // cmp sil, 10; jb +4
+        stub.extend([0x40, 0x80, 0xC6, d2]); // add sil, d2 (14)
+        stub.extend([0x40, 0x80, 0xC6, d1]); // add sil, d1 (16)
+    } else {
+        stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x04]); // cmp sil, 5; jb +4
+        stub.extend([0x40, 0x80, 0xC6, s.added[0] - BUILT as u8]); // add sil, first - 5
+    }
     stub.extend([0x40, 0x88, 0xB0]); // mov [rax + index], sil
     stub.extend((s.index_at as u32).to_le_bytes());
     stub.push(0xC3);
@@ -711,20 +721,88 @@ fn index_store_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// `movzx r10d, byte [rax + index]` as the title has it, then the
-/// thread's number from an added thread's index byte.
+/// thread's number from an added thread's index byte (`[21..=25]` -> `5..=9`,
+/// `[40..=43]` -> `10..=13`).
 fn tag_stub(s: &Subrender) -> Vec<u8> {
     let mut stub = s.tag_index.old.to_vec();
-    stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x04]); // cmp r10b, first; jb +4
-    stub.extend([0x41, 0x83, 0xEA, s.added[0] - BUILT as u8]); // sub r10d, first - 5
+    if s.added.len() > 5 {
+        let d1 = s.added[0] - BUILT as u8;
+        let d2 = s.added[5] - (BUILT as u8 + 5) - d1;
+        stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x0E]); // cmp r10b, 21; jb +14
+        stub.extend([0x41, 0x80, 0xFA, s.added[5], 0x72, 0x04]); // cmp r10b, 40; jb +4
+        stub.extend([0x41, 0x83, 0xEA, d2]); // sub r10d, 14
+        stub.extend([0x41, 0x83, 0xEA, d1]); // sub r10d, 16
+    } else {
+        stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x04]); // cmp r10b, first; jb +4
+        stub.extend([0x41, 0x83, 0xEA, s.added[0] - BUILT as u8]); // sub r10d, first - 5
+    }
     stub.push(0xC3);
     stub
 }
 
+/// Widens the 38-byte inline `alloc_context_slot` CAS loop from `u8` to `u32`
+/// without changing instruction lengths or relative branch displacements.
+fn widened_slot_alloc(s: &Subrender) -> Vec<u8> {
+    let mut new = s.context_slot_alloc.old.to_vec();
+    debug_assert_eq!(new.len(), 38);
+    new[0] = 0x8B; // mov ecx, dword ptr [mask]
+    new[13] = 0xF7; // neg edx
+    new[15] = 0x21; // and edx, ecx
+    new[18] = 0x29; // sub r8d, edx
+    new[23] = 0xB1; // lock cmpxchg dword ptr [mask], r8d
+    new[29] = 0x39; // cmp ecx, eax
+    new[35..38].copy_from_slice(&[0x89, 0xD0, 0x90]); // mov eax, edx; nop
+    new
+}
+
+/// Widens the 7-byte `free_context_slot` atomic OR from `u8` to `u32`.
+fn widened_slot_free(s: &Subrender) -> Vec<u8> {
+    let mut new = s.context_slot_free.old.to_vec();
+    debug_assert_eq!(new.len(), 7);
+    new[1] = 0x09; // lock or dword ptr [mask], eax
+    new
+}
+
+/// Stub replacing `mov byte [mask], 0x1F` with a 32-bit dword store of
+/// `(1u32 << threads) - 1` while preserving all registers and `RFLAGS`.
+fn context_slots_dword_stub(base: usize, s: &Subrender, threads: usize) -> Vec<u8> {
+    let old = s.context_slots.old;
+    let disp = i32::from_le_bytes([old[2], old[3], old[4], old[5]]);
+    let mask_addr = (base + s.context_slots.rva + old.len()).wrapping_add_signed(disp as isize);
+    let mask_val = ((1u64 << threads) - 1) as u32;
+    let mut stub = Vec::with_capacity(19);
+    stub.push(0x50); // push rax
+    stub.extend([0x48, 0xB8]); // movabs rax, mask_addr
+    stub.extend((mask_addr as u64).to_le_bytes());
+    stub.extend([0xC7, 0x00]); // mov dword ptr [rax], mask_val
+    stub.extend(mask_val.to_le_bytes());
+    stub.push(0x58); // pop rax
+    stub.push(0xC3); // ret
+    stub
+}
+
+/// Picks the default parallel recording thread count from the host's logical
+/// processor count so 6C/8C CPUs are not oversubscribed while 12C–18C+ CPUs
+/// break past the old 8-thread wall automatically.
+fn default_recording_threads(most: usize, logical_cpus: usize) -> usize {
+    let target = if logical_cpus >= 32 {
+        12
+    } else if logical_cpus >= 24 {
+        10
+    } else {
+        8
+    };
+    target.min(most)
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for (`5`..=`most`, up to 14), else scaled to
+/// the host CPU ([`default_recording_threads`]).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
+        let picked = default_recording_threads(most, logical);
+        return (picked > BUILT).then_some(picked);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -746,8 +824,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
-    // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    // Up to 14 recording threads (4-bit waiter tag `(tid + 1) << 28` holds 1..=15;
+    // context slot mask widened from 8-bit to 32-bit when > 8).
+    let max_threads = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(14);
+    let Some(threads) = asked(max_threads) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -847,8 +927,11 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         unsafe { larp_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
             .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
     }
+    let highest = *s.added.iter().max().unwrap_or(&0);
+    let extra_viewport_bytes = u32::from(highest.saturating_sub(25)) * 0x730;
     for (site, size) in s.grown {
-        patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes()))?;
+        let grown_size = size + extra_viewport_bytes;
+        patch("an object's size", site.rva, site.old, &with_last(site, &grown_size.to_le_bytes()))?;
     }
     detour("the slot viewports' maker", s.slot_viewports.create, viewports_create as *const () as usize, &VIEWPORTS_CREATE)?;
     detour("the slot viewports' refresh", s.slot_viewports.refresh, viewports_refresh as *const () as usize, &VIEWPORTS_REFRESH)?;
@@ -890,9 +973,70 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     }
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    if threads > 8 {
+        patch("context slot alloc u32 widening", s.context_slot_alloc.rva, s.context_slot_alloc.old, &widened_slot_alloc(s))?;
+        patch("context slot free u32 widening", s.context_slot_free.rva, s.context_slot_free.old, &widened_slot_free(s))?;
+        unsafe {
+            larp_loader::call_stub(
+                base + s.context_slots.rva,
+                s.context_slots.old,
+                &context_slots_dword_stub(base, s, threads),
+            )
+        }
+        .map_err(|e| format!("the contexts' 32-bit slot mask at title+{:#x} not patched: {e}", s.context_slots.rva))?;
+    } else {
+        patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    }
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RETAIL_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn default_recording_threads_scales_with_logical_cpus() {
+        assert_eq!(default_recording_threads(14, 12), 8);
+        assert_eq!(default_recording_threads(14, 16), 8);
+        assert_eq!(default_recording_threads(14, 24), 10);
+        assert_eq!(default_recording_threads(14, 32), 12);
+        assert_eq!(default_recording_threads(14, 36), 12);
+    }
+
+    #[test]
+    fn two_run_index_and_tag_mapping_round_trips_all_14_threads() {
+        let s = larp_game::hooks::hooks(RETAIL_HASH)
+            .and_then(|h| h.subrender)
+            .expect("retail subrender table");
+        assert_eq!(s.added, &[21, 22, 23, 24, 25, 40, 41, 42, 43]);
+        let d1 = s.added[0] - BUILT as u8;
+        let d2 = s.added[5] - (BUILT as u8 + 5) - d1;
+        for tid in 0..(BUILT + s.added.len()) {
+            let mut idx = tid as u8;
+            if idx >= BUILT as u8 {
+                if idx >= BUILT as u8 + 5 {
+                    idx += d2;
+                }
+                idx += d1;
+            }
+            let expected_idx = if tid < BUILT { tid as u8 } else { s.added[tid - BUILT] };
+            assert_eq!(idx, expected_idx, "thread {tid} index mismatch");
+
+            let mut tag = u32::from(idx);
+            if idx >= s.added[0] {
+                if idx >= s.added[5] {
+                    tag -= u32::from(d2);
+                }
+                tag -= u32::from(d1);
+            }
+            assert_eq!(tag as usize, tid, "thread {tid} tag mismatch");
+        }
+        assert_eq!(widened_slot_alloc(s).len(), s.context_slot_alloc.old.len());
+        assert_eq!(widened_slot_free(s).len(), s.context_slot_free.old.len());
+    }
 }

@@ -54,6 +54,12 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Dynamic distant-LOD CPU frame-rate governor (`kn_recomp::lod`): 0 off,
+    /// or target native FPS (20, 25, 30, 45).
+    AdaptiveLod,
+    /// Shader translation wave lane width (`larp_gpu::ask_wave_mode`): 0 auto
+    /// (Wave32 on NVIDIA and AMD RDNA 3/4, Wave64 on RDNA 2), 32 Wave32, 64 Wave64.
+    WaveMode,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -85,6 +91,8 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::AdaptiveLod => Some("off"),
+            Target::WaveMode => Some("auto (Wave32 on NVIDIA / RDNA 3-4, Wave64 on RDNA 2)"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
@@ -106,6 +114,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::AdaptiveLod
+            | Target::WaveMode
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language => false,
@@ -402,6 +412,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "adaptive_lod",
+        page: Page::Picture,
+        label: "Adaptive CPU LOD",
+        about: "Smoothly scales only faraway clutter LODs when CPU draw-call spikes pull native FPS below the chosen target, keeping close-up geometry and hero models at 100% detail. Off leaves draw distances untouched.",
+        target: Target::AdaptiveLod,
+        choices: &[
+            c("off", 0.0),
+            c("20 fps", 20.0),
+            c("25 fps", 25.0),
+            c("30 fps", 30.0),
+            c("45 fps", 45.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_ADAPTIVE_LOD"),
+    },
+    Setting {
+        key: "wave_mode",
+        page: Page::Picture,
+        label: "Shader wave width",
+        about: "SIMD wave lane width shaders are translated for: auto picks native Wave32 on NVIDIA and AMD RDNA 3 / RDNA 4 (RX 7000 / RX 9000) and Wave64 on RDNA 2 (RX 6000). Takes effect at the next start.",
+        target: Target::WaveMode,
+        choices: &[
+            c("auto", 0.0),
+            c("wave32", 32.0),
+            c("wave64", 64.0),
+        ],
+        when: When::Start("shaders are translated for the chosen wave width when the GPU device is created"),
+        env: Some("LARP_HOST_MAX_WAVE"),
     },
     Setting {
         key: "first_person",

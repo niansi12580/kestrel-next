@@ -291,6 +291,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::AdaptiveLod => match text.trim() {
+            "0" | "off" | "OFF" => Some(0.0),
+            "20" => Some(20.0),
+            "25" => Some(25.0),
+            "30" => Some(30.0),
+            "45" => Some(45.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::WaveMode => match text.trim() {
+            "0" => Some(0.0),
+            "32" => Some(32.0),
+            "64" => Some(64.0),
+            t if t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t if t.eq_ignore_ascii_case("wave32") => Some(32.0),
+            t if t.eq_ignore_ascii_case("wave64") => Some(64.0),
+            _ => None,
+        },
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -332,6 +349,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::AdaptiveLod => larp_gpu::ask_adaptive_lod(value.unwrap_or(0.0) as u32),
+        Target::WaveMode => larp_gpu::ask_wave_mode(value.map(|v| v as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::Language => {
@@ -355,6 +374,12 @@ pub(super) fn display_choice(target: Target, text: &str) -> String {
     }
     if text.eq_ignore_ascii_case("fsr") {
         return "FSR".to_owned();
+    }
+    if text.eq_ignore_ascii_case("wave32") {
+        return "Wave32".to_owned();
+    }
+    if text.eq_ignore_ascii_case("wave64") {
+        return "Wave64".to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -392,6 +417,8 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::AdaptiveLod => larp_gpu::adaptive_lod_status(),
+        Target::WaveMode => larp_gpu::wave_mode_status(),
         Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
             String::new()
         }
@@ -734,6 +761,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::AdaptiveLod
+            | Target::WaveMode
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language => None,
@@ -774,6 +803,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::AdaptiveLod
+            | Target::WaveMode
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language => {}

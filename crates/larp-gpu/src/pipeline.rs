@@ -994,6 +994,11 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// Feeds per-frame draw counts into the scene-aware background PSO scheduler.
+pub(crate) fn note_frame_draws(frame_draws: u64) {
+    make::note_frame_draws(frame_draws);
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

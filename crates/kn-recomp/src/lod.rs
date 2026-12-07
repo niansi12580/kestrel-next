@@ -10,7 +10,7 @@
 //!   `tls::redirect` thunk calls with a single inline `gs:[0x58][tls_index]`
 //!   TLS read for all other categories.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use super::FunctionTarget;
 #[cfg(windows)]
@@ -46,6 +46,22 @@ pub(crate) const GET_LOD_MULTIPLIERS_TLS_LOAD_RVA: usize =
     GET_LOD_MULTIPLIERS_RVA + GET_LOD_MULTIPLIERS_PROLOGUE.len();
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ADAPTIVE_DIST_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Sets the live distant-LOD distance scale (`1.0 ..= 2.25`) driven by the F10
+/// Adaptive CPU Steady-FPS LOD Governor. Close-up geometry (`dist * mul_b <= 1.0`)
+/// and hero/UI clamped categories (`clamp_b`) remain 100% untouched.
+#[inline]
+pub fn set_adaptive_dist_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(1.0, 2.25) } else { 1.0 };
+    ADAPTIVE_DIST_SCALE_BITS.store(clamped.to_bits(), Relaxed);
+}
+
+/// Returns the active distant-LOD distance scale (`1.0` when off or unloaded).
+#[inline(always)]
+pub fn adaptive_dist_scale() -> f32 {
+    f32::from_bits(ADAPTIVE_DIST_SCALE_BITS.load(Relaxed))
+}
 
 type LazyTlsInitFn = unsafe extern "win64" fn();
 
@@ -124,7 +140,11 @@ fn get_lod_multipliers_inner(
         false
     };
 
-    let b = if clamp_b { vminss_one(mul_dist) } else { mul_dist };
+    let b = if clamp_b {
+        vminss_one(mul_dist)
+    } else {
+        mul_dist * adaptive_dist_scale()
+    };
     (a, b)
 }
 
@@ -162,7 +182,7 @@ pub extern "win64" fn recomp_compute_lod_scale(idx: u32, dist_arg: f32) -> f32 {
         let flags = load_lod_tls_flags(base);
         let off = if (flags & 0x26) != 0 { 0x100 } else { 0x80 };
         let mul_a = *((base + LOD_STATE_BASE_RVA + off) as *const f32);
-        let mul_b = *((base + LOD_MUL_DIST_RVA) as *const f32);
+        let mul_b = *((base + LOD_MUL_DIST_RVA) as *const f32) * adaptive_dist_scale();
 
         let scaled_dist = vmaxss_one(dist_arg * mul_b);
         (base_scale * mul_a) * scaled_dist
@@ -238,5 +258,12 @@ mod tests {
         assert_eq!(get_lod_multipliers_inner(0x55, 0x00, 2.0, 4.0, 0.5, 3.0), (2.0, 1.0));
         // Category 0x56: multiplies a by mul_extra, no clamp.
         assert_eq!(get_lod_multipliers_inner(0x56, 0x00, 2.0, 4.0, 0.5, 3.0), (1.0, 3.0));
+
+        // Adaptive distant LOD scale leaves clamped hero/UI categories <= 1.0 untouched
+        // while scaling unclamped world distance categories cleanly.
+        set_adaptive_dist_scale(1.5);
+        assert_eq!(get_lod_multipliers_inner(0x16, 0x00, 2.0, 4.0, 0.5, 3.0), (2.0, 1.0));
+        assert_eq!(get_lod_multipliers_inner(0x23, 0x00, 2.0, 4.0, 0.5, 3.0), (2.0, 4.5));
+        set_adaptive_dist_scale(1.0);
     }
 }

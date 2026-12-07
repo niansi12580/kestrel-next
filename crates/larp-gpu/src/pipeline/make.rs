@@ -471,6 +471,90 @@ fn parse_background_workers(value: Option<&str>) -> usize {
 
 const BACKGROUND_WORKERS: usize = 2;
 
+const BG_FREEZE_ENTER_DRAWS: u64 = 250;
+const BG_FREEZE_EXIT_DRAWS: u64 = 150;
+const BG_FREEZE_STREAK_FRAMES: u32 = 3;
+
+static BG_PSO_FROZEN: AtomicBool = AtomicBool::new(false);
+static BG_PSO_STREAK: AtomicUsize = AtomicUsize::new(0);
+
+/// `LARP_BG_PSO_FREEZE` (default `1` / ON): suspends speculative background
+/// `queued` PSO compilation while active 3D gameplay (`>= 250` draws/frame) is
+/// running so driver shader-compiler threads do not thrash shared L3 cache or
+/// DDR memory bandwidth, while keeping all workers ready for urgent on-demand
+/// `REQUESTED` misses and automatically resuming during menus/loading screens.
+fn bg_pso_freeze_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_BG_PSO_FREEZE")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "pipelines: scene-aware 3D gameplay background PSO freeze (LARP_BG_PSO_FREEZE)");
+        on
+    })
+}
+
+fn advance_bg_freeze(
+    was_frozen: bool,
+    streak: u32,
+    released: bool,
+    enabled: bool,
+    frame_draws: u64,
+) -> (bool, u32) {
+    if !enabled || !released {
+        return (false, 0);
+    }
+    if !was_frozen {
+        if frame_draws >= BG_FREEZE_ENTER_DRAWS {
+            let next_streak = streak.saturating_add(1);
+            if next_streak >= BG_FREEZE_STREAK_FRAMES {
+                (true, 0)
+            } else {
+                (false, next_streak)
+            }
+        } else {
+            (false, 0)
+        }
+    } else if frame_draws < BG_FREEZE_EXIT_DRAWS {
+        let next_streak = streak.saturating_add(1);
+        if next_streak >= BG_FREEZE_STREAK_FRAMES {
+            (false, 0)
+        } else {
+            (true, next_streak)
+        }
+    } else {
+        (true, 0)
+    }
+}
+
+/// Called once per presented frame with that frame's draw count.
+pub(crate) fn note_frame_draws(frame_draws: u64) {
+    let enabled = bg_pso_freeze_enabled();
+    let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+    let was_frozen = BG_PSO_FROZEN.load(Ordering::Relaxed);
+    let streak = BG_PSO_STREAK.load(Ordering::Relaxed) as u32;
+    let (now_frozen, next_streak) =
+        advance_bg_freeze(was_frozen, streak, released, enabled, frame_draws);
+    BG_PSO_STREAK.store(next_streak as usize, Ordering::Relaxed);
+    if now_frozen != was_frozen {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        BG_PSO_FROZEN.store(now_frozen, Ordering::Relaxed);
+        if now_frozen {
+            tracing::info!(
+                frame_draws,
+                remaining_bg = WAITING.load(Ordering::Relaxed),
+                "pipelines: active 3D gameplay detected; speculative background PSO queue paused to preserve L3/DRAM bandwidth"
+            );
+        } else {
+            tracing::info!(
+                frame_draws,
+                remaining_bg = WAITING.load(Ordering::Relaxed),
+                "pipelines: menu/loading scene detected; speculative background PSO queue resumed"
+            );
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
 /// Each worker's own thread handle (`OpenThread`, as a number; 0: none),
 /// by its index, never closed: a handle closed and its number taken again
 /// would raise another thread ([`raise_maker`]).
@@ -1624,11 +1708,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
+        let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+        let role = role(index, workers, background_workers(), released);
         if role == Role::Leave {
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any) {
+        let allow_rest = role == Role::Any && !(released && BG_PSO_FROZEN.load(Ordering::Relaxed));
+        if let Some(job) = queue.pop(allow_rest) {
             return Some(job);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1707,7 +1793,7 @@ fn workers() -> bool {
                         };
                         let released = DRAWN_RELEASED.load(Ordering::Relaxed);
                         let low = of_rest && released;
-                        let fg_boost = !of_rest && released && i == 0;
+                        let fg_boost = !of_rest && released && (i == 0 || BG_PSO_FROZEN.load(Ordering::Relaxed));
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                             current_prio = None;
                         }
@@ -2101,5 +2187,36 @@ mod tests {
         }
         assert_eq!(p.rows[2].spans[0].tone, crate::overlay::Tone::Dim);
         assert!(!p.rows[2].spans[0].text.is_empty());
+    }
+
+    #[test]
+    fn bg_freeze_hysteresis_pauses_in_3d_gameplay_and_resumes_in_menus() {
+        // Never freezes before DRAWN_RELEASED or when disabled.
+        assert_eq!(advance_bg_freeze(false, 2, false, true, 5000), (false, 0));
+        assert_eq!(advance_bg_freeze(false, 2, true, false, 5000), (false, 0));
+
+        // 3 consecutive 3D frames (>= 250 draws) trigger freeze; a dip resets streak.
+        let (f, s) = advance_bg_freeze(false, 0, true, true, 1800);
+        assert_eq!((f, s), (false, 1));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 12);
+        assert_eq!((f, s), (false, 0));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 3200);
+        assert_eq!((f, s), (false, 1));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 4100);
+        assert_eq!((f, s), (false, 2));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 5000);
+        assert_eq!((f, s), (true, 0));
+
+        // 1-2 low-draw frames do not flicker unfreeze; 3 menu frames (< 150) resume.
+        let (f, s) = advance_bg_freeze(f, s, true, true, 8);
+        assert_eq!((f, s), (true, 1));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 220);
+        assert_eq!((f, s), (true, 0));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 16);
+        assert_eq!((f, s), (true, 1));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 16);
+        assert_eq!((f, s), (true, 2));
+        let (f, s) = advance_bg_freeze(f, s, true, true, 16);
+        assert_eq!((f, s), (false, 0));
     }
 }

@@ -20,7 +20,7 @@
 
 use std::sync::atomic::{
     AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use super::FunctionTarget;
@@ -28,6 +28,9 @@ use super::FunctionTarget;
 use super::RecompStatus;
 
 pub const CRIT_SECTION_LOCK_RVA: usize = 0x000_4b40;
+pub const CRIT_SECTION_LOCK_FAST_RVA: usize = 0x001_9ba0;
+pub const NODE_SPIN_LOCK_RVA: usize = 0x4f4_b5f0;
+pub const NODE_SPIN_TRY_LOCK_RVA: usize = 0x4f4_b630;
 pub const MPMC_PRIORITY_POP_RVA: usize = 0x4d9_d9f0;
 pub const MPMC_DRAIN_QUEUE_RVA: usize = 0x4d9_d900;
 pub const MARK_STREAMING_BIT_RVA: usize = 0x4d9_ed60;
@@ -55,6 +58,21 @@ pub(crate) const CRIT_SECTION_LOCK_PROLOGUE: &[u8] = &[
 pub(crate) const CRIT_SECTION_LOCK_TLS_LOAD_RVA: usize =
     CRIT_SECTION_LOCK_RVA + CRIT_SECTION_LOCK_PROLOGUE.len();
 
+pub(crate) const CRIT_SECTION_LOCK_FAST_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x01,
+    0x48, 0x85, 0xc0, 0x74, 0x6c,
+];
+
+pub(crate) const NODE_SPIN_LOCK_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0xe8,
+    0x30, 0x00, 0x00, 0x00,
+];
+
+pub(crate) const NODE_SPIN_TRY_LOCK_PROLOGUE: &[u8] = &[
+    0x48, 0x8b, 0x41, 0x40, 0x89, 0xd2, 0x4c, 0x8b, 0x04, 0xd0, 0x41, 0x80,
+    0xb8, 0xe0, 0x00, 0x00, 0x00, 0x03, 0x75, 0x2c,
+];
+
 pub(crate) const MPMC_PRIORITY_POP_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x63, 0x79, 0x18, 0x48,
     0x85, 0xff, 0x78, 0x44, 0x48, 0x69, 0xdf, 0x08, 0x60, 0x00, 0x00, 0x48,
@@ -80,13 +98,31 @@ static INIT_TLS_TID_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CRIT_SECTION_WAIT_ADDR: AtomicUsize = AtomicUsize::new(0);
 static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn targets() -> [FunctionTarget; 5] {
+pub(crate) fn targets() -> [FunctionTarget; 8] {
     [
         FunctionTarget {
             name: "CriticalSectionLock",
             offset: CRIT_SECTION_LOCK_RVA,
             prologue: CRIT_SECTION_LOCK_PROLOGUE,
             replacement: recomp_critical_section_lock as *const () as usize,
+        },
+        FunctionTarget {
+            name: "CriticalSectionLockFast",
+            offset: CRIT_SECTION_LOCK_FAST_RVA,
+            prologue: CRIT_SECTION_LOCK_FAST_PROLOGUE,
+            replacement: recomp_critical_section_lock_fast as *const () as usize,
+        },
+        FunctionTarget {
+            name: "NodeSpinLock",
+            offset: NODE_SPIN_LOCK_RVA,
+            prologue: NODE_SPIN_LOCK_PROLOGUE,
+            replacement: recomp_node_spin_lock as *const () as usize,
+        },
+        FunctionTarget {
+            name: "NodeSpinTryLock",
+            offset: NODE_SPIN_TRY_LOCK_RVA,
+            prologue: NODE_SPIN_TRY_LOCK_PROLOGUE,
+            replacement: recomp_node_spin_try_lock as *const () as usize,
         },
         FunctionTarget {
             name: "MpmcPriorityPop",
@@ -261,6 +297,118 @@ pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
         let init_tid: InitTlsTidFn = std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed));
         let slow_wait: CritSectionWaitFn = std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed));
         critical_section_lock_inner(lock, tid_slot, init_tid, slow_wait);
+    }
+}
+
+/// Core logic of `CriticalSectionLockFast` (`+0x19ba0`): early-returns when
+/// `[lock] == 0` (disabled token), otherwise performs inline TLS read + short
+/// 16-round TTAS spin before falling back to `slow_wait`.
+#[inline(always)]
+unsafe fn critical_section_lock_fast_inner(
+    lock: *mut u8,
+    tid_slot: *mut u32,
+    init_tid: InitTlsTidFn,
+    slow_wait: CritSectionWaitFn,
+) {
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let mut state = state_atomic.load(Relaxed);
+    if state == 0 {
+        return;
+    }
+
+    let mut tid = unsafe { tid_slot.read() };
+    if tid == u32::MAX {
+        tid = unsafe { init_tid() };
+        unsafe { tid_slot.write(tid) };
+    }
+
+    if (state >> 32) as u32 == tid {
+        let depth = unsafe { lock.add(0x10) as *mut u32 };
+        unsafe { depth.write(depth.read().wrapping_add(1)) };
+        return;
+    }
+
+    let desired = ((tid as u64) << 32) | 1;
+    for _ in 0..16 {
+        if state == UNLOCKED_STATE
+            && state_atomic
+                .compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed)
+                .is_ok()
+        {
+            unsafe { (lock.add(0x10) as *mut u32).write(1) };
+            return;
+        }
+        core::hint::spin_loop();
+        state = state_atomic.load(Relaxed);
+    }
+
+    loop {
+        if state == UNLOCKED_STATE {
+            match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+                Ok(_) => {
+                    unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                    return;
+                }
+                Err(actual) => {
+                    state = actual;
+                    continue;
+                }
+            }
+        }
+        if unsafe { slow_wait(lock, tid, state) } != 0 {
+            return;
+        }
+        state = state_atomic.load(Relaxed);
+    }
+}
+
+pub extern "win64" fn recomp_critical_section_lock_fast(lock: *mut u8) {
+    // SAFETY: globals and `title_tls_index` initialized once at install before any title thread runs.
+    unsafe {
+        let tls = current_title_tls_block();
+        let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
+        let init_tid: InitTlsTidFn = std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed));
+        let slow_wait: CritSectionWaitFn = std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed));
+        critical_section_lock_fast_inner(lock, tid_slot, init_tid, slow_wait);
+    }
+}
+
+/// TTAS replacement for `+0x4f4b630`: tests `[node + 0xe0] == 3` and performs a
+/// shared read of `[node + 0xf0] == 0` BEFORE issuing `LOCK CMPXCHG`, avoiding
+/// cross-core L3 cache-line invalidation storms across 12–14 recording workers.
+#[inline(always)]
+pub extern "win64" fn recomp_node_spin_try_lock(mgr: *mut u8, idx: u32) -> u8 {
+    // SAFETY: matches `+0x4f4b630` layout (`[mgr+0x40]` node table, `[mgr+0xb0]` refcount).
+    unsafe {
+        let table = (mgr.add(0x40) as *const *const *mut u8).read();
+        let node = *table.add(idx as usize);
+        if node.add(0xe0).read() != 3 {
+            return 0;
+        }
+        let lock_word = &*(node.add(0xf0) as *const AtomicU32);
+        if lock_word.load(Relaxed) != 0 {
+            return 0;
+        }
+        if lock_word.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+            return 0;
+        }
+        let ref_word = &*(mgr.add(0xb0) as *const AtomicU32);
+        let old = ref_word.fetch_add(1, AcqRel);
+        if old.wrapping_sub(1) >= 0xffff_fffe {
+            ref_word.fetch_sub(1, AcqRel);
+            let _ = lock_word.compare_exchange(1, 0, Release, Relaxed);
+            return 0;
+        }
+        1
+    }
+}
+
+/// Inlined TTAS spinlock replacement for `+0x4f4b5f0`: eliminates both
+/// out-of-line `call +0x4f4b630` and out-of-line `call +0x4f4b620` (`PAUSE; RET`)
+/// inside every spin iteration.
+pub extern "win64" fn recomp_node_spin_lock(mgr: *mut u8, idx: u32) {
+    while recomp_node_spin_try_lock(mgr, idx) == 0 {
+        core::hint::spin_loop();
     }
 }
 
@@ -453,7 +601,7 @@ pub(crate) unsafe fn apply(
 
     let mut replaced = 0usize;
     for t in &targets() {
-        if t.offset == CRIT_SECTION_LOCK_RVA && !tls_verified {
+        if matches!(t.offset, CRIT_SECTION_LOCK_RVA | CRIT_SECTION_LOCK_FAST_RVA) && !tls_verified {
             tracing::warn!(
                 func = t.name,
                 offset = format_args!("{:#x}", t.offset),
@@ -631,6 +779,50 @@ mod tests {
             assert_eq!(seqs[0], 4);
             assert_eq!(seqs[1], 5);
             assert_eq!(DRAINED.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn fast_crit_lock_and_node_ttas_spinlock_preserve_exact_semantics() {
+        INIT_CALLS.store(0, Relaxed);
+        WAIT_CALLS.store(0, Relaxed);
+
+        // 1. CriticalSectionLockFast: zero-initialized state is a no-op.
+        let mut lock_words = [0u64; 4];
+        let lock = lock_words.as_mut_ptr() as *mut u8;
+        let mut tid_slot = u32::MAX;
+        unsafe {
+            critical_section_lock_fast_inner(lock, &mut tid_slot, fake_init_tid, fake_slow_wait);
+            assert_eq!(INIT_CALLS.load(Relaxed), 0);
+            assert_eq!((lock as *const u64).read(), 0);
+
+            (lock as *mut u64).write(UNLOCKED_STATE);
+            critical_section_lock_fast_inner(lock, &mut tid_slot, fake_init_tid, fake_slow_wait);
+            assert_eq!(tid_slot, 0x42);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+        }
+
+        // 2. NodeSpinTryLock & NodeSpinLock: state==3 + refcount>=1 succeeds; refcount==0 rolls back.
+        let mut node = vec![0u8; 0x100];
+        let mut nodes = [node.as_mut_ptr()];
+        let mut mgr = vec![0u8; 0x100];
+        unsafe {
+            (mgr.as_mut_ptr().add(0x40) as *mut *mut *mut u8).write(nodes.as_mut_ptr());
+            node[0xe0] = 3;
+            // Refcount 0 -> rolls back lock and returns 0.
+            (mgr.as_mut_ptr().add(0xb0) as *mut u32).write(0);
+            assert_eq!(recomp_node_spin_try_lock(mgr.as_mut_ptr(), 0), 0);
+            assert_eq!((node.as_ptr().add(0xf0) as *const u32).read(), 0);
+            assert_eq!((mgr.as_ptr().add(0xb0) as *const u32).read(), 0);
+
+            // Refcount 2 -> acquires lock and increments refcount to 3.
+            (mgr.as_mut_ptr().add(0xb0) as *mut u32).write(2);
+            recomp_node_spin_lock(mgr.as_mut_ptr(), 0);
+            assert_eq!((node.as_ptr().add(0xf0) as *const u32).read(), 1);
+            assert_eq!((mgr.as_ptr().add(0xb0) as *const u32).read(), 3);
+            // Already locked -> TTAS pre-check returns 0 without modifying refcount.
+            assert_eq!(recomp_node_spin_try_lock(mgr.as_mut_ptr(), 0), 0);
+            assert_eq!((mgr.as_ptr().add(0xb0) as *const u32).read(), 3);
         }
     }
 }

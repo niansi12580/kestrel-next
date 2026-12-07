@@ -1881,30 +1881,55 @@ fn create() -> windows::core::Result<Host> {
         let device = create_host_device()?;
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        // AMD (VendorId 0x1002): the AMD-only translation workarounds (BVH builder
+        // atomic UAV fences, `larp_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
+        larp_shader::emit::set_host_amd(is_amd);
+        // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
+        // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
+        // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
+        // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
+        let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
+        let byte_offset_views = {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[1] != 0
+        };
+        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        larp_shader::emit::set_host_rdna2(rdna2);
+        // Wave lane selection: NVIDIA (32) and AMD RDNA 3 / RDNA 4 (native SIMD32 + VOPD)
+        // default to Wave32 (`other-wave32` / `amd-wave32` pre-verified manifest profiles),
+        // while AMD RDNA 2 / older keep Wave64 (`rdna2-wave64` / `amd-wave64`), unless
+        // overridden via `LARP_HOST_MAX_WAVE` or `settings.ini` `wave_mode`.
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            // The widest wave the card runs, unless `LARP_HOST_MAX_WAVE` (32 or 64, a width the
-            // card supports) picks another: 32 on a card of 32 and 64 (AMD RDNA) translates with
-            // the forms tested on NVIDIA. (A black picture on AMD was the view
-            // heap's size, `descriptor::host::probe_view_limit`, not this.)
-            let max = std::env::var("LARP_HOST_MAX_WAVE")
+            let requested = std::env::var("LARP_HOST_MAX_WAVE")
                 .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&n| n >= o1.WaveLaneCountMin && n <= o1.WaveLaneCountMax && n.is_power_of_two())
-                .unwrap_or(o1.WaveLaneCountMax);
-            tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
+                .and_then(|v| parse_wave_request(&v))
+                .or_else(|| Some(WAVE_MODE_ASKED.load(Ordering::Relaxed)).filter(|&n| n > 0));
+            let max = crate::amdgen::preferred_wave_lanes(
+                o1.WaveLaneCountMin,
+                o1.WaveLaneCountMax,
+                is_amd,
+                generation,
+                requested,
+            );
+            tracing::info!(
+                lanes = max,
+                requested = ?requested,
+                generation = generation.map_or("other", crate::amdgen::AmdGen::name),
+                "host device: shaders translated for waves of this many lanes"
+            );
             larp_shader::emit::set_host_max_wave(max);
         }
         let messages = debug
@@ -1928,28 +1953,6 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
-        // AMD (VendorId 0x1002): the AMD-only translation workarounds (BVH builder
-        // atomic UAV fences, `larp_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
-        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
-        let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
-        larp_shader::emit::set_host_amd(is_amd);
-        // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
-        // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
-        // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
-        // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
-        let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
-        let byte_offset_views = {
-            let mut options = [0i32; 4];
-            device
-                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
-                .is_ok()
-                && options[1] != 0
-        };
-        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
-        larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             let driver = adapter
                 .as_ref()
@@ -12921,6 +12924,81 @@ impl Plots {
     }
 }
 
+/// Optional lock-free per-frame telemetry sink `(frame_us, frame_draws)` for
+/// adaptive CPU frame-target governors (`kn_recomp::lod`).
+static FRAME_TELEMETRY_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ADAPTIVE_LOD_SINK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ADAPTIVE_LOD_TARGET_FPS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static ADAPTIVE_LOD_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+/// Registers a per-frame telemetry callback invoked at every title present.
+pub fn set_frame_telemetry_hook(hook: fn(u32, u64)) {
+    FRAME_TELEMETRY_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Registers the `kn_recomp::lod::set_adaptive_dist_scale` sink.
+pub fn set_adaptive_lod_sink(sink: fn(f32)) {
+    ADAPTIVE_LOD_SINK.store(sink as usize, Ordering::Release);
+    sink(f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed)));
+}
+
+fn push_adaptive_lod_scale(scale: f32) {
+    let clamped = scale.clamp(1.0, 2.20);
+    ADAPTIVE_LOD_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    let sink = ADAPTIVE_LOD_SINK.load(Ordering::Acquire);
+    if sink != 0 {
+        // SAFETY: `set_adaptive_lod_sink` only stores `fn(f32)`.
+        let cb: fn(f32) = unsafe { std::mem::transmute(sink) };
+        cb(clamped);
+    }
+}
+
+/// Sets the F10 Adaptive CPU Steady-FPS LOD target (`0` = off / 100% stock LOD;
+/// `20 | 25 | 30 | 45` = native target FPS before frame generation).
+pub fn ask_adaptive_lod(target_fps: u32) {
+    ADAPTIVE_LOD_TARGET_FPS.store(target_fps, Ordering::Relaxed);
+    if target_fps == 0 {
+        push_adaptive_lod_scale(1.0);
+    }
+}
+
+/// Status string for the F10 menu when Adaptive CPU LOD is active.
+pub fn adaptive_lod_status() -> String {
+    let target = ADAPTIVE_LOD_TARGET_FPS.load(Ordering::Relaxed);
+    if target == 0 {
+        return String::new();
+    }
+    let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
+    format!("target {target} FPS · distant LOD scale {scale:.2}x (nearby 1.00x)")
+}
+
+fn step_adaptive_lod(frame_us: u32, frame_draws: u64) {
+    let target = ADAPTIVE_LOD_TARGET_FPS.load(Ordering::Relaxed);
+    if target == 0 {
+        return;
+    }
+    if frame_draws < 250 || frame_us == 0 || frame_us >= 500_000 {
+        return;
+    }
+    let target_us = 1_000_000.0 / (target as f32);
+    let ratio = (frame_us as f32) / target_us;
+    let cur = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
+    let next = if ratio > 1.04 {
+        (cur + ((ratio - 1.0) * 0.12).min(0.08)).min(2.20)
+    } else if ratio < 0.92 {
+        (cur - ((1.0 - ratio) * 0.08).min(0.05)).max(1.0)
+    } else {
+        cur
+    };
+    if (next - cur).abs() >= 0.002 {
+        push_adaptive_lod_scale(next);
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -12929,6 +13007,7 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    frame_drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -12941,12 +13020,14 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
+            frame_drawn: drawn,
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -12990,8 +13071,21 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        let mut frame_us = 0u32;
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            frame_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(frame_us);
+        }
+        let now_drawn = crate::draw::drawn();
+        let frame_draws = now_drawn.saturating_sub(self.frame_drawn);
+        self.frame_drawn = now_drawn;
+        crate::pipeline::note_frame_draws(frame_draws);
+        step_adaptive_lod(frame_us, frame_draws);
+        let hook = FRAME_TELEMETRY_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            // SAFETY: `set_frame_telemetry_hook` only stores `fn(u32, u64)`.
+            let cb: fn(u32, u64) = unsafe { std::mem::transmute(hook) };
+            cb(frame_us, frame_draws);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14498,6 +14592,33 @@ pub fn ask_borderless(on: Option<bool>) {
 /// The menu's line for the borderless option.
 pub fn borderless_status() -> String {
     if BORDERLESS_NOW.load(Ordering::Relaxed) { "Borderless over the monitor.".to_owned() } else { "A window with its frame.".to_owned() }
+}
+
+/// Requested shader wave width from `settings.ini` (`0` = auto, `32` = Wave32, `64` = Wave64).
+static WAVE_MODE_ASKED: AtomicU32 = AtomicU32::new(0);
+
+fn parse_wave_request(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("default") || s == "0" {
+        Some(0)
+    } else if s.eq_ignore_ascii_case("wave32") || s == "32" {
+        Some(32)
+    } else if s.eq_ignore_ascii_case("wave64") || s == "64" {
+        Some(64)
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Sets the requested shader wave lane width (`None` or `Some(0)` = auto, `Some(32)`, `Some(64)`)
+/// before host D3D12 device creation.
+pub fn ask_wave_mode(lanes: Option<u32>) {
+    WAVE_MODE_ASKED.store(lanes.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The menu's status line for the shader wave width option.
+pub fn wave_mode_status() -> String {
+    format!("Active this run: Wave{}.", larp_shader::emit::host_max_wave())
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.

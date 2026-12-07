@@ -227,6 +227,7 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
     if kn_recomp::Config::from_env().any() {
+        larp_hle::modules::d3d12x::set_adaptive_lod_sink(kn_recomp::lod::set_adaptive_dist_scale);
         // SAFETY: the mapped title image after all larp hooks are placed; no title thread runs yet.
         let _ = unsafe {
             kn_recomp::apply_safe_for_larp(image.base(), image.info().size_of_image as usize)
