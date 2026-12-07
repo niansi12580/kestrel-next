@@ -1676,7 +1676,8 @@ fn workers() -> bool {
                 .spawn(move || {
                     use windows::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-                        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
+                        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+                        THREAD_SET_LIMITED_INFORMATION,
                     };
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
@@ -1692,10 +1693,11 @@ fn workers() -> bool {
                             slot.store(h.0 as usize, Ordering::Relaxed);
                         }
                     }
-                    // Lower still for the rest after a `drawn` hold, beside
-                    // the title's world ([`hold_drawn`]); `None` once a title
-                    // thread raised it ([`WORKER_RAISED`]).
-                    let mut lowest = Some(false);
+                    // Priority tier: after a `drawn` hold, worker 0 (`Role::Foreground`) only
+                    // serves pipelines a live draw/dispatch is actively waiting for, so boost it
+                    // to ABOVE_NORMAL to avoid normal-priority title threads starving on-demand
+                    // blob loads; background workers run at LOWEST.
+                    let mut current_prio = Some(THREAD_PRIORITY_BELOW_NORMAL);
                     loop {
                         let asked = Instant::now();
                         let Some((p, of_rest)) = next(i, workers) else {
@@ -1703,16 +1705,24 @@ fn workers() -> bool {
                             tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                             return;
                         };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let low = of_rest && released;
+                        let fg_boost = !of_rest && released && i == 0;
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
-                            lowest = None;
+                            current_prio = None;
                         }
-                        if lowest != Some(low) {
-                            lowest = Some(low);
-                            let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                        let wanted_prio = if fg_boost {
+                            THREAD_PRIORITY_ABOVE_NORMAL
+                        } else if low {
+                            THREAD_PRIORITY_LOWEST
+                        } else {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        };
+                        if current_prio != Some(wanted_prio) {
+                            current_prio = Some(wanted_prio);
                             // SAFETY: as above.
                             unsafe {
-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                                let _ = SetThreadPriority(GetCurrentThread(), wanted_prio);
                             }
                         }
                         if low {

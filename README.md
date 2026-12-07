@@ -59,12 +59,12 @@ Built on the open-source `GPL-3.0-or-later` foundations of **`larp`** (`gamingwi
 
 1. **`crates/kn-recomp` (15 Prologue-Verified AVX2 / Runtime AVX-512 Hot Detours)**:
    - Surgical native Rust replacements for 15 zero-overlap hot functions (allocator bump/alignment, LOD scale/multipliers, shader parameter & open-hash lookup, AVX2 spatial radius/segment culling, critical-section/MPMC queues/streaming bitmasks, and descriptor-slot clearing) with live `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` TLS index discovery.
-2. **AMD RDNA 3 (`RX 7000`) World-Entry TDR Stability (`crates/larp-gpu/src/draw.rs`, `host.rs`)**:
-   - Retains full contiguous root-constant staging (`DestOffsetIn32BitValues = 0`) on spilled root signatures to prevent `0x887A0006` AMD driver timeouts on world entry, preserves synchronous `signal_copies()` ordering before direct-queue fence checks, and enables zero-overhead Windows D3D12 DRED breadcrumbs by default so `no-live-quads-learned.txt` self-healing operates out of the box.
-3. **Many-Core (`14+4`) & Dual-CCD (`ccd0`) Thread Placement (`crates/larp-hle/src/modules/placement.rs`)**:
-   - Automatically binds title/frame threads to the first 14 physical cores on `>=16`-core hosts while reserving 4 uncontended physical cores for background PSO compilation, DirectStorage decompression, audio DSP, and D3D12 driver threads, alongside `THREAD_PRIORITY_HIGHEST` GPU submission boosting.
-4. **2x Supersampled Tactical Slate `F9` / `F10` Overlay & Zero-Download Portable Launcher**:
-   - 2x supersampled `Microsoft YaHei UI` bilingual (`zh-CN` / `en`) HUD & live settings menu with `CPUID` / `DXGI_ADAPTER_DESC1` hardware model telemetry, plus a folder-picker PowerShell launcher (`scripts/start-kestrel-next.ps1`) that makes zero network requests.
+2. **AMD RDNA 3 (`RX 7000`) World-Entry TDR Stability & Low-FPS Pacing (`crates/larp-gpu/src/draw.rs`, `host.rs`, `dlssfg.rs`)**:
+   - Retains full contiguous root-constant staging (`DestOffsetIn32BitValues = 0`) on spilled root signatures to prevent `0x887A0006` AMD driver timeouts on world entry, preserves synchronous `signal_copies()` ordering before direct-queue fence checks, keeps per-draw DRED `SetMarker` allocations off by default (`-GpuDebug` opt-in), enables `DXGI_PRESENT_ALLOW_TEARING` inside DWM Composed Flip (`+1px` DSC-safe borderless), and runs a `1 ms` `timeBeginPeriod(1)` + sub-millisecond spin-wait frame pacer.
+3. **3-Zone Many-Core (`14+2+2`) & Dual-CCD (`ccd0`) Thread Placement + Lock-Free 8-Thread Subrender (`placement.rs`, `subrender.rs`)**:
+   - On `>=16`-core hosts, isolates title threads on the first 14 physical cores, dedicates 1–2 separate physical cores exclusively to `THREAD_PRIORITY_HIGHEST` D3D12 submission & frame-pacer threads, and leaves the remaining cores for background PSO/DirectStorage/audio; pairs with lock-free per-thread TLS + 64-shard `FxHash` texture/shadow state tracking across 8 recording threads and whole-binary `x86-64-v3` (`AVX2+FMA+BMI2`) Fat-LTO codegen.
+4. **2x Supersampled Tactical Slate `F9` / `F10` Overlay & AMD/NVIDIA Plug-and-Play Launcher**:
+   - 2x supersampled `Microsoft YaHei UI` bilingual (`zh-CN` / `en`) HUD & live settings menu with `CPUID` / `DXGI_ADAPTER_DESC1` hardware model telemetry, plus a folder-picker PowerShell launcher (`scripts/start-kestrel-next.ps1`) that makes zero network requests and automatically configures NVIDIA's 2048 MiB shader heap (`nv-profile --mb 2048`), DLSS + DLSS-FG + Reflex on NVIDIA GPUs, or FSR 3.1.6 + FSR-FG on AMD GPUs.
 
 ---
 

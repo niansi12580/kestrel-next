@@ -11,6 +11,7 @@ param(
     [switch]$SeriesX,
     [switch]$DryRun,
     [switch]$NoRecomp,
+    [switch]$GpuDebug,
     [switch]$Gamepad,
     [string]$Resolution = '1920x1080',
     [ValidateSet('windowed', 'borderless', 'fullscreen')]
@@ -19,7 +20,7 @@ param(
     [string]$Cores = 'fast',
     [string]$FramePriority = 'highest',
     [string]$PipelineHold = 'drawn',
-    [string]$PipelineWaitMs = '8',
+    [string]$PipelineWaitMs = '',
     [string]$PreloadThreads = '12',
     [string]$DStorageWorkers = '8',
     [string]$DStorageStagingMb = '64',
@@ -50,8 +51,11 @@ if ((Split-Path -Leaf $RuntimeRoot) -ieq 'scripts' -and -not (Test-Path -Literal
 
 $BinDir           = Join-Path $RuntimeRoot 'bin'
 $ExePath          = Join-Path $BinDir 'kestrel-next.exe'
+$UpdateExe        = Join-Path $BinDir 'kestrel-next.update.exe'
 $ShaderReplaceDir = Join-Path $BinDir 'shader-replace'
 $FsrDir           = Join-Path $BinDir 'fsr'
+$DlssDir          = Join-Path $BinDir 'dlss'
+$XessDir          = Join-Path $BinDir 'xess'
 $CacheDir         = Join-Path $RuntimeRoot 'cache'
 $TempDir          = Join-Path $CacheDir 'temp'
 $DataDir          = Join-Path $RuntimeRoot 'data'
@@ -62,6 +66,10 @@ $GameDirFile      = Join-Path $RuntimeRoot 'game_dir.txt'
 
 foreach ($dir in $CacheDir, $TempDir, $DataDir, $LogsDir, $ModsDir) {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
+}
+
+if ((Test-Path -LiteralPath $UpdateExe) -and -not (Get-Process -Name 'kestrel-next', 'larp' -ErrorAction SilentlyContinue)) {
+    Move-Item -Force -LiteralPath $UpdateExe -Destination $ExePath
 }
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
@@ -89,12 +97,17 @@ if (-not $GameDir -or -not (Test-Path -LiteralPath $GameDir)) {
     [System.IO.File]::WriteAllText($GameDirFile, $GameDir, [System.Text.UTF8Encoding]::new($false))
 }
 
-# Resolve target Scarlett executable from MicrosoftGame.Config or largest PE in $GameDir
-if (-not $TitleExe) {
-    $cfgPath = Join-Path $GameDir 'MicrosoftGame.Config'
-    if (Test-Path -LiteralPath $cfgPath) {
-        try {
-            [xml]$xml = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
+# Resolve target Scarlett executable and TitleId from MicrosoftGame.Config or largest PE in $GameDir
+$DetectedTitleId = ''
+$cfgPath = Join-Path $GameDir 'MicrosoftGame.Config'
+if (Test-Path -LiteralPath $cfgPath) {
+    try {
+        [xml]$xml = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
+        $tidNode = $xml.SelectSingleNode('//TitleId')
+        if ($tidNode -and $tidNode.InnerText) {
+            $DetectedTitleId = $tidNode.InnerText.Trim().ToUpperInvariant()
+        }
+        if (-not $TitleExe) {
             $node = $xml.SelectNodes('//Executable') | Where-Object {
                 $_.TargetDeviceFamily -eq 'Scarlett' -and $_.IsDevOnly -ne 'true' -and $_.Name
             } | Select-Object -First 1
@@ -104,20 +117,87 @@ if (-not $TitleExe) {
                     $TitleExe = $candidate
                 }
             }
-        } catch {}
-    }
-    if (-not $TitleExe) {
-        $largest = Get-ChildItem -LiteralPath $GameDir -Filter '*.exe' -File -ErrorAction SilentlyContinue |
-            Sort-Object Length -Descending | Select-Object -First 1
-        if ($largest) {
-            $TitleExe = $largest.FullName
         }
+    } catch {}
+}
+if (-not $TitleExe) {
+    $largest = Get-ChildItem -LiteralPath $GameDir -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+        Sort-Object Length -Descending | Select-Object -First 1
+    if ($largest) {
+        $TitleExe = $largest.FullName
     }
 }
 
 if (-not $TitleExe -or -not (Test-Path -LiteralPath $TitleExe)) {
     Write-Host "Could not locate a target executable inside: $GameDir" -ForegroundColor Red
     exit 1
+}
+
+# Detect discrete GPU vendor (prefer NVIDIA VEN_10DE over integrated Radeon iGPUs on Ryzen systems)
+$GpuVendor = 'unknown'
+try {
+    $gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)
+    if ($gpus | Where-Object { $_.PNPDeviceID -match 'VEN_10DE' -or $_.AdapterCompatibility -match 'NVIDIA' }) {
+        $GpuVendor = 'nvidia'
+    } elseif ($gpus | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.AdapterCompatibility -match 'AMD|Advanced Micro Devices' }) {
+        $GpuVendor = 'amd'
+    } elseif ($gpus | Where-Object { $_.PNPDeviceID -match 'VEN_8086' }) {
+        $GpuVendor = 'intel'
+    }
+} catch {}
+
+# Auto-apply NVIDIA 2048 MiB driver shader heap once (prevents 0x887A0005 Device Lost on 60k+ pipelines)
+if ($GpuVendor -eq 'nvidia' -and -not $DryRun) {
+    $NvMarker = Join-Path $DataDir '.nv-shader-heap-2048'
+    if (-not (Test-Path -LiteralPath $NvMarker)) {
+        try {
+            $nvOut = & $ExePath nv-profile --mb 2048 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                [System.IO.File]::WriteAllText($NvMarker, '2048', [System.Text.UTF8Encoding]::new($false))
+                Write-Host '  [NVIDIA] Configured 2048 MiB driver shader heap (prevents 0x887A0005 crashes).' -ForegroundColor Green
+            }
+        } catch {}
+    }
+}
+
+# Seed unlocked F10 settings.ini on first launch tailored to NVIDIA (DLSS + DLSS-FG + Reflex) vs AMD (FSR + FSR-FG)
+if ($DetectedTitleId) {
+    $TitleDataDir = Join-Path $DataDir $DetectedTitleId
+    New-Item -ItemType Directory -Path $TitleDataDir -Force | Out-Null
+    $SettingsIni = Join-Path $TitleDataDir 'settings.ini'
+    if (-not (Test-Path -LiteralPath $SettingsIni)) {
+        $hasDlssDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
+        $hasDlssFgDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlssg.dll')
+        if ($GpuVendor -eq 'nvidia' -and $hasDlssDll) {
+            $fgLine = if ($hasDlssFgDll) { 'frame_generation = 2x' } else { 'frame_generation = off' }
+            $fgGen  = if ($hasDlssFgDll) { 'frame_generator = dlss' } else { 'frame_generator = default' }
+            $seedIni = @(
+                '[picture]',
+                "resolution = $Resolution",
+                'borderless = on',
+                'upscaler = dlss',
+                'upscaler_mode = quality',
+                $fgLine,
+                $fgGen,
+                'reflex = on',
+                'darner_mouse = on',
+                ''
+            ) -join "`n"
+        } else {
+            $seedIni = @(
+                '[picture]',
+                "resolution = $Resolution",
+                'borderless = on',
+                'upscaler = fsr',
+                'upscaler_mode = quality',
+                'frame_generation = 2x',
+                'frame_generator = fsr',
+                'darner_mouse = on',
+                ''
+            ) -join "`n"
+        }
+        [System.IO.File]::WriteAllText($SettingsIni, $seedIni, [System.Text.UTF8Encoding]::new($false))
+    }
 }
 
 Get-ChildItem Env:LARP_*, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue | ForEach-Object {
@@ -134,7 +214,6 @@ $envVars = [ordered]@{
     LARP_SHADER_REPLACE      = $ShaderReplaceDir
     LARP_DISPLAY_MODE        = $DisplayMode
     LARP_PIPELINE_HOLD       = $PipelineHold
-    LARP_PIPELINE_WAIT_MS    = $PipelineWaitMs
     LARP_PRELOAD_THREADS     = $PreloadThreads
     LARP_DSTORAGE_WORKERS    = $DStorageWorkers
     LARP_DSTORAGE_STAGING_MB = $DStorageStagingMb
@@ -148,9 +227,13 @@ $envVars = [ordered]@{
     LARP_FSR_FG_VERSION      = '3.1'
     LARP_LOG                 = $LogFilter
 }
-if (Test-Path -LiteralPath $FsrDir)      { $envVars['LARP_FSR_PATH']     = $FsrDir }
-if (Test-Path -LiteralPath $ControlsIni) { $envVars['LARP_CONTROLS_INI'] = $ControlsIni }
-if ($MouseSens)                          { $envVars['LARP_MOUSE_SENS']   = $MouseSens }
+if ($PipelineWaitMs)                     { $envVars['LARP_PIPELINE_WAIT_MS'] = $PipelineWaitMs }
+if ($GpuDebug)                           { $envVars['LARP_D3D12_DRED']       = '1' }
+if (Test-Path -LiteralPath $FsrDir)      { $envVars['LARP_FSR_PATH']         = $FsrDir }
+if (Test-Path -LiteralPath $DlssDir)     { $envVars['LARP_DLSS_PATH']        = $DlssDir }
+if (Test-Path -LiteralPath $XessDir)     { $envVars['LARP_XESS_PATH']        = $XessDir }
+if (Test-Path -LiteralPath $ControlsIni) { $envVars['LARP_CONTROLS_INI']     = $ControlsIni }
+if ($MouseSens)                          { $envVars['LARP_MOUSE_SENS']       = $MouseSens }
 if ($PSBoundParameters.ContainsKey('Resolution') -and $Resolution) {
     $envVars['LARP_RESOLUTION'] = $Resolution
 }

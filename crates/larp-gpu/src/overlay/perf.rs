@@ -175,14 +175,24 @@ mod sampler {
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            if s.times.len() > GRAPH {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+            // Multi-second gaps (>= 1000 ms) are save-load blackouts, scene transitions,
+            // or unfocused pauses rather than rendered gameplay frames; reset the rolling
+            // window so loading transitions do not pin 1% / 0.1% lows at 0-2 FPS for 60s.
+            const PAUSE_RESET_MS: f32 = 1000.0;
+            if ms >= PAUSE_RESET_MS || crate::pipeline::holding_input() {
+                s.times.clear();
+                s.minute.clear();
+                s.minute_ms = 0.0;
+            } else {
+                s.times.push_back(ms);
+                if s.times.len() > GRAPH {
+                    s.times.pop_front();
+                }
+                s.minute.push_back(ms);
+                s.minute_ms += ms;
+                while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
+                    s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+                }
             }
         }
         s.last = now;

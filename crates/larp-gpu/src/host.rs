@@ -2836,7 +2836,7 @@ pub(crate) fn dred_on() -> bool {
                 true
             }
         },
-        _ => cfg!(windows),
+        _ => false,
     })
 }
 
@@ -13620,8 +13620,12 @@ impl Host {
                     false
                 }
             };
+            // Keep OVERSIZED_SWAPCHAIN so borderless fullscreen uses DWM Composed Flip (+1px height)
+            // on monitors smaller than the swap chain (preventing DSC Direct-Flip black screens),
+            // while still allowing DXGI_PRESENT_ALLOW_TEARING inside Composed Flip to avoid 16.7ms
+            // VSync quantization jitter (unless LARP_NO_TEARING=1 is explicitly requested).
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            TEARING.store(!no_tearing && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,

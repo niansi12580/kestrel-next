@@ -228,12 +228,17 @@ enum Selection {
         l3_bytes: u64,
     },
     /// Homogeneous many-core CPU (`>= 16` physical cores in group 0): bind
-    /// title + frame threads to the first [`CONSOLE_PROCESSORS`] (`14`)
-    /// physical cores so the remaining `2+` (`4` on 18C Xeon) stay uncontended.
+    /// title threads to the first [`CONSOLE_PROCESSORS`] (`14`) physical cores,
+    /// dedicate `1` (16–17C) or `2` (18C+) physical cores exclusively to host
+    /// D3D12 GPU submission & frame-pacer threads (`frame_mask`) so submission
+    /// overlaps 100% in parallel without sharing L1/L2/SMT with title workers,
+    /// and leave the remaining physical cores uncontended for background work.
     HomogeneousManyCore {
-        mask: u64,
+        title_mask: u64,
+        frame_mask: u64,
         total_cores: usize,
         title_cores: usize,
+        frame_cores: usize,
     },
     /// Homogeneous CPU with `< 16` physical cores in `fast` mode: leave unbound.
     AllAlike { dual_ccd_hint: bool },
@@ -304,15 +309,22 @@ fn select_affinity(
         .filter(|&mask| mask != 0)
         .collect();
     if allowed_cores.len() >= MANY_CORE_HOMOGENEOUS_MIN {
-        let split = allowed_cores[..CONSOLE_PROCESSORS]
+        let title_mask = allowed_cores[..CONSOLE_PROCESSORS]
             .iter()
             .fold(0u64, |all, &mask| all | mask);
-        if split != 0 && split != allowed {
+        let extra = allowed_cores.len() - CONSOLE_PROCESSORS;
+        let frame_cores = if extra >= 4 { 2 } else { 1 };
+        let frame_mask = allowed_cores[CONSOLE_PROCESSORS..CONSOLE_PROCESSORS + frame_cores]
+            .iter()
+            .fold(0u64, |all, &mask| all | mask);
+        if title_mask != 0 && frame_mask != 0 && title_mask != allowed {
             return Some((
                 Selection::HomogeneousManyCore {
-                    mask: split,
+                    title_mask,
+                    frame_mask,
                     total_cores: allowed_cores.len(),
                     title_cores: CONSOLE_PROCESSORS,
+                    frame_cores,
                 },
                 ccd0_fallback,
             ));
@@ -430,18 +442,23 @@ pub fn start() {
     let _ = bound;
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] or [`Mode::Ccd0`] the
-/// selected core subset within the process's processors; otherwise none.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
+/// The `(title_mask, frame_mask)` processor sets the title's threads and the
+/// layer's GPU frame/submission threads are bound to: in [`Mode::Fast`] or
+/// [`Mode::Ccd0`] the selected core subsets within the process's processors;
+/// otherwise none.
+fn bound_masks() -> Option<(usize, usize)> {
+    static BOUND: OnceLock<Option<(usize, usize)>> = OnceLock::new();
     *BOUND.get_or_init(|| match mode() {
         Mode::Fast | Mode::Ccd0 => chosen(mode()),
         Mode::Title | Mode::Free => None,
     })
 }
 
-fn chosen(mode: Mode) -> Option<usize> {
+fn bound_to() -> Option<usize> {
+    bound_masks().map(|(title_mask, _)| title_mask)
+}
+
+fn chosen(mode: Mode) -> Option<(usize, usize)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -474,7 +491,7 @@ fn chosen(mode: Mode) -> Option<usize> {
                  cores as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, \
                  the host libraries' threads) runs on all of the process's processors"
             );
-            Some(mask as usize)
+            Some((mask as usize, mask as usize))
         }
         Selection::Ccd0 {
             mask,
@@ -493,29 +510,33 @@ fn chosen(mode: Mode) -> Option<usize> {
                 listed(mask),
                 listed(allowed as u64),
             );
-            Some(mask as usize)
+            Some((mask as usize, mask as usize))
         }
         Selection::HomogeneousManyCore {
-            mask,
+            title_mask,
+            frame_mask,
             total_cores,
             title_cores,
+            frame_cores,
         } => {
-            let reserved_cores = total_cores - title_cores;
-            let reserved_mask = (allowed as u64) & !mask;
+            let bg_cores = total_cores - title_cores - frame_cores;
+            let bg_mask = (allowed as u64) & !(title_mask | frame_mask);
             tracing::info!(
                 total_cores,
                 title_cores,
-                reserved_cores,
-                bound = listed(mask),
-                reserved = listed(reserved_mask),
-                "thread placement: homogeneous many-core CPU ({total_cores} physical cores): binding title and GPU \
-                 frame threads to the first {title_cores} physical cores ({}), leaving {reserved_cores} physical cores \
-                 ({}) uncontended for background PSO compilation, DirectStorage decompression, audio DSP and D3D12 \
-                 driver threads",
-                listed(mask),
-                listed(reserved_mask),
+                frame_cores,
+                bg_cores,
+                title_bound = listed(title_mask),
+                frame_bound = listed(frame_mask),
+                bg_reserved = listed(bg_mask),
+                "thread placement: homogeneous many-core CPU ({total_cores} physical cores): 3-zone physical core \
+                 isolation active — title threads on {title_cores} cores ({}), GPU submission & frame-pacer threads on \
+                 {frame_cores} dedicated cores ({}), and {bg_cores} cores ({}) reserved for background PSO/DirectStorage/audio",
+                listed(title_mask),
+                listed(frame_mask),
+                listed(bg_mask),
             );
-            Some(mask as usize)
+            Some((title_mask as usize, frame_mask as usize))
         }
         Selection::AllAlike { dual_ccd_hint } => {
             if dual_ccd_hint {
@@ -554,9 +575,13 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_masks`]'s title or frame processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let Some((title_mask, frame_mask)) = bound_masks() else { return };
+    let mask = match side {
+        Side::Title => title_mask,
+        Side::Layer => frame_mask,
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -797,22 +822,27 @@ mod tests {
     }
 
     #[test]
-    fn many_core_18c_36t_reserves_4_background_cores_in_fast_mode() {
+    fn many_core_18c_36t_splits_14_title_2_frame_2_background_cores_in_fast_mode() {
         let cores = smt_cores(18, 0, 0);
         let allowed = (1u64 << 36) - 1;
         let caches = vec![(45 << 20, allowed)];
         let (sel, fallback) = select_affinity(Mode::Fast, &cores, &caches, allowed).unwrap();
         assert!(!fallback);
+        let expected_title = (1u64 << 28) - 1;
+        let expected_frame = ((1u64 << 32) - 1) ^ expected_title;
         assert_eq!(
             sel,
             Selection::HomogeneousManyCore {
-                mask: (1u64 << 28) - 1,
+                title_mask: expected_title,
+                frame_mask: expected_frame,
                 total_cores: 18,
                 title_cores: 14,
+                frame_cores: 2,
             }
         );
-        assert_eq!(listed((1u64 << 28) - 1), "0-27");
-        assert_eq!(listed(allowed & !((1u64 << 28) - 1)), "28-35");
+        assert_eq!(listed(expected_title), "0-27");
+        assert_eq!(listed(expected_frame), "28-31");
+        assert_eq!(listed(allowed & !(expected_title | expected_frame)), "32-35");
     }
 
     #[test]
@@ -822,14 +852,18 @@ mod tests {
         let half0 = (1u64 << 18) - 1;
         let half1 = allowed ^ half0;
         let caches = vec![(22_544_384, half0), (22_544_384, half1)];
+        let expected_title = (1u64 << 28) - 1;
+        let expected_frame = ((1u64 << 32) - 1) ^ expected_title;
 
         let (fast_sel, _) = select_affinity(Mode::Fast, &cores, &caches, allowed).unwrap();
         assert_eq!(
             fast_sel,
             Selection::HomogeneousManyCore {
-                mask: (1u64 << 28) - 1,
+                title_mask: expected_title,
+                frame_mask: expected_frame,
                 total_cores: 18,
                 title_cores: 14,
+                frame_cores: 2,
             }
         );
 

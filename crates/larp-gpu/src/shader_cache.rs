@@ -77,7 +77,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// programs marked non-uniform, every `LARP_` switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes.
 fn host_values(hash: &mut blake3::Hasher) {
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(b"kestrel-next-shader-abi-v1");
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // So are the view heap's null slot (it differs by host GPU) and the
     // null slot that ends the title's slots there (it follows from the

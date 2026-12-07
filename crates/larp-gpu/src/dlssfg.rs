@@ -1790,10 +1790,31 @@ fn shown_pacing() {
     );
 }
 
+/// Requests 1 ms Windows scheduler / timer granularity once so frame-pacer
+/// `wait_timeout` sleeps do not suffer 15.625 ms default tick overshoot.
+fn enable_high_res_timer() {
+    #[cfg(windows)]
+    {
+        static ENABLED: Once = Once::new();
+        ENABLED.call_once(|| {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(uPeriod: u32) -> u32;
+            }
+            // SAFETY: sets 1 ms process multimedia timer resolution for smooth pacing.
+            unsafe {
+                let _ = timeBeginPeriod(1);
+            }
+        });
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
+    enable_high_res_timer();
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    const SPIN_MARGIN: Duration = Duration::from_micros(1500);
     let mut presenting = held(&PRESENTING);
     loop {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
@@ -1802,7 +1823,16 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    if rem > SPIN_MARGIN {
+                        WAITING.wait_timeout(presenting, rem - SPIN_MARGIN).unwrap_or_else(|e| e.into_inner()).0
+                    } else {
+                        drop(presenting);
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        held(&PRESENTING)
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown)) = p.waiting.pop_front()
