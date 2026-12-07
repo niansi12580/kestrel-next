@@ -781,23 +781,15 @@ fn context_slots_dword_stub(base: usize, s: &Subrender, threads: usize) -> Vec<u
     stub
 }
 
-/// Picks the default parallel recording thread count from the host's logical
-/// processor count so 6C/8C CPUs are not oversubscribed while 12C–18C+ CPUs
-/// break past the old 8-thread wall automatically.
-fn default_recording_threads(most: usize, logical_cpus: usize) -> usize {
-    let target = if logical_cpus >= 32 {
-        12
-    } else if logical_cpus >= 24 {
-        10
-    } else {
-        8
-    };
-    target.min(most)
+/// Picks the default parallel recording thread count (`8`, the hard structural
+/// ceiling of the title's 12-slot `[res + 0x88 + ctx_id * 8]` resource header
+/// mask `0x75e7eb8 = 0x0fff` and 8-slot `context_slots` array).
+fn default_recording_threads(most: usize, _logical_cpus: usize) -> usize {
+    8.min(most)
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for (`5`..=`most`, up to 14), else scaled to
-/// the host CPU ([`default_recording_threads`]).
+/// `LARP_SUBRENDER_WORKERS` asks for (`5..=8`), else `8`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
@@ -824,9 +816,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
-    // Up to 14 recording threads (4-bit waiter tag `(tid + 1) << 28` holds 1..=15;
-    // context slot mask widened from 8-bit to 32-bit when > 8).
-    let max_threads = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(14);
+    // Hard cap at 8 recording threads: main/compute contexts + 8 subrender
+    // contexts consume the title's 12 inline resource-header slots (`0x0fff` at
+    // `0x75e7eb8`, `[res + 0x88 + ctx_id * 8]`) and 8 `context_slots` entries.
+    let max_threads = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
     let Some(threads) = asked(max_threads) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
@@ -1000,28 +993,22 @@ mod tests {
     const RETAIL_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
     #[test]
-    fn default_recording_threads_scales_with_logical_cpus() {
-        assert_eq!(default_recording_threads(14, 12), 8);
-        assert_eq!(default_recording_threads(14, 16), 8);
-        assert_eq!(default_recording_threads(14, 24), 10);
-        assert_eq!(default_recording_threads(14, 32), 12);
-        assert_eq!(default_recording_threads(14, 36), 12);
+    fn default_recording_threads_respects_hard_8_thread_struct_cap() {
+        assert_eq!(default_recording_threads(8, 12), 8);
+        assert_eq!(default_recording_threads(8, 24), 8);
+        assert_eq!(default_recording_threads(8, 36), 8);
     }
 
     #[test]
-    fn two_run_index_and_tag_mapping_round_trips_all_14_threads() {
+    fn index_and_tag_mapping_round_trips_all_added_threads() {
         let s = larp_game::hooks::hooks(RETAIL_HASH)
             .and_then(|h| h.subrender)
             .expect("retail subrender table");
-        assert_eq!(s.added, &[21, 22, 23, 24, 25, 40, 41, 42, 43]);
+        assert_eq!(s.added, &[21, 22, 23, 24, 25]);
         let d1 = s.added[0] - BUILT as u8;
-        let d2 = s.added[5] - (BUILT as u8 + 5) - d1;
-        for tid in 0..(BUILT + s.added.len()) {
+        for tid in 0..8 {
             let mut idx = tid as u8;
             if idx >= BUILT as u8 {
-                if idx >= BUILT as u8 + 5 {
-                    idx += d2;
-                }
                 idx += d1;
             }
             let expected_idx = if tid < BUILT { tid as u8 } else { s.added[tid - BUILT] };
@@ -1029,14 +1016,9 @@ mod tests {
 
             let mut tag = u32::from(idx);
             if idx >= s.added[0] {
-                if idx >= s.added[5] {
-                    tag -= u32::from(d2);
-                }
                 tag -= u32::from(d1);
             }
             assert_eq!(tag as usize, tid, "thread {tid} tag mismatch");
         }
-        assert_eq!(widened_slot_alloc(s).len(), s.context_slot_alloc.old.len());
-        assert_eq!(widened_slot_free(s).len(), s.context_slot_free.old.len());
     }
 }

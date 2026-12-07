@@ -350,8 +350,10 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     },
     flag_at: 0x1110,
     index_at: 0x1294,
-    // Two non-colliding runs `[21..=25]` and `[40..=43]` (9 added slots -> up
-    // to 14 recording threads, fitting the 4-bit waiter tag `(tid + 1) << 28`
-    // and avoiding every multi-row stride gap `{5, 6, 7, 10, 12, 14}`).
-    added: &[21, 22, 23, 24, 25, 40, 41, 42, 43],
+    // Five non-colliding added slots `[21..=25]`; `apps/larp/src/subrender.rs`
+    // caps active recording threads at 8 because every heap-allocated RAGE
+    // GPU resource embeds a fixed 12-slot inline array at `[res + 0x88 + ctx_id * 8]`
+    // allocated from the 12-bit mask `0x75e7eb8 = 0x0fff` (shared with main/compute
+    // contexts) and an 8-slot context state array at `0x75e7084`.
+    added: &[21, 22, 23, 24, 25],
 };
