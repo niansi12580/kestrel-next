@@ -272,7 +272,9 @@ const AXES: [&str; 10] = [
     "LookUp",
 ];
 
-/// Darner's own `bindings.ini`, for when `LARP_MNK_BINDINGS` names none.
+/// Default PC bindings when `LARP_MNK_BINDINGS` names none: in this title
+/// `A` is Jump on foot and Handbrake in vehicles (`Space`), while `X` is
+/// Run/Sprint on foot (`Shift`).
 const DEFAULT_BINDINGS: &str = "\
 Sensitivity = 0.135
 MoveUp = W
@@ -281,9 +283,9 @@ MoveLeft = A
 MoveRight = D
 RT = Mouse1
 LT = Mouse2
-A = Shift, Enter
+A = Space, Enter
 B = R, Backspace
-X = Space
+X = Shift
 Y = F
 LB = Tab
 RB = Q
@@ -494,16 +496,16 @@ pub fn printed_letters() -> [u8; 26] {
 }
 
 /// Seat-aware button translation in `VehicleSeat::Driver`:
-/// - On foot `Space` is Jump (`X`) and `Shift` is Sprint (`A`), whereas in a
-///   vehicle the console title maps Handbrake to `A`: remap `Space` (`X`) -> `A`
-///   and suppress `Shift` (`A`/`LS`) so `Shift` accelerates/leans forward
-///   instead of slamming the handbrake.
+/// - On foot `Space` is Jump (`A`) and `Shift` is Run/Sprint (`X`), while in a
+///   vehicle `A` is Handbrake: keep `Space` on `A` (even if a custom file
+///   bound `Space` to `X`) and suppress `Shift` (`X`/`A`/`LS`) so `Shift`
+///   accelerates/leans forward instead of pressing a face button.
 /// - Suppress `Ctrl` (`LS`/`RS`) while driving so `Ctrl` pitches/wheelies back
 ///   without honking, and map `E`/`H` fallback keys to Horn (`LS`).
 fn driver_remap_button(vk: u8, bit: u32) -> Option<u32> {
     match (vk, bit) {
         (0x20, X | A) => Some(A),
-        (0x10 | 0xA0 | 0xA1, A | LEFT_STICK) => None,
+        (0x10 | 0xA0 | 0xA1, X | A | LEFT_STICK) => None,
         (0x11 | 0xA2 | 0xA3, LEFT_STICK | RIGHT_STICK) => None,
         (b'E', RIGHT_SHOULDER) | (b'H', RIGHT_STICK) => Some(LEFT_STICK),
         _ => Some(bit),
@@ -1044,14 +1046,15 @@ mod tests {
     #[test]
     fn darners_default_file_parses() {
         let b = parse(DEFAULT_BINDINGS).unwrap();
-        assert!(b.buttons.contains(&(0x20, X)));
+        assert!(b.buttons.contains(&(0x20, A)));
+        assert!(b.buttons.contains(&(0x10, X)));
         assert_eq!(b.axes[5], vec![b'W']);
     }
 
     #[test]
     fn a_bound_key_drives_only_its_binding() {
-        // Space is A in the table and X in the file: X alone.
-        let pad = stand_in_pad(&held(&[0x20]), VehicleSeat::None);
+        // Shift is LS in the stand-in table and X in DEFAULT_BINDINGS: X alone on foot.
+        let pad = stand_in_pad(&held(&[0xA0]), VehicleSeat::None);
         assert_eq!(pad.buttons, X);
     }
 
@@ -1069,19 +1072,19 @@ mod tests {
     }
 
     #[test]
-    fn driving_swaps_space_to_handbrake_and_shift_to_throttle_lean_without_braking() {
-        // Space: Jump (X) on foot, Handbrake (A) when driving.
+    fn on_foot_and_driving_space_and_shift_follow_pc_defaults() {
+        // Space: Jump (A) on foot, Handbrake (A) when driving.
         let space = held(&[0x20]);
-        assert_eq!(stand_in_pad(&space, VehicleSeat::None).buttons, X);
-        assert_eq!(stand_in_pad(&space, VehicleSeat::Passenger).buttons, X);
+        assert_eq!(stand_in_pad(&space, VehicleSeat::None).buttons, A);
+        assert_eq!(stand_in_pad(&space, VehicleSeat::Passenger).buttons, A);
         assert_eq!(stand_in_pad(&space, VehicleSeat::Driver).buttons, A);
 
-        // Shift: Sprint (A) on foot, Throttle (RT) + Lean/Pitch Forward (+1.0) without Handbrake (A) when driving.
+        // Shift: Run/Sprint (X) on foot, Throttle (RT) + Lean/Pitch Forward (+1.0) without X/A when driving.
         let lshift = held(&[0xA0]);
         let foot_shift = stand_in_pad(&lshift, VehicleSeat::None);
-        assert_eq!(foot_shift.buttons, A);
+        assert_eq!(foot_shift.buttons, X);
         let drv_shift = stand_in_pad(&lshift, VehicleSeat::Driver);
-        assert_eq!(drv_shift.buttons & A, 0, "Shift must not pull handbrake while driving");
+        assert_eq!(drv_shift.buttons & (A | X), 0, "Shift must not press A or X while driving");
         assert_eq!(drv_shift.right_trigger, 1.0);
         assert_eq!(drv_shift.left_y, 1.0);
 
