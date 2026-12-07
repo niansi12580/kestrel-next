@@ -32,7 +32,8 @@
 //! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
 //! the pad when a host pad is in use as well.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -582,9 +583,59 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
 // The mouse.
 // ---------------------------------------------------------------------------
 
+const LIVE_US: u64 = 100_000;
+const BLEND_US: u64 = 1_500;
+
+#[derive(Default)]
+struct CameraMotion {
+    pending: VecDeque<(u64, i32, i32)>,
+    /// `(block, when, delta)` of the last hand-out, for the second camera.
+    blend: Option<(usize, u64, (i32, i32))>,
+}
+
+impl CameraMotion {
+    fn discard_stale(&mut self, now: u64) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|&(at, _, _)| now.saturating_sub(at) >= LIVE_US)
+        {
+            self.pending.pop_front();
+        }
+    }
+
+    fn take(&mut self, block: usize, now: u64, had_look: bool) -> (i32, i32) {
+        if let Some((previous, at, delta)) = self.blend
+            && block != 0
+            && previous != 0
+            && block != previous
+            && now.saturating_sub(at) < BLEND_US
+        {
+            return delta;
+        }
+        if !had_look {
+            self.pending.clear();
+        }
+        self.discard_stale(now);
+        let delta = self
+            .pending
+            .drain(..)
+            .fold((0i32, 0i32), |(dx, dy), (_, x, y)| {
+                (dx.wrapping_add(x), dy.wrapping_add(y))
+            });
+        self.blend = Some((block, now, delta));
+        delta
+    }
+}
+
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static MOTION: Mutex<CameraMotion> = Mutex::new(CameraMotion {
+    pending: VecDeque::new(),
+    blend: None,
+});
+static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static WHEEL_DX: AtomicI32 = AtomicI32::new(0);
+static WHEEL_DY: AtomicI32 = AtomicI32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The player has not let the mouse go with F6.
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
@@ -592,9 +643,6 @@ static USER_WANTS: AtomicBool = AtomicBool::new(true);
 static LATCHED: AtomicU32 = AtomicU32::new(0);
 /// Buttons held when the mouse was taken: not given to the title until let go.
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
-/// The block and time of the last delta handed out, and the delta: both of
-/// the title's look cameras may ask within one frame.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 /// The weapon wheel's stick, from the mouse, and whether the wheel was open.
 static WHEEL: Mutex<(f32, f32, bool)> = Mutex::new((0.0, 0.0, false));
 
@@ -602,24 +650,24 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
-/// The mouse's motion since the last call, for the look hook; repeated for
-/// the second camera that asks within 1.5 ms.
+pub(crate) fn clear_camera_motion() {
+    let mut motion = lock(&MOTION);
+    motion.pending.clear();
+    motion.blend = None;
+}
+
+/// Keep individual raw-mouse packets recent across a camera hitch (`LIVE_US`),
+/// and replay the same motion to the title's second look camera during a blend
+/// (`BLEND_US`).
 pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     if !mouse_captured() {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        clear_camera_motion();
         return (0, 0);
     }
+    let mut motion = lock(&MOTION);
     let now = now_us();
-    let mut latch = lock(&BLEND_LATCH);
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != 0 && last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
-        return (last_dx, last_dy);
-    }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    motion.take(block, now, last != 0)
 }
 
 /// Asks for raw mouse input on the title's window (its own thread).
@@ -676,9 +724,20 @@ pub(crate) fn on_raw_input(lparam: isize) {
     // SAFETY: a mouse's data.
     let mouse = unsafe { &raw.data.mouse };
     // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
-    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && mouse_captured() {
+        let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if mousehook::cached_radial_wheel_active() {
+            WHEEL_DX.fetch_add(dx, Ordering::Relaxed);
+            WHEEL_DY.fetch_add(dy, Ordering::Relaxed);
+        } else if !mousehook::active() || mousehook::gameplay_live() {
+            let mut motion = lock(&MOTION);
+            let now = now_us();
+            motion.discard_stale(now);
+            motion.pending.push_back((now, dx, dy));
+        }
     }
 }
 
@@ -741,8 +800,9 @@ fn apply_capture(capture: bool) {
     if CAPTURED.swap(capture, Ordering::SeqCst) == capture {
         return;
     }
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    clear_camera_motion();
+    WHEEL_DX.store(0, Ordering::Relaxed);
+    WHEEL_DY.store(0, Ordering::Relaxed);
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
         // Buttons already down (the click that took it) stay the player's own.
@@ -809,13 +869,13 @@ pub(crate) fn toggle_capture() {
 /// The mouse buttons as the pad, by seat, and the weapon wheel's stick.
 fn mouse_pad(seat: VehicleSeat) -> PadState {
     let mut pad = PadState::default();
-    let wheel = mouse_captured() && mousehook::is_radial_wheel_active();
+    let wheel = mouse_captured() && mousehook::cached_radial_wheel_active();
     {
         let mut w = lock(&WHEEL);
         if wheel {
             let (dx, dy) = (
-                RAW_DX.swap(0, Ordering::AcqRel),
-                RAW_DY.swap(0, Ordering::AcqRel),
+                WHEEL_DX.swap(0, Ordering::AcqRel),
+                WHEEL_DY.swap(0, Ordering::AcqRel),
             );
             let (mut x, mut y) = (w.0 + dx as f32 * *WHEEL_SENS, w.1 - dy as f32 * *WHEEL_SENS);
             let len = (x * x + y * y).sqrt();
@@ -830,8 +890,9 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
         } else if w.2 {
             // The wheel closed: what the mouse did on it does not turn the camera.
             *w = (0.0, 0.0, false);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            WHEEL_DX.store(0, Ordering::Relaxed);
+            WHEEL_DY.store(0, Ordering::Relaxed);
+            clear_camera_motion();
         }
     }
     if !mouse_captured() {
@@ -924,5 +985,20 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn camera_hitch_drops_stale_packets_and_keeps_fresh_aim_for_both_cameras() {
+        let mut motion = CameraMotion::default();
+        assert_eq!(motion.take(1, 1, false), (0, 0));
+        motion.pending.extend([
+            (2, 500, 500),
+            (50_000, 100, 100),
+            (50_001, 3, -2),
+            (149_999, -1, 4),
+        ]);
+        assert_eq!(motion.take(1, 150_000, true), (2, 2));
+        assert_eq!(motion.take(2, 150_500, true), (2, 2));
+        assert_eq!(motion.take(1, 151_000, true), (0, 0));
     }
 }

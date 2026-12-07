@@ -207,7 +207,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "kn-recomp"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "tracing",
  "windows-sys",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "larp"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -223,12 +223,14 @@ dependencies = [
  "kn-recomp",
  "larp-core",
  "larp-game",
+ "larp-gpu",
  "larp-hle",
  "larp-loader",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
  "memchr",
+ "mimalloc",
  "tracing",
  "walkdir",
  "windows-sys",
@@ -236,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -245,11 +247,11 @@ dependencies = [
 
 [[package]]
 name = "larp-formats"
-version = "0.3.2"
+version = "0.4.0"
 
 [[package]]
 name = "larp-game"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -263,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -284,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "larp-hle"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "larp-core",
@@ -302,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -317,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pe"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "object",
  "thiserror",
@@ -325,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -336,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -351,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -369,6 +371,15 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "log"
@@ -403,6 +414,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "nu-ansi-term"

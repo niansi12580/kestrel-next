@@ -181,16 +181,16 @@ pub fn stream_budget_status() -> String {
 }
 
 /// Computes the automatic stream-pool cap for discrete GPUs with limited VRAM:
-/// - `< 6.84 GiB` (6 GB GPUs): `1280 MB`
-/// - `6.84 .. 9.28 GiB` (8 GB GPUs): `1600 MB`
+/// - `< 6.84 GiB` (6 GB GPUs): `1536 MB`
+/// - `6.84 .. 9.28 GiB` (8 GB GPUs): `1984 MB` (heavy-mission safe ceiling; paired with Dynamic VRAM Watermark Texture Governor at 82%/92%)
 /// - `>= 9.28 GiB` (10 GB / 12 GB / 16 GB / 24 GB GPUs): `None` (title default untouched)
 pub(crate) const fn auto_stream_budget_bytes(dedicated_vram_bytes: u64) -> Option<u64> {
     if dedicated_vram_bytes == 0 {
         None
     } else if dedicated_vram_bytes < (7_000 << 20) {
-        Some(1280 << 20)
+        Some(1536 << 20)
     } else if dedicated_vram_bytes < (9_500 << 20) {
-        Some(1600 << 20)
+        Some(1984 << 20)
     } else {
         None
     }
@@ -1092,8 +1092,8 @@ mod auto_budget_tests {
     #[test]
     fn auto_stream_budget_targets_6gb_and_8gb_cards_and_leaves_10gb_plus_untouched() {
         assert_eq!(auto_stream_budget_bytes(0), None);
-        assert_eq!(auto_stream_budget_bytes(6_000 << 20), Some(1280 << 20)); // 6 GB GPU
-        assert_eq!(auto_stream_budget_bytes(8_000 << 20), Some(1600 << 20)); // 8 GB GPU
+        assert_eq!(auto_stream_budget_bytes(6_000 << 20), Some(1536 << 20)); // 6 GB GPU
+        assert_eq!(auto_stream_budget_bytes(8_000 << 20), Some(1984 << 20)); // 8 GB GPU
         assert_eq!(auto_stream_budget_bytes(10_000 << 20), None); // 10 GB GPU
         assert_eq!(auto_stream_budget_bytes(12_000 << 20), None); // 12 GB GPU
         assert_eq!(auto_stream_budget_bytes(24_000 << 20), None); // 24 GB GPU

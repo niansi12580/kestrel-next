@@ -26,6 +26,17 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// Per-thread lock-free global Rust allocator (Microsoft mimalloc v3), eliminating
+/// system-heap lock contention across shader translation, DirectStorage, and
+/// parallel command-list recording workers without overriding title CRT `malloc`.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
 #[derive(Parser)]
 #[command(
     name = "kestrel-next",

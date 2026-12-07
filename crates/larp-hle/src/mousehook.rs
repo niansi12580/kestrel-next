@@ -17,7 +17,9 @@
 //! waits for the hook's prologue to match that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
@@ -60,6 +62,7 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +70,41 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
+/// Cached radial-wheel flag refreshed on the input poll so `look_returned` avoids
+/// walking the HUD table on the camera thread.
+static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64
+}
+
+pub fn active() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
+/// Refreshes the cached radial-wheel state from the input poll thread.
+pub fn refresh_radial_wheel_cache() -> bool {
+    let open = is_radial_wheel_active();
+    let was_open = RADIAL_WHEEL_CACHED.swap(open, Ordering::Relaxed);
+    if open && !was_open {
+        mnk::clear_camera_motion();
+    }
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    open
+}
+
+/// Fast cached radial-wheel check for the camera thread and raw-input path;
+/// falls back to `is_radial_wheel_active()` only when the poll cache is stale.
+pub fn cached_radial_wheel_active() -> bool {
+    let cached_at = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    if cached_at != 0 && now_us().saturating_sub(cached_at) <= RADIAL_HINT_MAX_AGE_US {
+        RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        is_radial_wheel_active()
+    }
+}
 
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
@@ -127,7 +165,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+    if !mnk::native_mouse_enabled() || cached_radial_wheel_active() {
         return;
     }
     let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
@@ -243,19 +281,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
+    if base == 0 || !gameplay_live_at(base) {
         return false;
     }
     // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return false;
-        }
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
@@ -266,6 +296,22 @@ pub fn is_radial_wheel_active() -> bool {
         }
     }
     false
+}
+
+pub(crate) fn gameplay_live() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && gameplay_live_at(base)
+}
+
+fn gameplay_live_at(base: usize) -> bool {
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+            && *((base + USER_PAUSE) as *const u8) == 0
+            && *((base + MENU_PAUSE) as *const u8) == 0
+            && *((base + SYS_PAUSE) as *const u8) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+    }
 }
 
 /// Whether the title is on a pause menu, the map, a front-end or modal
