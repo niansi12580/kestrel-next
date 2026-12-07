@@ -10,8 +10,8 @@
 
 ## Key Features / 核心特性
 
-- **Gen-2 UMA Placeholder VMM & ~7–8 GB RAM Footprint（二代硬件页表直映架构）**
-  - Uses Win32 `VirtualAlloc2` + `MapViewOfFile3` hardware page-table aliasing instead of ~30 GB post-hoc shadow copies, keeping host RAM usage around ~7–8 GB.
+- **Gen-2 UMA Placeholder VMM, ~7–8 GB RAM & 8GB GPU Dynamic VRAM Guard（二代硬件页表直映与 8G 显卡动态防爆显存护航）**
+  - Uses Win32 `VirtualAlloc2` + `MapViewOfFile3` hardware page-table aliasing (~7–8 GB host RAM) paired with a zero-config **8GB GPU Protection Suite**: automatic `1600 MB` / `1280 MB` stream-pool & 10-category budget scaling on 8GB/6GB GPUs (`F10` `流式显存池上限`), a real-time **Dynamic VRAM Watermark Texture Governor** (`F10` `纹理细节 = 自动`, holding 100% sharp textures until VRAM reaches 82%/92% and recovering smoothly), Placed Resource alias-pool sharing, and tighter 60% shadow-buffer placement to reserve dedicated VRAM for render targets & frame generation.
 - **DXR 1.1 Inline Raytracing, Native Wave32 Acceleration, FSR 3.1.6 / DLSS & Anti-Lag 2（硬件光追、原生 Wave32 加速、多后端帧生成与低延迟）**
   - Auto-adaptive **native `Wave32` SIMD32 shader translation** on NVIDIA and AMD RDNA 3 / RDNA 4 (`RX 7000` / `RX 9000`, selectable via `F10` `wave_mode`: `Auto / Wave32 / Wave64`; keeps `Wave64` on RDNA 2), RX 6000/7000/9000 crash protections & self-learning DRED shader fallback, 86 SM 6.6 HLSL compute replacements, out-of-the-box NVIDIA DLSS + DLSS-FG + Reflex & AMD FSR 3.1.6 + FSR-FG + Anti-Lag 2.
 - **Lock-Free D3D12 Recording, Lock-Free 8-Thread Subrender & 3D Gameplay PSO Auto-Freeze（无锁命令录制、8 线程无锁并行录制与 3D 场景后台编译自动冻结）**

@@ -133,8 +133,9 @@ if (-not $TitleExe -or -not (Test-Path -LiteralPath $TitleExe)) {
     exit 1
 }
 
-# Detect discrete GPU vendor (prefer NVIDIA VEN_10DE over integrated Radeon iGPUs on Ryzen systems)
+# Detect discrete GPU vendor and true 64-bit physical VRAM (Win32_VideoController.AdapterRAM caps at 4 GiB)
 $GpuVendor = 'unknown'
+$MaxVramMb = 0
 try {
     $gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)
     if ($gpus | Where-Object { $_.PNPDeviceID -match 'VEN_10DE' -or $_.AdapterCompatibility -match 'NVIDIA' }) {
@@ -144,7 +145,33 @@ try {
     } elseif ($gpus | Where-Object { $_.PNPDeviceID -match 'VEN_8086' }) {
         $GpuVendor = 'intel'
     }
+    $dispKeys = Get-ChildItem -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '^\d{4}$' }
+    foreach ($dk in $dispKeys) {
+        $props = Get-ItemProperty -LiteralPath $dk.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue
+        if ($null -ne $props) {
+            $qw = $props.'HardwareInformation.qwMemorySize'
+            $bytes = 0L
+            if ($qw -is [byte[]] -and $qw.Length -ge 8) {
+                $bytes = [BitConverter]::ToInt64($qw, 0)
+            } elseif ($null -ne $qw) {
+                $bytes = [int64]$qw
+            }
+            $mb = [int]($bytes / 1MB)
+            if ($mb -gt $MaxVramMb) { $MaxVramMb = $mb }
+        }
+    }
 } catch {}
+
+$IsLowVramGpu = ($MaxVramMb -gt 0 -and $MaxVramMb -le 9200)
+if ($IsLowVramGpu) {
+    if ($effectiveConsole -eq 'series-x' -and $env:LARP_FORCE_SERIES_X -ne '1') {
+        Write-Host "  [8GB VRAM Guard] Detected $MaxVramMb MB GPU: auto-switching from Series X to Series S profile to prevent VRAM overflow." -ForegroundColor Yellow
+        $effectiveConsole = 'series-s'
+    } else {
+        Write-Host "  [8GB VRAM Guard] Detected $MaxVramMb MB GPU: dynamic VRAM watermark governor + auto stream-pool cap active." -ForegroundColor Green
+    }
+}
 
 # Auto-apply NVIDIA 2048 MiB driver shader heap once (prevents 0x887A0005 Device Lost on 60k+ pipelines)
 if ($GpuVendor -eq 'nvidia' -and -not $DryRun) {
@@ -160,14 +187,15 @@ if ($GpuVendor -eq 'nvidia' -and -not $DryRun) {
     }
 }
 
-# Seed unlocked F10 settings.ini on first launch tailored to NVIDIA (DLSS + DLSS-FG + Reflex) vs AMD (FSR + FSR-FG)
+# Seed unlocked F10 settings.ini on first launch tailored to NVIDIA/AMD and <=8GB vs >=10GB VRAM
 if ($DetectedTitleId) {
     $TitleDataDir = Join-Path $DataDir $DetectedTitleId
     New-Item -ItemType Directory -Path $TitleDataDir -Force | Out-Null
     $SettingsIni = Join-Path $TitleDataDir 'settings.ini'
     if (-not (Test-Path -LiteralPath $SettingsIni)) {
-        $hasDlssDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
+        $hasDlssDll   = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
         $hasDlssFgDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlssg.dll')
+        $upMode       = if ($IsLowVramGpu) { 'balanced' } else { 'quality' }
         if ($GpuVendor -eq 'nvidia' -and $hasDlssDll) {
             $fgLine = if ($hasDlssFgDll) { 'frame_generation = 2x' } else { 'frame_generation = off' }
             $fgGen  = if ($hasDlssFgDll) { 'frame_generator = dlss' } else { 'frame_generator = default' }
@@ -176,10 +204,12 @@ if ($DetectedTitleId) {
                 "resolution = $Resolution",
                 'borderless = on',
                 'upscaler = dlss',
-                'upscaler_mode = quality',
+                "upscaler_mode = $upMode",
                 $fgLine,
                 $fgGen,
                 'reflex = on',
+                'texture_detail = auto',
+                'stream_budget = auto',
                 'darner_mouse = on',
                 ''
             ) -join "`n"
@@ -189,9 +219,11 @@ if ($DetectedTitleId) {
                 "resolution = $Resolution",
                 'borderless = on',
                 'upscaler = fsr',
-                'upscaler_mode = quality',
+                "upscaler_mode = $upMode",
                 'frame_generation = 2x',
                 'frame_generator = fsr',
+                'texture_detail = auto',
+                'stream_budget = auto',
                 'darner_mouse = on',
                 ''
             ) -join "`n"

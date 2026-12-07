@@ -155,6 +155,47 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// Sentinel for automatic VRAM-sized stream pool budget (`0`).
+pub const STREAM_BUDGET_AUTO: u64 = 0;
+/// Sentinel disabling automatic stream pool lowering even on <= 8 GB GPUs (`u64::MAX`).
+pub const STREAM_BUDGET_UNLIMITED: u64 = u64::MAX;
+
+static SETTINGS_STREAM_BUDGET: AtomicU64 = AtomicU64::new(STREAM_BUDGET_AUTO);
+static ACTIVE_STREAM_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the requested stream pool budget from `settings.ini` / `LARP_STREAM_BUDGET`:
+/// `None` or `Some(0)` = auto (1600 MB on 8 GB GPUs, 1280 MB on 6 GB GPUs, full on >= 10 GB GPUs),
+/// `Some(STREAM_BUDGET_UNLIMITED)` = keep title's full console budget, else explicit bytes.
+pub fn ask_stream_budget(bytes: Option<u64>) {
+    SETTINGS_STREAM_BUDGET.store(bytes.unwrap_or(STREAM_BUDGET_AUTO), Relaxed);
+}
+
+/// Status text for the `F10` Stream pool budget option.
+pub fn stream_budget_status() -> String {
+    let active = ACTIVE_STREAM_BUDGET.load(Relaxed);
+    if active > 0 {
+        format!("Active this run: {} MB.", active >> 20)
+    } else {
+        String::new()
+    }
+}
+
+/// Computes the automatic stream-pool cap for discrete GPUs with limited VRAM:
+/// - `< 6.84 GiB` (6 GB GPUs): `1280 MB`
+/// - `6.84 .. 9.28 GiB` (8 GB GPUs): `1600 MB`
+/// - `>= 9.28 GiB` (10 GB / 12 GB / 16 GB / 24 GB GPUs): `None` (title default untouched)
+pub(crate) const fn auto_stream_budget_bytes(dedicated_vram_bytes: u64) -> Option<u64> {
+    if dedicated_vram_bytes == 0 {
+        None
+    } else if dedicated_vram_bytes < (7_000 << 20) {
+        Some(1280 << 20)
+    } else if dedicated_vram_bytes < (9_500 << 20) {
+        Some(1600 << 20)
+    } else {
+        None
+    }
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
@@ -165,40 +206,40 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio.
-///
-/// The title's budgets are constants its graphics init sets by the console
-/// it sees (`xmem_set_stream_budgets`: the pool's and one for each
-/// category), sized for a console's memory; it asks the system nothing.
-/// The card's memory the layer takes for streamed textures and buffers
-/// follows what the title streams, so a card with less memory than the
-/// console needs the title to stream less, and the budgets are the title's
-/// own means for that: its fit lowers the level caps of the lowest
-/// priority owners of a category that is over its budget, and a hand-out
-/// past the pool's is refused. Lowering the pool's alone would refuse
-/// loads without telling the fit what to thin, hence the categories.
-///
-/// Called from [`open`]: the title's init calls the pager's init right
-/// after it has set the budgets and has read the pool's for nothing but
-/// that call's arguments, and no hand-out comes before it. A budget is a
-/// multiple of 64 KiB, as the title counts its use (a small page is
-/// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    ACTIVE_STREAM_BUDGET.store(own, Relaxed);
+
+    let cli_asked = ASKED.load(Relaxed);
+    let settings_asked = SETTINGS_STREAM_BUDGET.load(Relaxed);
+    let (raw_asked, source) = if cli_asked != 0 {
+        (cli_asked, "--stream-budget")
+    } else if settings_asked == STREAM_BUDGET_UNLIMITED {
+        return;
+    } else if settings_asked != STREAM_BUDGET_AUTO {
+        (settings_asked, "settings stream_budget")
+    } else {
+        let vram = crate::host::host()
+            .and_then(|h| h.dedicated_vram_bytes())
+            .unwrap_or(0);
+        match auto_stream_budget_bytes(vram) {
+            Some(auto_bytes) => (auto_bytes, "auto 8GB VRAM guard"),
+            None => return,
+        }
+    };
+
+    let asked = raw_asked & !0xFFFF;
+    if asked == 0 {
+        return;
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            source,
+            "streamed memory: requested stream budget is not below the title's, which stays"
         );
         return;
     }
@@ -216,9 +257,10 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    ACTIVE_STREAM_BUDGET.store(asked, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({source}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),
@@ -1041,4 +1083,19 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod auto_budget_tests {
+    use super::auto_stream_budget_bytes;
+
+    #[test]
+    fn auto_stream_budget_targets_6gb_and_8gb_cards_and_leaves_10gb_plus_untouched() {
+        assert_eq!(auto_stream_budget_bytes(0), None);
+        assert_eq!(auto_stream_budget_bytes(6_000 << 20), Some(1280 << 20)); // 6 GB GPU
+        assert_eq!(auto_stream_budget_bytes(8_000 << 20), Some(1600 << 20)); // 8 GB GPU
+        assert_eq!(auto_stream_budget_bytes(10_000 << 20), None); // 10 GB GPU
+        assert_eq!(auto_stream_budget_bytes(12_000 << 20), None); // 12 GB GPU
+        assert_eq!(auto_stream_budget_bytes(24_000 << 20), None); // 24 GB GPU
+    }
 }

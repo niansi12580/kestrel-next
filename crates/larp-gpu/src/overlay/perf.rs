@@ -546,7 +546,11 @@ mod sampler {
             rows.push(line("RAM", ram_str, Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), over(g[0])));
+                let vram_val = match crate::cardmem::active_auto_texture_drop() {
+                    Some(drop) => format!("{:.1} / {:.1} GB · -{drop}M", gb(g[0][1]), gb(g[0][0])),
+                    None => format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])),
+                };
+                rows.push(line("VRAM", vram_val, over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(

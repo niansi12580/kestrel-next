@@ -208,6 +208,8 @@
     "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
     "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
     "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze raz przy starcie",
+    "setting.stream_budget.about": "Limit puli strumieniowania: Auto ogranicza karty 8 GB do 1600 MB i 6 GB do 1280 MB (pełny budżet od 10 GB), chroniąc karty 8 GB przed przepełnieniem VRAM. Działa od kolejnego uruchomienia.",
+    "setting.stream_budget.label": "Limit puli strum.",
     "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra itp.).",
     "setting.subsurface_scatter_quality.label": "Rozpraszanie podpow.",
     "setting.sync_interval.about": "Odświeżenia ekranu na klatkę; ustawia FPS tylko przy limicie 0.",

@@ -52,8 +52,12 @@ pub enum Target {
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
-    /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
+    /// for (`larp_gpu::cardmem` `ask_texture_drop_mode`): -1 auto VRAM guard, 0 to 2.
     TextureDetail,
+    /// Title streaming pool budget cap (`larp_gpu::pager::ask_stream_budget`):
+    /// 0 auto (1600 MB on 8 GB GPUs, 1280 MB on 6 GB GPUs, full on >= 10 GB GPUs),
+    /// -1 full console budget, or explicit MB (1280..=2048).
+    StreamBudget,
     /// Dynamic distant-LOD CPU frame-rate governor (`kn_recomp::lod`): 0 off,
     /// or target native FPS (20, 25, 30, 45).
     AdaptiveLod,
@@ -90,7 +94,8 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::TextureDetail => Some("full"),
+            Target::TextureDetail => Some("auto (dynamic VRAM watermark governor)"),
+            Target::StreamBudget => Some("auto (1600 MB on 8 GB GPUs, full on >= 10 GB GPUs)"),
             Target::AdaptiveLod => Some("off"),
             Target::WaveMode => Some("auto (Wave32 on NVIDIA / RDNA 3-4, Wave64 on RDNA 2)"),
             Target::Language => Some("English"),
@@ -114,6 +119,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::StreamBudget
             | Target::AdaptiveLod
             | Target::WaveMode
             | Target::FirstPerson
@@ -407,11 +413,33 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed texture resolution: auto keeps 100% full detail while VRAM is comfortable and smoothly steps down 1-2 mip levels only if VRAM exceeds 82%/92% of budget (preventing 8 GB GPU PCIe stutter); or fix full / 1-2 levels down manually.",
         target: Target::TextureDetail,
-        choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
+        choices: &[
+            c("auto", -1.0),
+            c("full", 0.0),
+            c("1 level down", 1.0),
+            c("2 levels down", 2.0),
+        ],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "stream_budget",
+        page: Page::Picture,
+        label: "Stream pool budget",
+        about: "Cap on the title's streaming pool and 10 category budgets: auto caps 8 GB GPUs at 1600 MB and 6 GB GPUs at 1280 MB (leaving >= 10 GB GPUs at full console budget) so 8 GB cards evict old assets cleanly instead of overflowing VRAM. Takes effect at next start.",
+        target: Target::StreamBudget,
+        choices: &[
+            c("auto", 0.0),
+            c("1280 MB", 1280.0),
+            c("1536 MB", 1536.0),
+            c("1792 MB", 1792.0),
+            c("2048 MB", 2048.0),
+            c("full", -1.0),
+        ],
+        when: When::Start("the title's streaming pool and category budgets are sized once at startup"),
+        env: Some("LARP_STREAM_BUDGET"),
     },
     Setting {
         key: "adaptive_lod",

@@ -285,10 +285,28 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::DarnerMouse => match text.trim() {
+        Target::TextureDetail => match text.trim() {
+            "-1" => Some(-1.0),
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" if s.target == Target::TextureDetail => Some(2.0),
+            "2" => Some(2.0),
+            t if t.eq_ignore_ascii_case("auto") => Some(-1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::StreamBudget => match text.trim() {
+            "0" => Some(0.0),
+            t if t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t if t.eq_ignore_ascii_case("full") || t.eq_ignore_ascii_case("unlimited") => Some(-1.0),
+            t => t
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_ascii_whitespace())
+                .parse::<u32>()
+                .ok()
+                .filter(|&mb| (512..=8192).contains(&mb))
+                .map(f64::from),
+        },
+        Target::FirstPerson | Target::DarnerMouse => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::AdaptiveLod => match text.trim() {
@@ -348,7 +366,23 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::TextureDetail => {
+            let mode = match value {
+                None => None,
+                Some(v) if v < 0.0 => None,
+                Some(v) => Some(v as u32),
+            };
+            larp_gpu::cardmem::ask_texture_drop_mode(mode);
+        }
+        Target::StreamBudget => {
+            let bytes = match value {
+                None => None,
+                Some(v) if v < 0.0 => Some(larp_gpu::pager::STREAM_BUDGET_UNLIMITED),
+                Some(v) if v == 0.0 => None,
+                Some(mb) => Some((mb as u64) << 20),
+            };
+            larp_gpu::pager::ask_stream_budget(bytes);
+        }
         Target::AdaptiveLod => larp_gpu::ask_adaptive_lod(value.unwrap_or(0.0) as u32),
         Target::WaveMode => larp_gpu::ask_wave_mode(value.map(|v| v as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -417,6 +451,7 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::StreamBudget => larp_gpu::pager::stream_budget_status(),
         Target::AdaptiveLod => larp_gpu::adaptive_lod_status(),
         Target::WaveMode => larp_gpu::wave_mode_status(),
         Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
@@ -761,6 +796,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::StreamBudget
             | Target::AdaptiveLod
             | Target::WaveMode
             | Target::FirstPerson
@@ -803,6 +839,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::StreamBudget
             | Target::AdaptiveLod
             | Target::WaveMode
             | Target::FirstPerson

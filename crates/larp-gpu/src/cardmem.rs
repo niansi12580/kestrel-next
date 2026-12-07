@@ -168,8 +168,31 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        if f.budget > 0 {
+            let pct = f.used.saturating_mul(100) / f.budget;
+            LAST_VRAM_PCT.store(pct, Relaxed);
+            let cur = AUTO_DROP_LEVEL.load(Relaxed) as u32;
+            let streak = AUTO_DROP_STREAK.load(Relaxed) as u32;
+            let (next, next_streak) = advance_auto_texture_drop(cur, streak, f.used, f.budget);
+            AUTO_DROP_STREAK.store(u64::from(next_streak), Relaxed);
+            if next != cur {
+                AUTO_DROP_LEVEL.store(u64::from(next), Relaxed);
+                if TEXTURE_DROP_MODE.load(Relaxed) as u32 == TEXTURE_DROP_AUTO {
+                    tracing::info!(
+                        from = cur,
+                        to = next,
+                        used_mb = f.used >> 20,
+                        budget_mb = f.budget >> 20,
+                        vram_pct = pct,
+                        "card memory: dynamic VRAM governor adjusted streamed texture mip drop"
+                    );
+                }
+            }
+        }
     }
     (l.figures, l.heaps)
 }
@@ -180,23 +203,73 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
-/// The texture detail the player asked for (`larp_game` `settings.rs`
-/// `Target::TextureDetail`): how many levels below the title's choice every
-/// streamed texture is asked for, 0 to 2. The title's own band choice is
-/// replaced whole by one that takes this many bands off its answer
-/// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
-/// levels through its own jobs and sets its own views. Textures loaded
-/// whole with their resource have no bands and keep every level.
-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// Sentinel for automatic VRAM-watermark-driven texture detail (`Target::TextureDetail`).
+pub const TEXTURE_DROP_AUTO: u32 = u32::MAX;
+
+/// Consecutive frames below a recovery watermark required before stepping back up in quality.
+const AUTO_RECOVERY_FRAMES: u32 = 30;
+
+/// Pure hysteresis step for the Dynamic VRAM Watermark Texture Governor:
+/// - Steps down 1 mip immediately at `>= 82%` of DXGI budget (`~5.8 GB` on an 8 GB GPU).
+/// - Steps down 2 mips immediately at `>= 92%` of DXGI budget (`~6.5 GB` on an 8 GB GPU).
+/// - Recovers `2 -> 1` after 30 frames `<= 80%`, and `1 -> 0` (100% full textures) after
+///   30 frames `<= 68%`. High-VRAM GPUs (`12–24 GB` at `< 80%` load) stay at `0` continuously.
+pub(crate) fn advance_auto_texture_drop(
+    current: u32,
+    streak: u32,
+    used: u64,
+    budget: u64,
+) -> (u32, u32) {
+    if budget == 0 {
+        return (current, 0);
+    }
+    let cur = current.min(MOST_TEXTURE_DROP);
+    let pct = used.saturating_mul(100) / budget;
+    if pct >= 92 && cur < 2 {
+        return (2, 0);
+    }
+    if pct >= 82 && cur < 1 {
+        return (1, 0);
+    }
+    if cur == 2 && pct <= 80 {
+        let s = streak + 1;
+        return if s >= AUTO_RECOVERY_FRAMES { (1, 0) } else { (2, s) };
+    }
+    if cur == 1 && pct <= 68 {
+        let s = streak + 1;
+        return if s >= AUTO_RECOVERY_FRAMES { (0, 0) } else { (1, s) };
+    }
+    (cur, 0)
+}
+
+/// Selected texture-drop mode: [`TEXTURE_DROP_AUTO`] (default) or explicit `0..=2`.
+static TEXTURE_DROP_MODE: AtomicU64 = AtomicU64::new(TEXTURE_DROP_AUTO as u64);
+/// Live mip drop computed by the Dynamic VRAM Governor (`0..=2`).
+static AUTO_DROP_LEVEL: AtomicU64 = AtomicU64::new(0);
+static AUTO_DROP_STREAK: AtomicU64 = AtomicU64::new(0);
+static LAST_VRAM_PCT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
+/// Sets an explicit manual texture mip drop (`0..=2`).
 pub fn ask_texture_drop(levels: u32) {
-    let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+    ask_texture_drop_mode(Some(levels));
+}
+
+/// Sets the texture detail mode: `None` or `Some(TEXTURE_DROP_AUTO)` enables the
+/// Dynamic VRAM Watermark Governor; `Some(0..=2)` fixes manual mip drop levels.
+pub fn ask_texture_drop_mode(mode: Option<u32>) {
+    let encoded = match mode {
+        None | Some(TEXTURE_DROP_AUTO) => u64::from(TEXTURE_DROP_AUTO),
+        Some(levels) => u64::from(levels.min(MOST_TEXTURE_DROP)),
+    };
+    if TEXTURE_DROP_MODE.swap(encoded, Relaxed) != encoded {
+        if encoded == u64::from(TEXTURE_DROP_AUTO) {
+            tracing::info!("card memory: streamed texture detail set to auto (dynamic VRAM watermark governor)");
+        } else {
+            tracing::info!("card memory: streamed textures {encoded} levels below the title's choice");
+        }
     }
 }
 
@@ -205,9 +278,24 @@ pub fn ask_texture_drop(levels: u32) {
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses (lock-free single atomic load).
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let mode = TEXTURE_DROP_MODE.load(Relaxed) as u32;
+    if mode == TEXTURE_DROP_AUTO {
+        (AUTO_DROP_LEVEL.load(Relaxed) as u32).min(MOST_TEXTURE_DROP)
+    } else {
+        mode.min(MOST_TEXTURE_DROP)
+    }
+}
+
+/// Returns `Some(levels)` when the Dynamic VRAM Governor is actively stepping down
+/// streamed textures (`levels > 0` in `auto` mode), for the `F9` HUD indicator.
+pub(crate) fn active_auto_texture_drop() -> Option<u32> {
+    if TEXTURE_DROP_MODE.load(Relaxed) as u32 != TEXTURE_DROP_AUTO {
+        return None;
+    }
+    let lvl = (AUTO_DROP_LEVEL.load(Relaxed) as u32).min(MOST_TEXTURE_DROP);
+    (lvl > 0).then_some(lvl)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -215,13 +303,21 @@ pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
 }
 
-/// The texture detail's line for the menu: empty when it takes effect.
+/// The texture detail's line for the menu.
 pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
-    } else {
-        larp_core::i18n::text("status.texture_drop_inactive").to_owned()
+    if !TEXTURE_DROP_PLACED.load(Relaxed) {
+        return larp_core::i18n::text("status.texture_drop_inactive").to_owned();
     }
+    if TEXTURE_DROP_MODE.load(Relaxed) as u32 == TEXTURE_DROP_AUTO {
+        let lvl = (AUTO_DROP_LEVEL.load(Relaxed) as u32).min(MOST_TEXTURE_DROP);
+        let pct = LAST_VRAM_PCT.load(Relaxed);
+        return if lvl == 0 {
+            format!("Auto VRAM guard: full detail ({pct}% VRAM).")
+        } else {
+            format!("Auto VRAM guard: -{lvl} mip active ({pct}% VRAM).")
+        };
+    }
+    String::new()
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
@@ -233,15 +329,27 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// VRAM ceiling for placing general CPU/GPU shadow buffer copies on the card
+/// instead of host RAM: 60% on `<= 9 GiB` budget GPUs (8 GB / 6 GB cards,
+/// reserving 40% of dedicated VRAM for render targets, frame-gen, and streamed
+/// textures), and 80% on `>= 10 GiB` GPUs.
+pub(crate) const fn place_limit(budget: u64) -> u64 {
+    if budget < (9 << 30) {
+        budget / 10 * 6
+    } else {
+        budget / 10 * 8
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under [`place_limit`] (`60%` on 8 GB cards, `80%` on `>= 10 GB` cards).
+/// Copies are made as the world loads, before its textures and targets are
+/// on the card. With no figures, it may. What was allowed since the frame's
+/// look is counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= place_limit(f.budget);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -351,4 +459,49 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_vram_governor_steps_down_immediately_and_recovers_with_hysteresis() {
+        let budget_8gb = 7_200u64 << 20; // ~7.03 GiB DXGI budget on an 8 GB GPU
+
+        // Indoor / comfortable VRAM (5.0 GB / 7.2 GB = 69%) -> stays at 0 (full detail).
+        assert_eq!(advance_auto_texture_drop(0, 0, 5_000 << 20, budget_8gb), (0, 0));
+
+        // City entry reaches 83% (6.0 GB / 7.2 GB) -> immediately drops 1 mip level.
+        assert_eq!(advance_auto_texture_drop(0, 0, 6_000 << 20, budget_8gb), (1, 0));
+
+        // Heavy spike reaches 93% (6.7 GB / 7.2 GB) -> immediately drops 2 mip levels.
+        assert_eq!(advance_auto_texture_drop(1, 0, 6_700 << 20, budget_8gb), (2, 0));
+
+        // Dropping back to 78% (5.6 GB) takes 30 frames to step from 2 -> 1.
+        let (mut lvl, mut streak) = (2, 0);
+        for i in 1..AUTO_RECOVERY_FRAMES {
+            (lvl, streak) = advance_auto_texture_drop(lvl, streak, 5_600 << 20, budget_8gb);
+            assert_eq!((lvl, streak), (2, i));
+        }
+        (lvl, streak) = advance_auto_texture_drop(lvl, streak, 5_600 << 20, budget_8gb);
+        assert_eq!((lvl, streak), (1, 0));
+
+        // Dropping back to 65% (4.68 GB) takes 30 frames to step from 1 -> 0 (full detail).
+        for _ in 0..AUTO_RECOVERY_FRAMES {
+            (lvl, streak) = advance_auto_texture_drop(lvl, streak, 4_680 << 20, budget_8gb);
+        }
+        assert_eq!((lvl, streak), (0, 0));
+
+        // 24 GB GPU at 10 GB usage (43%) stays permanently at 0 (full detail).
+        assert_eq!(advance_auto_texture_drop(0, 0, 10 << 30, 23 << 30), (0, 0));
+    }
+
+    #[test]
+    fn place_limit_reserves_extra_vram_headroom_on_8gb_cards() {
+        let budget_8gb = 7_200u64 << 20;
+        let budget_24gb = 22_500u64 << 20;
+        assert_eq!(place_limit(budget_8gb), budget_8gb / 10 * 6);
+        assert_eq!(place_limit(budget_24gb), budget_24gb / 10 * 8);
+    }
 }

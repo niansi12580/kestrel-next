@@ -13081,6 +13081,7 @@ impl Meter {
         self.frame_drawn = now_drawn;
         crate::pipeline::note_frame_draws(frame_draws);
         step_adaptive_lod(frame_us, frame_draws);
+        let _ = crate::cardmem::figures();
         let hook = FRAME_TELEMETRY_HOOK.load(Ordering::Acquire);
         if hook != 0 {
             // SAFETY: `set_frame_telemetry_hook` only stores `fn(u32, u64)`.
@@ -14021,6 +14022,12 @@ impl Host {
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let s = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
         (!s.is_empty()).then_some(s)
+    }
+
+    /// Physical dedicated VRAM size of the host adapter in bytes (`DXGI_ADAPTER_DESC1::DedicatedVideoMemory`).
+    pub(crate) fn dedicated_vram_bytes(&self) -> Option<u64> {
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        (desc.DedicatedVideoMemory > 0).then_some(desc.DedicatedVideoMemory as u64)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
