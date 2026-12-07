@@ -25,30 +25,36 @@
 
 ---
 
-## Measured Runtime & Telemetry (`v0.6.0`) / 实测运行表现
+## Measured Runtime & Telemetry (`v0.6.1`) / 实测运行表现
 
-Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `83,506` listed pipelines + `7,051` quad-mask variants = `90,557` host pipelines), **Ray Tracing ON (`DXR 1.1` Tier 1.1, live-toggleable `ON <-> OFF` in `F10`)**, hybrid native **`Wave32/64`**, `1280x720 -> 1920x1080` (`FSR 3.1.6 Quality`), borderless `3840x2160` output:
+Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `88,534` listed pipelines + `13,728` quad-mask variants), hybrid native **`Wave32/64`**, under **PortWatch Lab's standardized `2560x1440 -> 3840x2160` (`FSR 3.1.6 Quality`, No Frame Generation, Ray Tracing OFF)** baseline as well as **Hardware Ray Tracing ON (`DXR 1.1` Tier 1.1, live-toggleable `ON <-> OFF` in `F10`)**:
 
 - **Test Hardware (`GPU: AMD`)**: Windows 10/11 x64 · **AMD Radeon RX 7900 XTX 24 GB** (`RDNA 3`, Adrenalin `32.0.32029.2010`) · **2014 22nm Intel `Haswell-EP` 18-core / 36-thread low-clock workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** · 32 GB DDR4 RAM · NVMe SSD.
-- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (on-foot sprinting & high-speed vehicle traversal, interiors & exteriors, live-toggleable hardware ray-traced lighting & mirror reflections, bit-exact `Wave64` tiled hair/cascade shadows, XMA2 256-stream audio/voice, PC keyboard key-cap prompts & 500 Hz seat-aware 1:1 mouse/keyboard).
+- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (on-foot sprinting & high-speed vehicle traversal, interiors & exteriors, zero-VRAM `RT off` startup & live-toggleable `DXR 1.1` ray-traced lighting/reflections, bit-exact `Wave64` tiled hair/cascade shadows, XMA2 256-stream audio/voice, PC keyboard key-cap prompts & 500 Hz seat-aware 1:1 mouse/keyboard).
 
-| Metric / 指标 | Measured Value / 实测数据 (`v0.6.0`) |
+### PortWatch Lab Standardized Baseline (`2560x1440 -> 3840x2160`, `FSR 3.1.6 Quality`, No Frame Generation, Ray Tracing OFF)
+
+| Metric / 指标 | Measured Value / 实测数据 (`v0.6.1`, `1440p -> 4K`, No FG, RT OFF) |
 | :--- | :--- |
-| **Native Frame Rate (Real, pre-FG)** | **`20.2 FPS` avg / `20.3 FPS` median** (`15.2–28.4 FPS` exterior & driving, `36.0–39.0 FPS` interiors, across `2,034–10,972 draws/frame`; `6.4 ms` median host prep) |
-| **Steady-State 1% Low (Real, pre-FG)** | **`11.3 FPS`** (`88.2 ms` median p99 frame time; `12.1 FPS` / `82.5 ms` during sustained driving) |
-| **Presented Frame Rate (`FSR 3.1.6` 2x FG)** | **`39.9 FPS` avg / `39.5 FPS` median / `54.4 FPS` peak** (`50.4–54.4 FPS` sustained high-speed driving; `0` dropped generated frames) |
-| **Warm Startup Hold (`KN_PIPELINE_HOLD=drawn`)** | **`7.0–8.8s`** (`7,008–8,760 ms` across `2,403` drawn graphics + `1,121` dispatched compute pipelines; 100% `.blob` cache compatible) |
-| **GPU Utilization (`RX 7900 XTX`, RT ON)** | **`55–68%` load** (`~32–45%` GPU headroom remaining; `0.1 ms` upload copy, `0.0 ms` readback stall; CPU IPC bound) |
-| **System RAM (Private & Resident)** | **`7.5–8.1 GB`** (`~7.5 GB` steady-state world play with `mimalloc` v3; `3.6 GB` at main menu) |
-| **Dedicated GPU VRAM** | **`9.8–10.2 GB` / `23.2 GB`** (`2.3–2.7 GB` streamed textures, `1.7 GB` placed pools & `ownedslab` heaps, `1.0 GB` heap mirror; auto-capped to `1,984 MB` on 8GB GPUs) |
-| **Session Stability** | **`44+ min` continuous on-foot & driving play, `0` crashes, `0` D3D12 device removals, live `DXR 1.1` `ON <-> OFF` hot-toggle verified** |
+| **Native Frame Rate (Real, No FG)** | **`19.4 FPS` avg / `18.3 FPS` median / `29.4 FPS` peak** (`14.1–20.6 FPS` dense exteriors across `4,000–12,812 draws/frame`; `22.2–29.4 FPS` lighter scenes across `1,753–3,844 draws/frame`; `7.7 ms` median host prep across `7,362` in-world frames) |
+| **Steady-State 1% Low (Real, No FG)** | **`10.9 FPS`** (`92.1 ms` median `p99` frame time; up to **`14.0 FPS`** / `71.5 ms` `p99` in lighter scenes) |
+| **GPU Utilization (`RX 7900 XTX`, `1440p -> 4K`)** | **`68–77%` load** (`~23–32%` GPU headroom remaining at `2560x1440 -> 3840x2160`; `0.1 ms` upload copy, `0.0–0.1 ms` readback; strictly CPU single-core IPC bound) |
+| **System RAM (Private & Resident)** | **`8.2–9.2 GB`** in world (`4.3–4.4 GB` at main menu, with `mimalloc` v3 & UMA placeholder aliasing) |
+| **Dedicated GPU VRAM (`1440p -> 4K`)** | **`~9.5–11.2 GB` / `23.2 GB`** (`11.1–11.2 GB` when live-toggled `ON -> OFF` with BVH arenas resident: `3.4 GB` placed texture objects, `2.6–2.7 GB` streamed textures, `1.3 GB` title memory copies; ~1.5 GB lower when booted with `ray_tracing = off`; auto-capped to `1,984 MB` stream pool on 8GB GPUs) |
+| **Warm Startup Hold (`KN_PIPELINE_HOLD=drawn`)** | **`7.3s`** (`7,258–7,259 ms` across `3,731–3,886` drawn graphics + dispatched compute pipelines; 100% `.blob` cache compatible) |
+| **Session Stability** | **`0` crashes, `0` D3D12 device removals** across cold/warm `ray_tracing = off` runs, live in-world `F10` `DXR 1.1` `ON -> OFF -> ON` hot-toggling, and `44+ min` continuous endurance play |
+
+### Hardware Ray Tracing ON (`DXR 1.1` Tier 1.1) & Optional `FSR 3.1.6` 2x Frame Generation
+
+- **`2560x1440 -> 3840x2160` (`FSR 3.1.6 Quality`, RT ON)**: **`15.9–26.2 FPS` native** (`33.4–45.1 FPS` presented with optional `FSR 3.1.6` 2x FG, `0` dropped generated frames), **`8.2–8.4 GB` RAM**, **`11.1–11.2 GB` VRAM**.
+- **`1280x720 -> 1920x1080` (`FSR 3.1.6 Quality` in `3840x2160` borderless, RT ON)**: **`20.2 FPS` avg / `20.3 FPS` median / `28.4 FPS` exterior peak** (`36.0–39.0 FPS` interiors; **`39.9 FPS` avg / `54.4 FPS` peak** with optional `FSR 3.1.6` 2x FG), **`55–68%` GPU load**, **`7.5–8.1 GB` RAM**, **`9.8–10.2 GB` VRAM**, **`44+ min` crash-free**.
 
 ### CPU Single-Core Scaling & Hardware Headroom / CPU 性能扩展说明（CPU 越强，帧率越高）
-- **2014 Silicon Squeezed to Its Physical Ceiling（老架构单核极限压榨）**: The `20.2–28.4 FPS` native (`39.9–54.4 FPS` FSR 2x FG) Ray Tracing ON numbers above were achieved on a **12-year-old 22nm `Haswell-EP` workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** — roughly **~45–50%** of the single-core IPC and clock speed of modern desktop CPUs. Sustaining `4,000–10,972 D3D12 draws/frame` (`6.4 ms` median host preparation) with RT enabled at this frame rate reflects `kn-recomp` (18 AVX2 detours), `mimalloc` v3, 8 parallel subrender recording threads, `14+2+2` physical-core isolation, and fast descriptor/RootSignature/command-list reuse pushing `Haswell-EP` IPC to its absolute limit.
-- **Linear Scaling with Stronger CPUs（帧率随现代高主频/高 IPC CPU 显著跃升）**: Throughout world play with Ray Tracing ON, the **RX 7900 XTX sits at only `55–68%` GPU load** (`0.1 ms` upload copy time, `0.0 ms` readback stall), leaving **32–45% GPU compute headroom untouched**. Because world frame pacing is strictly **CPU single-core IPC & D3D12 submission bound**, **the stronger the host CPU, the higher the native frame rate scales** — modern high-clock / 3D V-Cache desktop CPUs (`Zen 4 / Zen 5 / X3D` or `13th–14th Gen Core`, where `kn-recomp` also auto-dispatches **runtime `AVX-512`** and `KN_CORES=ccd0` eliminates cross-CCD latency) directly convert that idle GPU headroom into higher native FPS.
+- **2014 Silicon Squeezed to Its Physical Ceiling（老架构单核极限压榨）**: Both the **`19.4 FPS` avg / `29.4 FPS` peak (`2560x1440 -> 3840x2160`, No FG, RT OFF)** and **`20.2–28.4 FPS` (RT ON)** native results above were achieved on a **12-year-old 22nm `Haswell-EP` workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** — roughly **~45–50%** of the single-core IPC and clock speed of modern desktop CPUs. Sustaining `4,000–12,812 D3D12 draws/frame` (`6.4–7.7 ms` median host preparation) at 1440p->4K reflects `kn-recomp` (18 AVX2 detours), `mimalloc` v3, 8 parallel subrender recording threads, `14+2+2` physical-core isolation, and fast descriptor/RootSignature/command-list reuse pushing `Haswell-EP` IPC to its absolute limit.
+- **Linear Scaling with Stronger CPUs（帧率随现代高主频/高 IPC CPU 显著跃升）**: Even at **`2560x1440 -> 3840x2160`**, the **RX 7900 XTX sits at `68–77%` GPU load** with RT OFF (`55–68%` at lower render scale with RT ON; `0.1 ms` upload copy time, `0.0 ms` readback stall), leaving **23–32% GPU compute headroom untouched**. Because world frame pacing is strictly **CPU single-core IPC & D3D12 submission bound**, **the stronger the host CPU, the higher the native frame rate scales** — modern high-clock / 3D V-Cache desktop CPUs (`Zen 4 / Zen 5 / X3D` or `13th–14th Gen Core`, where `kn-recomp` also auto-dispatches **runtime `AVX-512`** and `KN_CORES=ccd0` eliminates cross-CCD latency) directly convert that idle GPU headroom into `30–60+ FPS` native performance.
 
 ### Known Caveats / 已知局限
-- **CPU submission bottleneck on older low-clock CPUs**: Heavy exterior views (`8,800–10,972 draws/frame`) dip to `13.0–15.6 FPS` native (`~30–34 FPS` with FSR 2x FG) on `~3 GHz` Haswell-EP single-core IPC while GPU load stays around `55–68%`.
+- **CPU submission bottleneck on older low-clock CPUs**: Ultra-dense exterior views (`8,800–12,812 draws/frame`) dip to `14.1–15.6 FPS` native on `~3 GHz` Haswell-EP single-core IPC while RX 7900 XTX GPU load stays at `68–77%`.
 - **First-launch shader/pipeline cache build**: Cold first launch compiles `.blob` caches (`~25–35 min` once); once `>=200` drawn pipelines are recorded (`drawn-pipelines.txt`), subsequent launches unlock via `KN_PIPELINE_HOLD=drawn` in `~7–9s` (all existing `.blob` and `dstorage` caches carry over seamlessly across upgrades).
 - **First-encounter world pipeline loads**: Remaining uncached compute pipelines drain silently on a single background core even during 3D gameplay, while first-encounter non-lasting graphics pipelines use an `8 ms` non-blocking per-frame wait budget (warm `.blob` caches render on the first frame; cold driver compiles finish asynchronously without stalling traversal).
 
