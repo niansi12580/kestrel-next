@@ -25,31 +25,32 @@
 
 ---
 
-## Measured Runtime & Telemetry (`v0.2.1`) / 实测运行表现
+## Measured Runtime & Telemetry (`v0.4.3`) / 实测运行表现
 
-Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `83,506` listed pipelines + `7,051` quad-mask variants = `90,557` host pipelines), **Ray Tracing ON (`DXR 1.1` Tier 1.1)**, `1280x720 -> 1920x1080` (`FSR 3.1.6 Quality`), borderless `3840x2160` output:
+Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `83,506` listed pipelines + `7,051` quad-mask variants = `90,557` host pipelines), **Ray Tracing ON (`DXR 1.1` Tier 1.1)**, hybrid native **`Wave32/64`**, `1280x720 -> 1920x1080` (`FSR 3.1.6 Quality`), borderless `3840x2160` output:
 
 - **Test Hardware (`GPU: AMD`)**: Windows 10/11 x64 · **AMD Radeon RX 7900 XTX 24 GB** (`RDNA 3`, Adrenalin `32.0.32029.2010`) · **2014 22nm Intel `Haswell-EP` 18-core / 36-thread low-clock workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** · 32 GB DDR4 RAM · NVMe SSD.
-- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (character control, interiors & exteriors, hardware ray-traced lighting & mirror reflections, XMA2 audio/voice, PC keyboard key-cap prompts & 1:1 mouse camera).
+- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (on-foot & high-speed vehicle traversal, interiors & exteriors, hardware ray-traced lighting & mirror reflections, bit-exact `Wave64` tiled hair/cascade shadows, XMA2 256-stream audio/voice, PC keyboard key-cap prompts & 500 Hz seat-aware 1:1 mouse/keyboard).
 
-| Metric / 指标 | Measured Value / 实测数据 (`v0.2.1`) |
+| Metric / 指标 | Measured Value / 实测数据 (`v0.4.3`) |
 | :--- | :--- |
-| **Native Frame Rate (Real, pre-FG)** | **`18.5 FPS` avg / `18.6 FPS` median** (`12.6–23.8 FPS` across `2,438–10,508 draws/frame`) |
-| **Steady-State 1% Low (Real, pre-FG)** | **`10.3 FPS`** (`97.5 ms` median p99 frame time) |
-| **Presented Frame Rate (`FSR 3.1.6` 2x FG)** | **`35.3 FPS` avg / `36.4 FPS` median / `47.1 FPS` peak** (`0` dropped generated frames) |
-| **GPU Utilization (`RX 7900 XTX`, RT ON)** | **`55–58%` load** (`~42–45%` GPU headroom remaining; CPU IPC bound) |
-| **System RAM (Private & Resident)** | **`8.1 GB` peak** (`8,268 MB` in world; `3.6 GB` at main menu) |
-| **Dedicated GPU VRAM** | **`9.8 GB` / `23.2 GB`** (`2.7 GB` streamed textures, `1.7 GB` placed pools, `976 MB` heap mirror) |
-| **Session Stability** | **`44+ min` continuous play, `0` crashes, `0` D3D12 device removals, `0` dropped draws** |
+| **Native Frame Rate (Real, pre-FG)** | **`20.2 FPS` avg / `20.3 FPS` median** (`15.2–28.4 FPS` exterior & driving, `36.0–39.0 FPS` interiors, across `2,034–10,972 draws/frame`; `6.4 ms` median host prep) |
+| **Steady-State 1% Low (Real, pre-FG)** | **`11.3 FPS`** (`88.2 ms` median p99 frame time; `12.1 FPS` / `82.5 ms` during sustained driving) |
+| **Presented Frame Rate (`FSR 3.1.6` 2x FG)** | **`39.9 FPS` avg / `39.5 FPS` median / `54.4 FPS` peak** (`50.4–54.4 FPS` sustained high-speed driving; `0` dropped generated frames) |
+| **Warm Startup Hold (`LARP_PIPELINE_HOLD=drawn`)** | **`7.0–8.8s`** (`7,008–8,760 ms` across `2,403` drawn graphics + `1,121` dispatched compute pipelines) |
+| **GPU Utilization (`RX 7900 XTX`, RT ON)** | **`55–68%` load** (`~32–45%` GPU headroom remaining; `0.1 ms` upload copy, `0.0 ms` readback stall; CPU IPC bound) |
+| **System RAM (Private & Resident)** | **`7.5–8.1 GB`** (`~7.5 GB` steady-state world play with `mimalloc` v3; `3.6 GB` at main menu) |
+| **Dedicated GPU VRAM** | **`9.8–10.2 GB` / `23.2 GB`** (`2.3–2.7 GB` streamed textures, `1.7 GB` placed pools & `ownedslab` heaps, `1.0 GB` heap mirror; auto-capped to `1,984 MB` on 8GB GPUs) |
+| **Session Stability** | **`44+ min` continuous on-foot & driving play, `0` crashes, `0` D3D12 device removals, `0` synchronous driving compile freezes** |
 
 ### CPU Single-Core Scaling & Hardware Headroom / CPU 性能扩展说明（CPU 越强，帧率越高）
-- **2014 Silicon Squeezed to Its Physical Ceiling（老架构单核极限压榨）**: The `18.5–23.8 FPS` native (`35–47 FPS` FSR 2x FG) Ray Tracing ON numbers above were achieved on a **12-year-old 22nm `Haswell-EP` workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** — roughly **~45–50%** of the single-core IPC and clock speed of modern desktop CPUs. Sustaining `4,000–10,500 D3D12 draws/frame` with RT enabled at this frame rate reflects `kn-recomp` (15 AVX2 detours), 8 parallel subrender recording threads, `14+4` physical-core isolation, and fast descriptor/command-list reuse pushing `Haswell-EP` IPC to its absolute limit.
-- **Linear Scaling with Stronger CPUs（帧率随现代高主频/高 IPC CPU 显著跃升）**: Throughout world play with Ray Tracing ON, the **RX 7900 XTX sits at only `55–58%` GPU load** (`0.1 ms` upload copy time, `0.0 ms` readback stall), leaving **>40% GPU compute headroom untouched**. Because world frame pacing is strictly **CPU single-core IPC & D3D12 submission bound**, **the stronger the host CPU, the higher the native frame rate scales** — modern high-clock / 3D V-Cache desktop CPUs (`Zen 4 / Zen 5 / X3D` or `13th–14th Gen Core`, where `kn-recomp` also auto-dispatches **runtime `AVX-512`** and `LARP_CORES=ccd0` eliminates cross-CCD latency) directly convert that idle GPU headroom into higher native FPS.
+- **2014 Silicon Squeezed to Its Physical Ceiling（老架构单核极限压榨）**: The `20.2–28.4 FPS` native (`39.9–54.4 FPS` FSR 2x FG) Ray Tracing ON numbers above were achieved on a **12-year-old 22nm `Haswell-EP` workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** — roughly **~45–50%** of the single-core IPC and clock speed of modern desktop CPUs. Sustaining `4,000–10,972 D3D12 draws/frame` (`6.4 ms` median host preparation) with RT enabled at this frame rate reflects `kn-recomp` (18 AVX2 detours), `mimalloc` v3, 8 parallel subrender recording threads, `14+2+2` physical-core isolation, and fast descriptor/RootSignature/command-list reuse pushing `Haswell-EP` IPC to its absolute limit.
+- **Linear Scaling with Stronger CPUs（帧率随现代高主频/高 IPC CPU 显著跃升）**: Throughout world play with Ray Tracing ON, the **RX 7900 XTX sits at only `55–68%` GPU load** (`0.1 ms` upload copy time, `0.0 ms` readback stall), leaving **32–45% GPU compute headroom untouched**. Because world frame pacing is strictly **CPU single-core IPC & D3D12 submission bound**, **the stronger the host CPU, the higher the native frame rate scales** — modern high-clock / 3D V-Cache desktop CPUs (`Zen 4 / Zen 5 / X3D` or `13th–14th Gen Core`, where `kn-recomp` also auto-dispatches **runtime `AVX-512`** and `LARP_CORES=ccd0` eliminates cross-CCD latency) directly convert that idle GPU headroom into higher native FPS.
 
 ### Known Caveats / 已知局限
-- **CPU submission bottleneck on older low-clock CPUs**: Heavy exterior views (`8,800–10,500 draws/frame`) dip to `12.6–14.6 FPS` native (`~27–30 FPS` with FSR 2x FG) on `~3 GHz` Haswell-EP single-core IPC while GPU load stays around `55–58%`.
-- **First-launch shader/pipeline cache build**: Cold first launch compiles `.blob` caches (`~35–40 min` once); once `>=200` drawn pipelines are recorded (`drawn-pipelines.txt`), subsequent launches unlock via `LARP_PIPELINE_HOLD=drawn` in `~14–17s`.
-- **First-encounter world pipeline loads**: Pipelines drawn for the first time in a new area load from disk `.blob` caches on demand (brief hitch on first encounter, then kept in `drawn-pipelines.txt` for future runs).
+- **CPU submission bottleneck on older low-clock CPUs**: Heavy exterior views (`8,800–10,972 draws/frame`) dip to `13.0–15.6 FPS` native (`~30–34 FPS` with FSR 2x FG) on `~3 GHz` Haswell-EP single-core IPC while GPU load stays around `55–68%`.
+- **First-launch shader/pipeline cache build**: Cold first launch compiles `.blob` caches (`~25–35 min` once); once `>=200` drawn pipelines are recorded (`drawn-pipelines.txt`), subsequent launches unlock via `LARP_PIPELINE_HOLD=drawn` in `~7–9s`.
+- **First-encounter world pipeline loads**: Remaining uncached compute pipelines drain silently on a single background core even during 3D gameplay, while first-encounter non-lasting graphics pipelines use an `8 ms` non-blocking per-frame wait budget (warm `.blob` caches render on the first frame; cold driver compiles finish asynchronously without stalling traversal).
 
 ---
 
@@ -59,8 +60,8 @@ Built on the open-source `GPL-3.0-or-later` foundations of **`larp`** (`gamingwi
 
 1. **`crates/kn-recomp` Gen-2 (18 Prologue-Verified AVX2 / Runtime AVX-512 Hot Detours + Prefetched SIMD Descriptor Fill + Adaptive CPU LOD)**:
    - Surgical native Rust replacements for 18 zero-overlap hot functions (allocator bump/alignment, adaptive distant-clutter LOD governor, shader parameter & open-hash lookup, AVX2 spatial radius/segment culling, TTAS critical-section & node spinlocks, MPMC queues/streaming bitmasks, and descriptor-slot clearing) with live `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` TLS index discovery, paired with a `_mm_prefetch` + 256-bit SIMD fast path for `descriptor_table_fill`.
-2. **Scene-Aware 3D Gameplay PSO Auto-Freeze, Lock-Free `ExclusiveCell` Recording & Native `Wave32` Shader Acceleration (`crates/larp-gpu`)**:
-   - Automatically freezes speculative background PSO compilation during active 3D gameplay (`>=250` draws/frame) and resumes in menus (`<150` draws/frame), replaces per-call `Mutex` locks on `CommandList` recording with lock-free `ExclusiveCell` + D3D12 fixed-function state coalescing, auto-enables native `Wave32` SIMD32 shader translation on NVIDIA and AMD RDNA 3 / RDNA 4 (`F10` `wave_mode`), and retains full RDNA 3 world-entry TDR protections and sub-millisecond `1 ms` spin-wait frame pacing.
+2. **Hitch-Free 3D PSO Scheduling, Lock-Free `ExclusiveCell` Recording, `ownedslab` Shared Heaps & Hybrid `Wave32/64` Shader Execution (`crates/larp-gpu`, `crates/larp-shader`)**:
+   - Freezes speculative background graphics PSO compilation during active 3D gameplay (`>=250` draws/frame) while draining remaining compute pipelines on a background worker and capping non-lasting graphics waits to `8 ms`/frame; replaces per-call `CommandList` `Mutex` locks with `ExclusiveCell` + state coalescing + `execute_own` `Present` fast-path + `ownedslab` 16 MiB shared D3D12 heaps + `ID3D12RootSignature` caching; runs hybrid native `Wave32/64` on AMD RDNA 3 / RDNA 4 (`Wave32` + `LanePairs` tiled-shadow pairing on NVIDIA, `Wave64` on RDNA 2).
 3. **3-Zone Many-Core (`14+2+2`) & Dual-CCD (`ccd0`) Scheduler + Lock-Free 8-Thread Parallel `subrender` Recording (`placement.rs`, `subrender.rs`)**:
    - Isolates title threads on the first 14 physical cores, dedicates 2 separate physical cores to `THREAD_PRIORITY_HIGHEST` D3D12 submission & frame-pacer threads, and leaves background cores for PSO/DirectStorage/audio; pairs with lock-free per-thread TLS + 64-shard `FxHash` state tracking across 8 parallel recording threads and whole-binary `x86-64-v3` (`AVX2+FMA+BMI2`) Fat-LTO codegen.
 4. **2x Supersampled Tactical Slate `F9` / `F10` Overlay & AMD/NVIDIA Plug-and-Play Launcher**:
