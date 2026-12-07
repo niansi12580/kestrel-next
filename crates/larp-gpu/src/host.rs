@@ -2824,7 +2824,20 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on("LARP_D3D12_DRED"))
+    *ON.get_or_init(|| match std::env::var("LARP_D3D12_DRED") {
+        Ok(raw) if !raw.trim().is_empty() => match parse_switch(Some(&raw)) {
+            Ok(on) => on,
+            Err(other) => {
+                tracing::warn!(
+                    variable = "LARP_D3D12_DRED",
+                    value = other,
+                    "environment switch has an unknown value; taken as on"
+                );
+                true
+            }
+        },
+        _ => cfg!(windows),
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -9792,10 +9805,6 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
-        // Signal the copy fence immediately after all copy uploads for this
-        // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
-        self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
