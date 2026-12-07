@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -53,8 +54,10 @@ pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod xefg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -65,6 +68,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -95,6 +99,8 @@ pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+#[cfg(test)]
+mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -124,7 +130,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, ask_borderless, borderless_status, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

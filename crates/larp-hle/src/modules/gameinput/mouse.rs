@@ -4,13 +4,13 @@
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
-//! - Natural PC GTA keybinds + customizable `controls.ini` beside `larp`
+//! - Natural PC action keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -55,6 +55,13 @@ static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
+/// Capture handoff across the F10 settings menu open/close lifecycle:
+/// 0 = idle, 1 = F10 released capture before the 8 ms poll thread opened the
+/// menu, 2 = menu observed open (re-capture once it closes).
+const MENU_CAP_IDLE: u8 = 0;
+const MENU_CAP_F10_PENDING: u8 = 1;
+const MENU_CAP_OPEN: u8 = 2;
+static MENU_CAPTURE: AtomicU8 = AtomicU8::new(MENU_CAP_IDLE);
 
 const MB_LEFT: u32 = 1 << 0;
 const MB_RIGHT: u32 = 1 << 1;
@@ -87,6 +94,11 @@ fn parse_vk(name: &str) -> Option<u8> {
         }
     }
     match s.as_str() {
+        "MOUSE1" | "LMB" | "LEFTMOUSE" => Some(0x01),
+        "MOUSE2" | "RMB" | "RIGHTMOUSE" => Some(0x02),
+        "MOUSE3" | "MMB" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" => Some(0x06),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
@@ -253,76 +265,107 @@ fn load_config() -> &'static Bindings {
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
         VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
 
-        let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-            for &name in names {
-                if let Some(raw) = custom.get(name) {
-                    let parsed: Vec<u8> = raw
-                        .split(',')
-                        .filter_map(|part| parse_vk(part.trim()))
-                        .collect();
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
-                }
-            }
-            vec![default]
-        };
-
-        // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
-        // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
-        // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
-        let mut buttons: Vec<(u8, u32)> = Vec::new();
-        let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-            for vk in key_for(names, default) {
-                buttons.push((vk, bit));
-            }
-        };
-        push_bind(&["menu", "start"], 0x1B, MENU);
-        push_bind(&["pause"], b'P', MENU);
-        push_bind(&["view", "back", "select"], b'V', VIEW);
-        push_bind(&["map"], b'M', MENU);
-        push_bind(&["a", "sprint"], 0x10, A);
-        push_bind(&["confirm"], 0x0D, A);
-        push_bind(&["x", "jump"], 0x20, X);
-        push_bind(&["b", "reload"], b'R', B);
-        push_bind(&["cancel"], 0x08, B);
-        push_bind(&["y", "enter_vehicle"], b'F', Y);
-        push_bind(&["interact"], b'E', RIGHT);
-        push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-        push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-        push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-        push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-        push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-        push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-        push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-        push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
-        buttons.push((b'1', UP));
-        buttons.push((b'2', DOWN));
-        buttons.push((b'3', LEFT));
-        buttons.push((b'4', RIGHT));
-
-        let single_key = |names: &[&str], default: u8| -> u8 {
-            key_for(names, default).into_iter().next().unwrap_or(default)
-        };
+        let bindings = build_bindings(&custom);
 
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
-            binds = buttons.len(),
+            binds = bindings.buttons.len(),
             "mouse & keyboard config ready"
         );
 
-        Bindings {
-            buttons,
-            left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-            right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-            move_up: single_key(&["moveup", "move_up"], b'W'),
-            move_down: single_key(&["movedown", "move_down"], b'S'),
-            move_left: single_key(&["moveleft", "move_left"], b'A'),
-            move_right: single_key(&["moveright", "move_right"], b'D'),
-        }
+        bindings
     })
+}
+
+fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("unbound")
+                {
+                    return Vec::new();
+                }
+                let parsed: Vec<u8> = trimmed
+                    .split(',')
+                    .filter_map(|part| parse_vk(part.trim()))
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        vec![default]
+    };
+
+    // Supports both larp controls.ini names (sprint, jump, melee, enter_vehicle, ...)
+    // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
+    // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
+    let mut buttons: Vec<(u8, u32)> = Vec::new();
+    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
+        for vk in key_for(names, default) {
+            buttons.push((vk, bit));
+        }
+    };
+    push_bind(&["menu", "start"], 0x1B, MENU);
+    push_bind(&["pause"], b'P', MENU);
+    push_bind(&["view", "back", "select"], b'V', VIEW);
+    push_bind(&["map"], b'M', MENU);
+    push_bind(&["a", "sprint"], 0x10, A);
+    push_bind(&["confirm"], 0x0D, A);
+    push_bind(&["x", "jump"], 0x20, X);
+    push_bind(&["b", "reload"], b'R', B);
+    push_bind(&["cancel"], 0x08, B);
+    push_bind(&["y", "enter_vehicle"], b'F', Y);
+    push_bind(&["interact"], b'E', RIGHT);
+    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
+    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
+    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
+    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
+    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
+    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
+    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
+    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // `melee`: additional keys for X beside jump's, none by default (#990).
+    for vk in key_for(&["melee"], 0) {
+        if vk != 0 {
+            buttons.push((vk, X));
+        }
+    }
+    buttons.push((b'1', UP));
+    buttons.push((b'2', DOWN));
+    buttons.push((b'3', LEFT));
+    buttons.push((b'4', RIGHT));
+
+    let single_key = |names: &[&str], default: u8| -> u8 {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("unbound")
+                {
+                    return 0;
+                }
+                if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
+                    return vk;
+                }
+            }
+        }
+        default
+    };
+
+    Bindings {
+        buttons,
+        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
+        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
+        move_up: single_key(&["moveup", "move_up"], b'W'),
+        move_down: single_key(&["movedown", "move_down"], b'S'),
+        move_left: single_key(&["moveleft", "move_left"], b'A'),
+        move_right: single_key(&["moveright", "move_right"], b'D'),
+    }
 }
 
 pub fn mouse_captured() -> bool {
@@ -359,33 +402,39 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     if prev == capture {
         return;
     }
-    unsafe {
-        if capture {
-            let mut rc = RECT::default();
-            if GetClientRect(hwnd, &mut rc) != 0 {
-                let mut tl = windows_sys::Win32::Foundation::POINT { x: rc.left, y: rc.top };
-                let mut br = windows_sys::Win32::Foundation::POINT { x: rc.right, y: rc.bottom };
-                ClientToScreen(hwnd, &mut tl);
-                ClientToScreen(hwnd, &mut br);
-                let clip = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-                ClipCursor(&clip);
+    if capture {
+        if !hwnd.is_null() {
+            unsafe {
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc) != 0 {
+                    let mut tl = windows_sys::Win32::Foundation::POINT { x: rc.left, y: rc.top };
+                    let mut br = windows_sys::Win32::Foundation::POINT { x: rc.right, y: rc.bottom };
+                    ClientToScreen(hwnd, &mut tl);
+                    ClientToScreen(hwnd, &mut br);
+                    let clip = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                    ClipCursor(&clip);
+                }
+                while ShowCursor(0) >= 0 {}
             }
-            while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look");
-        } else {
-            ClipCursor(std::ptr::null());
-            while ShowCursor(1) < 0 {}
-            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
-            if let Ok(mut f) = LOOK_FILTER.lock() {
-                f.vx = 0.0;
-                f.vy = 0.0;
-                f.last = None;
-                f.last_motion = None;
-            }
-            tracing::debug!("mouse: released");
         }
+        tracing::debug!("mouse: captured for camera look");
+    } else {
+        if !hwnd.is_null() {
+            unsafe {
+                ClipCursor(std::ptr::null());
+                while ShowCursor(1) < 0 {}
+            }
+        }
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        RAW_DX.store(0, Ordering::Relaxed);
+        RAW_DY.store(0, Ordering::Relaxed);
+        if let Ok(mut f) = LOOK_FILTER.lock() {
+            f.vx = 0.0;
+            f.vy = 0.0;
+            f.last = None;
+            f.last_motion = None;
+        }
+        tracing::debug!("mouse: released");
     }
 }
 
@@ -408,22 +457,43 @@ pub fn handle_window_message(
         register_raw_mouse(hwnd);
     }
 
+    let menu_open = crate::settings::is_open();
+    if menu_open {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING {
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        }
+    } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+    {
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        set_capture(hwnd, true);
+    }
+
     match message {
         wm::WM_KILLFOCUS => {
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 set_capture(hwnd, false);
             }
             false
         }
         wm::WM_LBUTTONDOWN => {
+            if menu_open {
+                return false;
+            }
             if !CAPTURED.load(Ordering::Relaxed)
                 && (controls_mode() == ControlsMode::Mnk
                     || !super::HOST_PAD_USED.load(Ordering::Relaxed))
             {
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 set_capture(hwnd, true);
                 return true;
             }
@@ -480,10 +550,20 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_KEYDOWN => {
-            // Alt+M or F10 releases mouse capture cleanly
-            if wparam == 0x79 /* VK_F10 */ {
+        wm::WM_SYSKEYDOWN => {
+            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
+            // Release capture when opening the menu and mark it to re-capture on close.
+            if wparam == 0x79 /* VK_F10 */ && CAPTURED.load(Ordering::Relaxed) && !menu_open {
                 set_capture(hwnd, false);
+                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+            }
+            false
+        }
+        wm::WM_KEYDOWN => {
+            // F10 releases mouse capture cleanly (and re-captures on close)
+            if wparam == 0x79 /* VK_F10 */ && CAPTURED.load(Ordering::Relaxed) && !menu_open {
+                set_capture(hwnd, false);
+                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
             }
             false
         }
@@ -579,37 +659,63 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
+    match vk {
+        0x01 => mb & MB_LEFT != 0,
+        0x02 => mb & MB_RIGHT != 0,
+        0x04 => mb & MB_MIDDLE != 0,
+        0x05 => mb & MB_X1 != 0,
+        0x06 => mb & MB_X2 != 0,
+        0 => false,
+        _ => key_held(keys, vk),
+    }
+}
+
+fn is_mouse_vk(vk: u8) -> bool {
+    matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
+}
+
+fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32) -> u32 {
+    let mut buttons = cfg
+        .buttons
+        .iter()
+        .filter(|&&(vk, _)| bound_vk_held(keys, mb, vk))
+        .fold(0u32, |all, &(_, bit)| all | bit);
+
+    let mouse_claimed = |vk: u8| {
+        cfg.buttons.iter().any(|&(b, _)| b == vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
+    };
+    if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
+        buttons |= RIGHT_STICK;
+    }
+    if mb & MB_X1 != 0 && !mouse_claimed(0x05) {
+        buttons |= LEFT_SHOULDER;
+    }
+    if mb & MB_X2 != 0 && !mouse_claimed(0x06) {
+        buttons |= RIGHT_SHOULDER;
+    }
+    buttons
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
     let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+        if vk != 0 && key_held(keys, vk) {
             1.0
         } else {
             0.0
         }
     };
 
-    let mut buttons = cfg
-        .buttons
-        .iter()
-        .filter(|(vk, _)| on(*vk) != 0.0)
-        .fold(0u32, |all, (_, bit)| all | bit);
-
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
-    if mb & MB_MIDDLE != 0 {
-        buttons |= RIGHT_STICK;
-    }
-    if mb & MB_X1 != 0 {
-        buttons |= LEFT_SHOULDER;
-    }
-    if mb & MB_X2 != 0 {
-        buttons |= RIGHT_SHOULDER;
-    }
+    let mut buttons = eval_buttons(cfg, keys, mb);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -618,8 +724,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    let left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
-    let right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
+        if bound_vk_held(keys, mb, vk) {
+            1.0
+        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
+    let right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -689,5 +804,111 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+        assert_eq!(parse_vk("Mouse1"), Some(0x01));
+        assert_eq!(parse_vk("Mouse4"), Some(0x05));
+    }
+
+    #[test]
+    fn melee_adds_a_key_for_x_beside_jump() {
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0);
+        // controls.example.ini has `jump = SPACE` and suggests `melee = Mouse4`.
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Melee alone keeps jump's default key.
+        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Each is cleared on its own.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X);
+        assert_eq!(space(&b), 0);
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
+        assert_eq!(space(&b), X);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
+        use std::sync::Mutex;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset {
+            captured: bool,
+            registered: bool,
+            menu_open: bool,
+            menu_capture: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAPTURED.store(self.captured, Ordering::Relaxed);
+                REGISTERED.store(self.registered, Ordering::Relaxed);
+                crate::settings::set_menu_open_for_test(self.menu_open);
+                MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+                MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset {
+            captured: CAPTURED.load(Ordering::Relaxed),
+            registered: REGISTERED.load(Ordering::Relaxed),
+            menu_open: crate::settings::is_open(),
+            menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+        };
+
+        REGISTERED.store(true, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(false);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        CAPTURED.store(true, Ordering::Relaxed);
+        let hwnd = std::ptr::null_mut();
+
+        // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x12, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and arms handoff.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+
+        // Mouse motion before the 8 ms poll thread opens the menu must not re-capture early.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Once the menu opens, the handoff promotes to MENU_CAP_OPEN while staying released.
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+
+        // Closing the menu by any route restores mouse capture on the next mouse event.
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // If capture was already off before F10, opening/closing does not hijack it.
+        CAPTURED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Losing focus while the menu is open cancels pending re-capture.
+        CAPTURED.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
     }
 }

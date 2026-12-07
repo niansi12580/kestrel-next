@@ -18,6 +18,7 @@ param(
     [string]$Language = 'zh-CN',
     [string]$Cores = 'fast',
     [string]$FramePriority = 'highest',
+    [string]$PipelineHold = 'drawn',
     [string]$PipelineWaitMs = '8',
     [string]$PreloadThreads = '12',
     [string]$DStorageWorkers = '8',
@@ -132,6 +133,7 @@ $envVars = [ordered]@{
     LARP_DATA_DIR            = $DataDir
     LARP_SHADER_REPLACE      = $ShaderReplaceDir
     LARP_DISPLAY_MODE        = $DisplayMode
+    LARP_PIPELINE_HOLD       = $PipelineHold
     LARP_PIPELINE_WAIT_MS    = $PipelineWaitMs
     LARP_PRELOAD_THREADS     = $PreloadThreads
     LARP_DSTORAGE_WORKERS    = $DStorageWorkers

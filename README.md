@@ -12,8 +12,10 @@
 
 - **Gen-2 UMA Placeholder VMM & ~7–8 GB RAM Footprint（二代硬件页表直映架构）**
   - Uses Win32 `VirtualAlloc2` + `MapViewOfFile3` hardware page-table aliasing instead of ~30 GB post-hoc shadow copies, keeping host RAM usage around ~7–8 GB.
-- **DXR 1.1 Inline Raytracing & FSR 3.1.6 Frame Generation（硬件光追与帧生成）**
-  - Native RDNA 2/3/4 Wave32/Wave64 shader translation, 85 SM 6.6 HLSL compute replacements, and HUDless FSR 3.1.6 Upscaling + 2x Frame Generation.
+- **DXR 1.1 Inline Raytracing, FSR 3.1.6 / XeSS-FG & Anti-Lag 2（硬件光追、多后端无鬼影帧生成与低延迟）**
+  - Native RDNA 2/3/4 Wave32/Wave64 shader translation (~30% faster bit-exact compiler + RX 6000/7000/9000 crash protections & self-learning DRED shader fallback), 86 SM 6.6 HLSL compute replacements, automatic in-game TAA bypass, `Native` full-resolution AA mode, FSR 3.1.6 / Intel XeSS Frame Generation (+ XeLL), and AMD Radeon Anti-Lag 2.
+- **High-Throughput Submission & Fast Warm Start（高吞吐提交与秒级热启动）**
+  - Per-submission buffer upload deduplication, AVX2 dirty-run scanning, lock-free `RangeSet`, incremental dirty-word root constants, async 5-second background sweeps without GPU stalls, and `LARP_PIPELINE_HOLD=drawn` (~14–17s warm boot).
 - **`kn-recomp` Surgical AVX2 / Runtime AVX-512 Hot Recompiler（15 个核心热点原生重编译）**
   - 15 zero-overlap hot-path functions (allocator/slot clearing, LOD math, spatial queries, lookup tables, spin/sync primitives) with automatic runtime AVX-512 dispatch and live dynamic TLS slot (`gs:[0x58][k]`) thunk probing.
 - **Many-Core & Dual-CCD Ryzen Thread Scheduler（多核工作站与双 CCD 智能调度）**

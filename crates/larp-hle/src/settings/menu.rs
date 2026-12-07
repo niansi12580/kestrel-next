@@ -2,15 +2,16 @@
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! until closing inputs are let go after it closes (bounded by [`SWALLOW_MAX`]),
+//! the title is given no pad or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{MENU_OPEN, Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -29,6 +30,47 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Upper bound on post-close input swallowing: long enough for a slow
+/// controller close chord (e.g. holding View+Menu for ~1 s so View does not
+/// leak into the title and open the map), yet short enough that a stuck key or
+/// button cannot permanently lock out input devices (#1254).
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// Tracks every digital input held when closing the F10 menu so held
+/// keys/buttons are swallowed until released or [`SWALLOW_MAX`] elapses.
+/// Analog stick/trigger drift or unrelated inputs pressed after close cannot
+/// hold input blocked (#1254).
+#[derive(Clone, Debug)]
+pub(crate) struct Swallow {
+    actions: u32,
+    pad_buttons: u32,
+    vks: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Swallow {
+    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+        Self {
+            actions,
+            pad_buttons,
+            vks: raw_vks.to_vec(),
+            deadline: now + SWALLOW_MAX,
+        }
+    }
+
+    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+        (held & self.actions) != 0
+            || (pad_buttons & self.pad_buttons) != 0
+            || self.vks.iter().any(|vk| raw_vks.contains(vk))
+    }
+
+    pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        self.any_held(held, pad_buttons, raw_vks)
+    }
+}
 
 const COLUMNS: u16 = 78;
 /// Options shown at once; the list scrolls past them.
@@ -51,10 +93,14 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// What was held at the last poll.
     held: u32,
+    /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
+    last_pad_buttons: u32,
+    /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
+    last_vks: Vec<u8>,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
+    swallow: Option<Swallow>,
     /// A line for the next panel (a refused change).
     note: Option<String>,
 }
@@ -79,17 +125,49 @@ fn pick(index: usize) -> Pick {
 
 /// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
 pub fn is_open() -> bool {
-    state().as_ref().is_some_and(|s| s.menu.open)
+    MENU_OPEN.load(Ordering::Relaxed)
 }
 
-/// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
-/// input from this poll.
+/// Advances the post-close swallow state when the menu is closed.
+/// Returns `(block_title, expired_while_held)` and clears `swallow` once
+/// released or past [`SWALLOW_MAX`].
+fn post_close_step(
+    swallow: &mut Option<Swallow>,
+    held: u32,
+    pad_buttons: u32,
+    raw_vks: &[u8],
+    now: Instant,
+) -> (bool, bool) {
+    let Some(sw) = swallow.as_ref() else {
+        return (false, false);
+    };
+    if sw.active(held, pad_buttons, raw_vks, now) {
+        return (true, false);
+    }
+    let expired_while_held = sw.any_held(held, pad_buttons, raw_vks);
+    *swallow = None;
+    (false, expired_while_held)
+}
+
+/// Legacy signature kept for callers without raw key / pad button lists.
 pub fn input(held: u32, anything: bool) -> bool {
+    input_with_state(held, u32::from(anything && held == 0), &[])
+}
+
+/// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
+/// (OR of digital button bitmasks across connected pads, excluding analog
+/// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
+/// True if the title is to get no input from this poll.
+pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    let now = Instant::now();
+    s.menu.last_pad_buttons = pad_buttons;
+    s.menu.last_vks.clear();
+    s.menu.last_vks.extend_from_slice(raw_vks);
+
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -106,19 +184,26 @@ pub fn input(held: u32, anything: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            super::set_menu_open(true);
+            s.menu.swallow = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
+        let (block, expired_while_held) =
+            post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
+        if expired_while_held && let Some((actions, sw_pad)) = snapshot {
+            tracing::warn!(
+                actions = held & actions,
+                pad_buttons = pad_buttons & sw_pad,
+                "settings menu: post-close input swallow expired after {} ms with closing input still held",
+                SWALLOW_MAX.as_millis()
+            );
         }
-        s.menu.swallow = false;
-        return false;
+        return block;
     }
-    let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -141,12 +226,24 @@ pub fn input(held: u32, anything: bool) -> bool {
     true
 }
 
+pub(super) fn refresh_if_open(s: &mut State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+
 fn close(s: &mut State) {
     s.menu.open = false;
+    super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Swallow::start(
+        s.menu.held,
+        s.menu.last_pad_buttons,
+        &s.menu.last_vks,
+        Instant::now(),
+    ));
     overlay::hide();
 }
 
@@ -220,13 +317,22 @@ fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
-                .to_owned()
+            if w == When::Now {
+                "at once, by the layer"
+            } else {
+                "at the title's frame reset, which the layer asks for"
+            }
+            .to_owned()
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
+            QUEUED.store(true, Ordering::Release);
+            if w == When::Now {
+                "at once"
+            } else {
+                "at once, by the title's frame reset"
+            }
+            .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
@@ -236,6 +342,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == Target::Upscaler
+        && s.live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        QUEUED.store(true, Ordering::Release);
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -418,8 +534,8 @@ fn show(s: &State) {
                 ));
             }
             (None, Some(e)) => {
-                let val = fit_cols(&opt.display_text(pick(e)), value_max.saturating_sub(6));
-                spans.push(span(VALUE_AT, format!("◄  {val}  ►"), Tone::ValueEdit));
+                let val = fit_cols(&opt.display_text(pick(e)), value_max.saturating_sub(4));
+                spans.push(span(VALUE_AT, format!("‹ {val} ›"), Tone::ValueEdit));
                 let (w, t) = when_badge(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
@@ -523,4 +639,96 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::*;
+
+    #[test]
+    fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
+        let t0 = Instant::now();
+        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x79], t0));
+        // Held immediately after close: blocks title and keeps swallow armed.
+        assert_eq!(
+            post_close_step(&mut sw, TOGGLE, 0x3, &[0x79], t0 + Duration::from_millis(50)),
+            (true, false)
+        );
+        assert!(sw.is_some());
+        // Released cleanly: unblocks title, clears swallow, no expiry warning.
+        assert_eq!(
+            post_close_step(&mut sw, 0, 0, &[], t0 + Duration::from_millis(80)),
+            (false, false)
+        );
+        assert!(sw.is_none());
+        // Subsequent polls with no swallow stay unblocked.
+        assert_eq!(
+            post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)),
+            (false, false)
+        );
+
+        // Stuck key hitting SWALLOW_MAX: unblocks title, clears swallow, signals expiry.
+        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x79], t0));
+        assert_eq!(
+            post_close_step(&mut stuck, TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX),
+            (false, true)
+        );
+        assert!(stuck.is_none());
+    }
+
+    #[test]
+    fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // Closed via Esc (0x1B) or gamepad B (bit 0x8):
+        let sw = Swallow::start(BACK, 0x8, &[0x1B], t0);
+        assert!(sw.active(BACK, 0x8, &[0x1B], t1));
+        assert!(sw.active(0, 0x8, &[], t1));
+        assert!(sw.active(0, 0, &[0x1B], t1));
+        // Once closing inputs are released, unrelated movement keys, other
+        // buttons, or analog stick drift (which does not set pad_buttons)
+        // must not keep input blocked (#1254).
+        assert!(!sw.active(0, 0, &[b'W'], t1));
+        assert!(!sw.active(0, 0x4, &[], t1));
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_holds_controller_chord_until_both_buttons_release() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        // Releasing View while Menu is still held keeps swallowing Menu so Pause does not leak.
+        assert!(sw.active(0, MENU, &[], t1));
+        // Once both buttons release, input resumes immediately.
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_keeps_slow_one_second_chord_swallowed_until_release_or_cap() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        let at_1s = t0 + Duration::from_secs(1);
+        // Holding View+Menu for ~1 s (or releasing Menu first while View is
+        // still held) must remain swallowed so View does not leak and open the
+        // world map right after closing F10.
+        assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
+        assert!(sw.active(0, VIEW, &[], at_1s));
+        // Releasing the chord resumes title input immediately.
+        assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
+        // If the chord stays held through the 2 s safety cap, input resumes at the cap.
+        assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
+        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
+        assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
 }

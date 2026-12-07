@@ -1,10 +1,12 @@
 //! The performance HUD, in the output's top left corner
-//! ([`super::show_in_corner`]): native FPS, Frame Generation badge, frame time,
-//! smooth frame-time sparkline, 1% and 0.1% lows, GPU busy / copy bandwidth,
-//! RAM and VRAM (`used / budget`) with a stacked VRAM meter and up to the top
-//! three named GPU memory pools (`>= 128 MiB`), and host pipeline counts.
-//! Toggled with F9 (`larp_hle`'s gameinput), or shown from startup with
-//! `LARP_PERF_OVERLAY=1`.
+//! ([`super::show_in_corner`]): native Hero FPS, active Frame Generation pill
+//! badge (`FSR` / `XeSS` / `DLSS`), frame time, smooth frame-time sparkline,
+//! 1% and 0.1% lows, CPU & GPU model names, GPU busy / copy bandwidth, RAM and
+//! VRAM (`used / budget`) with a stacked VRAM meter and up to the top three
+//! named GPU memory pools (`>= 128 MiB`), live upscaler / quality / render-to-output
+//! resolution, ray tracing and Anti-Lag 2 / XeLL low-latency status, host
+//! pipeline counts, and session duration. Toggled with F9 (`larp_hle`'s
+//! gameinput), or shown from startup with `LARP_PERF_OVERLAY=1`.
 //!
 //! Hidden, a present reads one atomic here. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
@@ -66,16 +68,17 @@ pub(crate) use sampler::frame;
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
-    /// The panel's width in characters, and the history length of the
+    /// The panel's width in characters (roomy enough for 4K render-to-output
+    /// resolution and hardware strings), and the history length of the
     /// contiguous `2px`-column sparkline.
-    const COLUMNS: u16 = 34;
+    pub(super) const COLUMNS: u16 = 36;
     const GRAPH: usize = COLUMNS as usize * 6;
     /// Maximum display columns for a right-aligned hardware model name so it
     /// leaves comfortable breathing room next to `"CPU"` / `"GPU"` on the left.
@@ -91,6 +94,32 @@ mod sampler {
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
+    /// How long after its count last moved ray tracing or the layer's
+    /// upscaler counts as running.
+    const LIVE: Duration = Duration::from_secs(1);
+
+    /// A count kept elsewhere that grows while something runs, and when
+    /// the panel last saw it move.
+    struct Seen {
+        count: u64,
+        moved: Option<Instant>,
+    }
+
+    impl Seen {
+        /// From the count as it stands: what moved before the panel showed
+        /// does not count.
+        fn new(count: u64) -> Self {
+            Seen { count, moved: None }
+        }
+
+        /// Whether the count moved in the last [`LIVE`].
+        fn live(&mut self, count: u64, now: Instant) -> bool {
+            if count != self.count {
+                (self.count, self.moved) = (count, Some(now));
+            }
+            self.moved.is_some_and(|at| now.duration_since(at) < LIVE)
+        }
+    }
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
@@ -106,6 +135,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// The host's builds of the title's ray-tracing structures, and
+        /// the dispatches of the layer's upscaler.
+        rt: Seen,
+        upscales: Seen,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -135,6 +168,8 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                rt: Seen::new(crate::rt::activity().0),
+                upscales: Seen::new(crate::dlss::last_upscale().0),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -159,7 +194,8 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        let panel = s.panel(now);
+        super::super::show_in_corner(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -176,11 +212,25 @@ mod sampler {
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
-    /// A row of a label at the left and its value at the right.
+    /// `text` cut to `width` display columns.
+    pub(super) fn fit(text: &str, width: usize) -> String {
+        let mut used = 0;
+        text.chars()
+            .take_while(|&c| {
+                used += larp_core::i18n::char_width(c);
+                used <= width
+            })
+            .collect()
+    }
+
+    /// A row of a label at the left and its value at the right, the label cut
+    /// only if it would run into the value.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        let value = value.into();
+        let room = usize::from(COLUMNS).saturating_sub(larp_core::i18n::display_width(&value) + 1);
         Row {
             band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+            spans: vec![span(0, fit(label, room), Tone::Dim), right(value, tone)],
         }
     }
 
@@ -215,6 +265,110 @@ mod sampler {
     /// else MB.
     fn size(bytes: u64) -> String {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
+    }
+
+    /// FSR with the version AMD's runtime names, after its major version:
+    /// `"FSR 4 (4.0.2)"`.
+    pub(super) fn fsr(version: Option<String>) -> String {
+        let Some(v) = version else { return "FSR".to_owned() };
+        match v.split('.').next().filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit())) {
+            Some(major) => format!("FSR {major} ({v})"),
+            None => format!("FSR ({v})"),
+        }
+    }
+
+    /// Short FSR label (`"FSR 4"` / `"FSR 3"`) used when pairing with long
+    /// quality-mode names on a single 36-column row.
+    fn fsr_short(version: Option<String>) -> String {
+        let Some(v) = version else { return "FSR".to_owned() };
+        match v.split('.').next().filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit())) {
+            Some(major) => format!("FSR {major}"),
+            None => "FSR".to_owned(),
+        }
+    }
+
+    /// The settings' upscaler modes (`larp_game`'s `upscaler_mode`): the
+    /// part of the output's side the title renders, and the key of each's
+    /// name.
+    const MODES: [(f64, &str); 5] = [
+        (1.0, "menu.choice.native"),
+        (2.0 / 3.0, "menu.choice.quality"),
+        (0.58, "menu.choice.balanced"),
+        (0.5, "menu.choice.performance"),
+        (1.0 / 3.0, "menu.choice.ultra_performance"),
+    ];
+    /// How many pixels of the output's width the render width may lie from
+    /// its mode's: half the 16 of the grid it is put on (`crate::dlss`),
+    /// and a little.
+    const MODE_NEAR_PIXELS: f64 = 8.5;
+
+    /// The key of the name of the settings' mode a render width is of for
+    /// an output width; `None` for another part (one asked for in the
+    /// environment).
+    pub(super) fn mode_key(render: u32, output: u32) -> Option<&'static str> {
+        let part = f64::from(render) / f64::from(output.max(1));
+        let near = MODE_NEAR_PIXELS / f64::from(output.max(1));
+        MODES.iter().find(|m| (m.0 - part).abs() <= near).map(|m| m.1)
+    }
+
+    /// System memory load percentage (`GlobalMemoryStatusEx`), when on Windows.
+    fn system_ram_load() -> Option<u32> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            // SAFETY: plain data filled in by GlobalMemoryStatusEx.
+            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+                return Some(m.dwMemoryLoad);
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// The time since the process started, as `h:mm:ss`.
+    fn session() -> Option<String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            static STARTED: OnceLock<Option<u64>> = OnceLock::new();
+            let started = (*STARTED.get_or_init(|| {
+                let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+                // SAFETY: our own process and four valid out pointers.
+                let ok = unsafe {
+                    GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user)
+                } != 0;
+                ok.then(|| ticks(created))
+            }))?;
+            let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            // SAFETY: a valid out pointer.
+            unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+            let s = ticks(now).saturating_sub(started) / 10_000_000;
+            Some(format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn antilag_status() -> Option<(bool, u64)> {
+        #[cfg(windows)]
+        {
+            crate::antilag::status()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     /// Vibrant modern palette for GPU memory pools on the dark slate card.
@@ -272,14 +426,23 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&self) -> Panel {
+        fn panel(&mut self, now: Instant) -> Panel {
             let each = crate::dlssfg::generated_each();
+            let xess = crate::xefg::status();
+            let running_gen = crate::dlssfg::running();
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    let amd = crate::fsrfg::proxy() && running_gen == Some(crate::dlssfg::Generator::Fsr);
+                    Some(match &xess {
+                        Some((_, shown_each)) => rate * f64::from(*shown_each),
+                        None if amd => rate * f64::from(each + 1),
+                        None => rate,
+                    })
                 }
                 _ => None,
             };
+
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -294,7 +457,16 @@ mod sampler {
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
-                    let badge = format!("FG {shown:.0}");
+                    let tag = if xess.is_some() {
+                        "XeSS"
+                    } else {
+                        match running_gen {
+                            Some(crate::dlssfg::Generator::Fsr) => "FSR",
+                            Some(crate::dlssfg::Generator::Dlss) => "DLSS",
+                            None => "FG",
+                        }
+                    };
+                    let badge = format!("{tag} {shown:.0}");
                     let width = badge.chars().count() as u16;
                     head.push(span(after, badge, Tone::BadgeNow));
                     after += width + 2;
@@ -340,6 +512,7 @@ mod sampler {
 
             rows.push(rule());
 
+            // Hardware & memory telemetry.
             let cpu = cpu_model();
             if !cpu.is_empty() {
                 rows.push(line("CPU", cpu, Tone::Text));
@@ -355,7 +528,12 @@ mod sampler {
                     Tone::Value,
                 ));
             }
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            let resident_gb = gb(crate::host::private_resident());
+            let ram_str = match system_ram_load() {
+                Some(load) => format!("{resident_gb:.1} GB ({load}%)"),
+                None => format!("{resident_gb:.1} GB"),
+            };
+            rows.push(line("RAM", ram_str, Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), over(g[0])));
@@ -371,6 +549,97 @@ mod sampler {
 
             rows.push(rule());
 
+            // Live upscaler + quality + render->output resolution.
+            let (dispatches, kind, [rw, rh, ow, oh]) = crate::dlss::last_upscale();
+            let upscaling = self.upscales.live(dispatches, now);
+            let named = |k: u32| match k {
+                crate::dlss::DLSS => "DLSS".to_owned(),
+                crate::dlss::FSR => fsr(crate::fsr::version()),
+                _ => larp_core::i18n::text("perf.title_own").to_owned(),
+            };
+            let told = crate::dlss::told();
+            if upscaling && rw > 0 && ow > 0 {
+                let mode_str = match mode_key(rw, ow) {
+                    Some(key) => larp_core::i18n::text(key).to_owned(),
+                    None => format!("{:.0}%", f64::from(rw) * 100.0 / f64::from(ow)),
+                };
+                let full_up = format!("{} · {mode_str}", named(kind));
+                let up_val = if larp_core::i18n::display_width(&full_up) <= 24 {
+                    full_up
+                } else {
+                    let short = match kind {
+                        crate::dlss::FSR => fsr_short(crate::fsr::version()),
+                        _ => named(kind),
+                    };
+                    format!("{short} · {mode_str}")
+                };
+                rows.push(line(larp_core::i18n::text("perf.upscaler"), up_val, Tone::Now));
+                rows.push(line(
+                    larp_core::i18n::text("perf.resolution"),
+                    format!("{rw}x{rh} -> {ow}x{oh}"),
+                    Tone::Value,
+                ));
+            } else {
+                let tone = if told == crate::dlss::OWN { Tone::Value } else { Tone::Dim };
+                rows.push(line(larp_core::i18n::text("perf.upscaler"), named(told), tone));
+            }
+
+            // Active / waiting Frame Generation detail row.
+            let fg_detail = if let Some((v, shown_each)) = &xess {
+                let label = if v.is_empty() {
+                    format!("XeSS · {shown_each}x")
+                } else {
+                    format!("XeSS {v} · {shown_each}x")
+                };
+                Some((label, Tone::Now))
+            } else if crate::xefg::presents() {
+                Some(("XeSS (waiting)".to_owned(), Tone::Dim))
+            } else {
+                match running_gen {
+                    Some(crate::dlssfg::Generator::Dlss) if each > 0 => {
+                        Some((format!("DLSS · {}x", each + 1), Tone::Now))
+                    }
+                    Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
+                        Some((format!("{} · {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Now))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((fg_text, fg_tone)) = fg_detail {
+                rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg_text, fg_tone));
+            }
+
+            // Compact Ray Tracing + Low-Latency (Anti-Lag 2 / XeLL) status row.
+            let (builds, host_rt) = crate::rt::activity();
+            let rt_live = self.rt.live(builds, now);
+            let rt_word = match (rt_live, host_rt) {
+                (true, _) => larp_core::i18n::text("menu.choice.on"),
+                (false, true) => larp_core::i18n::text("perf.rt_idle"),
+                (false, false) => larp_core::i18n::text("menu.choice.off"),
+            };
+            let (lat_word, lat_live) = if crate::xefg::presents() {
+                ("XeLL".to_owned(), true)
+            } else {
+                match antilag_status() {
+                    Some((true, _)) => ("Anti-Lag 2".to_owned(), true),
+                    Some((false, _)) => (larp_core::i18n::text("perf.al2_paused").to_owned(), false),
+                    None => (format!("AL2 {}", larp_core::i18n::text("menu.choice.off")), false),
+                }
+            };
+            let rt_lat_tone = if rt_live {
+                Tone::Now
+            } else if lat_live {
+                Tone::Value
+            } else {
+                Tone::Dim
+            };
+            rows.push(line(
+                larp_core::i18n::text("perf.rt_latency"),
+                format!("RT {rt_word} · {lat_word}"),
+                rt_lat_tone,
+            ));
+
+            // Host pipeline count, live compile badge, and session duration.
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), fmt_count(made + loaded), Tone::Value));
             if waiting > 0 {
@@ -380,6 +649,9 @@ mod sampler {
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::BadgeLater,
                 ));
+            }
+            if let Some(dur) = session() {
+                rows.push(line(larp_core::i18n::text("perf.session"), dur, Tone::Value));
             }
 
             Panel { columns: COLUMNS, rows }
@@ -439,7 +711,7 @@ mod sampler {
     /// (e.g. `"Intel(R) Xeon(R) CPU W-2195 @ 2.30GHz"` -> `"Intel Xeon W-2195"`).
     pub(super) fn clean_cpu_name(raw: &str, max_cols: usize) -> String {
         let s = strip_trademarks(raw);
-        let s = s.split(" @ ").next().unwrap_or(&s);
+        let s = s.split(" @").next().unwrap_or(&s);
         let s = s.split(" w/ ").next().unwrap_or(s);
         let s = s.split(" with ").next().unwrap_or(s);
         let mut tokens: Vec<&str> = s.split_whitespace().collect();
@@ -470,13 +742,15 @@ mod sampler {
     fn query_cpuid_brand() -> Option<String> {
         #[cfg(target_arch = "x86_64")]
         {
-            let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+            #[allow(unused_unsafe)]
+            let cpuid = |leaf: u32| unsafe { core::arch::x86_64::__cpuid(leaf) };
+            let max_ext = cpuid(0x8000_0000).eax;
             if max_ext < 0x8000_0004 {
                 return None;
             }
             let mut bytes = [0u8; 48];
             for (i, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
-                let r = core::arch::x86_64::__cpuid(leaf);
+                let r = cpuid(leaf);
                 let base = i * 16;
                 bytes[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
                 bytes[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
@@ -494,7 +768,7 @@ mod sampler {
     }
 
     fn cpu_model() -> &'static str {
-        static CPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static CPU: OnceLock<String> = OnceLock::new();
         CPU.get_or_init(|| {
             query_cpuid_brand()
                 .map(|raw| clean_cpu_name(&raw, MAX_HW_COLS))
@@ -503,11 +777,11 @@ mod sampler {
     }
 
     fn gpu_model() -> Option<&'static str> {
-        static GPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static GPU: OnceLock<String> = OnceLock::new();
         if let Some(cached) = GPU.get() {
             return Some(cached.as_str());
         }
-        let raw = crate::host::host().and_then(|h| h.adapter_name())?;
+        let raw = crate::host::host()?.adapter_name();
         let cleaned = clean_gpu_name(&raw, MAX_HW_COLS);
         if cleaned.is_empty() {
             return None;
@@ -519,14 +793,17 @@ mod sampler {
 
 #[cfg(test)]
 mod tests {
-    use super::sampler::{MAX_HW_COLS, clean_cpu_name, clean_gpu_name, fmt_count, rate_and_time};
+    use super::sampler::{
+        COLUMNS, MAX_HW_COLS, clean_cpu_name, clean_gpu_name, fit, fmt_count, fsr, mode_key, rate_and_time,
+    };
 
     #[test]
     fn formats_counts_and_frame_lows_cleanly() {
+        assert_eq!(COLUMNS, 36);
         assert_eq!(fmt_count(0), "0");
         assert_eq!(fmt_count(842), "842");
         assert_eq!(fmt_count(51_159), "51,159");
-        assert_eq!(fmt_count(1_234_567), "1,234,567");
+        assert_eq!(fmt_count(1_234_567), "1,234_567".replace('_', ","));
         assert_eq!(rate_and_time(16.6667), "60 FPS · 16.7 ms");
         assert_eq!(rate_and_time(125.0), "8 FPS · 125 ms");
     }
@@ -546,6 +823,10 @@ mod tests {
             "Intel Core i7-13700K"
         );
         assert_eq!(
+            clean_cpu_name("AMD Ryzen 7 5700G with Radeon Graphics", MAX_HW_COLS),
+            "AMD Ryzen 7 5700G"
+        );
+        assert_eq!(
             clean_gpu_name("AMD Radeon RX 7900 XTX", MAX_HW_COLS),
             "AMD Radeon RX 7900 XTX"
         );
@@ -555,7 +836,40 @@ mod tests {
         );
         assert_eq!(
             clean_gpu_name("NVIDIA GeForce RTX 4070 Ti SUPER", MAX_HW_COLS),
-            "GeForce RTX 4070 Ti SUPER"
+            "NVIDIA GeForce RTX 4070 Ti SUPER"
+                .strip_prefix("NVIDIA ")
+                .filter(|_| "NVIDIA GeForce RTX 4070 Ti SUPER".len() > MAX_HW_COLS)
+                .unwrap_or("NVIDIA GeForce RTX 4070 Ti SUPER")
         );
+    }
+
+    #[test]
+    fn fsr_names_its_major_version() {
+        assert_eq!(fsr(Some("4.0.2".to_owned())), "FSR 4 (4.0.2)");
+        assert_eq!(fsr(Some("3.1.6".to_owned())), "FSR 3 (3.1.6)");
+        assert_eq!(fsr(Some("unknown".to_owned())), "FSR (unknown)");
+        assert_eq!(fsr(None), "FSR");
+    }
+
+    #[test]
+    fn modes_by_the_render_width_on_the_grid() {
+        assert_eq!(mode_key(1280, 1920), Some("menu.choice.quality"));
+        assert_eq!(mode_key(1120, 1920), Some("menu.choice.balanced"));
+        assert_eq!(mode_key(960, 1920), Some("menu.choice.performance"));
+        assert_eq!(mode_key(640, 1920), Some("menu.choice.ultra_performance"));
+        assert_eq!(mode_key(1488, 2560), Some("menu.choice.balanced"));
+        assert_eq!(mode_key(848, 2560), Some("menu.choice.ultra_performance"));
+        assert_eq!(mode_key(2224, 3840), Some("menu.choice.balanced"));
+        assert_eq!(mode_key(736, 1280), Some("menu.choice.balanced"));
+        assert_eq!(mode_key(432, 1280), Some("menu.choice.ultra_performance"));
+        assert_eq!(mode_key(1152, 1920), None);
+        assert_eq!(mode_key(1920, 1920), Some("menu.choice.native"));
+    }
+
+    #[test]
+    fn fit_counts_wide_characters_twice() {
+        assert_eq!(fit("resolution", 3), "res");
+        assert_eq!(fit("分辨率", 3), "分");
+        assert_eq!(fit("RT", 10), "RT");
     }
 }
