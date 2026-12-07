@@ -6,14 +6,14 @@ param(
     [string]$GameDir = '',
     [string]$TitleExe = '',
     [ValidateSet('series-s', 'series-x')]
-    [string]$Console = 'series-s',
+    [string]$Console = 'series-x',
     [switch]$SeriesS,
     [switch]$SeriesX,
     [switch]$DryRun,
     [switch]$NoRecomp,
     [switch]$GpuDebug,
     [switch]$Gamepad,
-    [string]$Resolution = '1920x1080',
+    [string]$Resolution = '3840x2160',
     [ValidateSet('windowed', 'borderless', 'fullscreen')]
     [string]$DisplayMode = 'borderless',
     [string]$Language = 'zh-CN',
@@ -198,9 +198,8 @@ if ($DetectedTitleId) {
     if (-not (Test-Path -LiteralPath $SettingsIni)) {
         $hasDlssDll   = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
         $hasDlssFgDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlssg.dll')
-        $upMode       = if ($IsLowVramGpu) { 'balanced' } else { 'quality' }
+        $upMode       = 'quality'
         if ($GpuVendor -eq 'nvidia' -and $hasDlssDll) {
-            $fgLine = if ($hasDlssFgDll) { 'frame_generation = 2x' } else { 'frame_generation = off' }
             $fgGen  = if ($hasDlssFgDll) { 'frame_generator = dlss' } else { 'frame_generator = default' }
             $seedIni = @(
                 '[picture]',
@@ -208,8 +207,9 @@ if ($DetectedTitleId) {
                 'borderless = on',
                 'upscaler = dlss',
                 "upscaler_mode = $upMode",
-                $fgLine,
+                'frame_generation = off',
                 $fgGen,
+                'ray_tracing = off',
                 'reflex = on',
                 'texture_detail = auto',
                 'stream_budget = auto',
@@ -223,8 +223,9 @@ if ($DetectedTitleId) {
                 'borderless = on',
                 'upscaler = fsr',
                 "upscaler_mode = $upMode",
-                'frame_generation = 2x',
+                'frame_generation = off',
                 'frame_generator = fsr',
+                'ray_tracing = off',
                 'texture_detail = auto',
                 'stream_budget = auto',
                 'darner_mouse = on',

@@ -89,7 +89,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
+            Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
@@ -378,7 +378,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_tracing",
         page: Page::Picture,
         label: "Hardware ray tracing (DXR 1.1)",
-        about: "Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off binds an empty 0-instance TLAS for fast-miss standby while keeping BVH memory ready so turning back on works immediately without restarting.",
+        about: "Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off drops ray-query dispatches and pauses per-frame BVH builds (and skips allocating host BVH pools when started off).",
         target: Target::RayTracing,
         choices: SWITCH,
         when: When::Now,

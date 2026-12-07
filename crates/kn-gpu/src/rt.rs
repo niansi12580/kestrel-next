@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -175,6 +175,9 @@ struct Copies {
     /// The pool, held for the process's life (the passes and binds use `gpu`): a reserved
     /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
     _pool: ID3D12Resource,
+    /// Permanent 16-byte range at offset 0 of `pool` so chunk 0 of a reserved pool always holds
+    /// a live mapped [`Span`] whenever an unbuilt TLAS falls back to `ready.empty`.
+    _empty_array: Option<Arc<Range>>,
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
@@ -275,6 +278,9 @@ impl ToggleState {
 static TOGGLE_INIT: Once = Once::new();
 static TOGGLE_LOCK: Mutex<()> = Mutex::new(());
 static TOGGLE_BITS: AtomicU64 = AtomicU64::new(ToggleState::new(true).to_bits());
+/// Set when `make_ready` sees `ray_tracing = off` at startup and skips allocating host BVH
+/// pools (saving ~1.5-2 GB VRAM). Turning RT on later in that session takes effect on restart.
+static STANDBY_FROM_START: AtomicBool = AtomicBool::new(false);
 
 fn parse_rt_env(raw: &str) -> Option<bool> {
     let t = raw.trim();
@@ -328,7 +334,7 @@ pub(crate) fn bvh_builds_enabled() -> bool {
 
 /// Alias for [`traversal_enabled`] used by the performance overlay.
 pub(crate) fn live_enabled() -> bool {
-    traversal_enabled()
+    !STANDBY_FROM_START.load(Ordering::Relaxed) && traversal_enabled()
 }
 
 /// Clears `HEAP_SLOTS.built` and resets every tracked slot's active `Shown` to
@@ -356,6 +362,20 @@ fn clear_heap_slots_shown() -> (Vec<u64>, Vec<Shown>) {
 pub fn ask_ray_tracing(on: Option<bool>) {
     ensure_toggle_init();
     let want = on.unwrap_or(true);
+    if STANDBY_FROM_START.load(Ordering::Acquire) {
+        let prev = {
+            let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = ToggleState::from_bits(TOGGLE_BITS.load(Ordering::Acquire)).want_live;
+            TOGGLE_BITS.store(ToggleState::new(want).to_bits(), Ordering::Release);
+            prev
+        };
+        if prev != want && want {
+            tracing::info!(
+                "host ray tracing: started with ray tracing off (no host BVH arena allocated); enabling takes effect at the next start"
+            );
+        }
+        return;
+    }
     let changed = {
         let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = ToggleState::from_bits(TOGGLE_BITS.load(Ordering::Acquire));
@@ -365,19 +385,14 @@ pub fn ask_ray_tracing(on: Option<bool>) {
     };
     match changed {
         Some(false) => {
-            let (handles, to_retire) = clear_heap_slots_shown();
-            if host().is_some() {
-                for old in to_retire {
-                    crate::host::retire(old);
-                }
-            }
-            for handle in handles {
-                crate::descriptor::set_structure_shift(handle, false);
-            }
+            // Do NOT mutate `view_shifts` (`t253`) or drain `HEAP_SLOTS` mid-frame while
+            // already-recorded GPU command lists are still in flight: new lists immediately
+            // drop ray-query dispatches (`traversal_enabled() == false`), and `on_present()`
+            // clears `HEAP_SLOTS` and `view_shifts` once `DRAIN_PRESENTS` frames have landed.
             tracing::info!(
                 enabled = false,
                 drain_frames = DRAIN_PRESENTS,
-                "host ray tracing: live DXR 1.1 traversal toggled off (fast-miss standby)"
+                "host ray tracing: live DXR 1.1 traversal toggled off (ray-query dispatches dropped, draining in-flight BVH frames)"
             );
         }
         Some(true) => {
@@ -434,11 +449,17 @@ pub(crate) fn on_present() {
 /// Human-readable status line for the F10 settings menu.
 pub fn ray_tracing_status() -> String {
     let state = current_toggle();
+    if STANDBY_FROM_START.load(Ordering::Relaxed) {
+        if state.want_live {
+            return "pending restart (started with RT off)".to_owned();
+        }
+        return "off (BVH & ray queries disabled)".to_owned();
+    }
     if !state.want_live {
         if state.drain_frames > 0 {
             return "pausing (draining in-flight BVH frames)".to_owned();
         }
-        return "paused (empty-TLAS fast-miss standby)".to_owned();
+        return "off (ray-query dispatches paused)".to_owned();
     }
     if state.warmup_frames > 0 {
         return "resuming (warming BVH structures)".to_owned();
@@ -459,7 +480,7 @@ pub fn ray_tracing_status() -> String {
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks, when `ray_tracing = off` at startup, or below tier 1.1.
 fn ready() -> Option<&'static Ready> {
     if !crate::bvh::hooked() {
         return None;
@@ -467,7 +488,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && !STANDBY_FROM_START.load(Ordering::Acquire) {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -484,6 +505,13 @@ fn made() -> Option<&'static Ready> {
 }
 
 fn make_ready() -> Option<Ready> {
+    if !current_toggle().want_live {
+        STANDBY_FROM_START.store(true, Ordering::Release);
+        tracing::info!(
+            "host ray tracing: off at start (settings.ini / KN_RT=0); skipping host BVH pools and dropping ray-query dispatches"
+        );
+        return None;
+    }
     let _zone = kn_tracy::zone!("ray tracing: set-up");
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -558,7 +586,8 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    let empty_array = allocate(16, 0, true);
+    Some(Copies { _pool: pool, _empty_array: empty_array, gpu, triangles, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -792,16 +821,17 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer(
+    let (structure, _) = structure_buffer(
         info.ResultDataMaxSizeInBytes,
-        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        "ray tracing structure",
+        "ray tracing empty top level",
+        false,
     )?;
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    list.used_pipeline("[layer: host ray-tracing empty top level]");
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -811,7 +841,9 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        l4.ResourceBarrier(&[uav_barrier()]);
     }
+    list.keep(&structure);
     list.keep(&scratch);
     list.close();
     host.execute(&[&list]);
@@ -1487,21 +1519,26 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
+    if !traversal_enabled() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(
-                "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
-                 (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
-            );
-        });
+        if !STANDBY_FROM_START.load(Ordering::Relaxed) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
+                     (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
+                );
+            });
+        }
         return None;
     };
     let pool = ready.copies.gpu;
-    if traversal_enabled()
-        && let Some(title) = title
+    if let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
@@ -1517,12 +1554,20 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
                 list.hold(Box::new(r.clone()));
                 pool + r.at
             }
-            None => pool,
+            None => {
+                if let Some(empty_arr) = &ready.copies._empty_array {
+                    list.hold(Box::new(empty_arr.clone()));
+                }
+                pool
+            }
         };
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);
+    if let Some(empty_arr) = &ready.copies._empty_array {
+        list.hold(Box::new(empty_arr.clone()));
+    }
     count(hash, P_BOUND_EMPTY);
     // SAFETY: a live buffer.
     Some((unsafe { ready.empty.GetGPUVirtualAddress() }, pool))
@@ -2083,7 +2128,7 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    if !traversal_enabled() {
+    if !bvh_builds_enabled() {
         return;
     }
     {
@@ -2140,9 +2185,29 @@ struct Remake {
 impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
-        if !traversal_enabled() {
+        if !bvh_builds_enabled() {
             if host().is_some() {
                 crate::host::retire(shown);
+            }
+            return;
+        }
+        if !traversal_enabled() {
+            // During `OFF -> ON` warmup frames (`bvh_builds_enabled() && !traversal_enabled()`),
+            // cache the rebuilt TLAS in `s.built` without rewriting live view-heap descriptors yet;
+            // once warmup finishes, `heap_structures` remakes the slots from `s.built`.
+            let old_built = {
+                let mut s = heap_slots();
+                let s = s.get_or_insert_with(Slots::default);
+                if current_toggle().want_live {
+                    s.built.insert(self.dest, shown)
+                } else {
+                    Some(shown)
+                }
+            };
+            if let Some(old) = old_built
+                && host().is_some()
+            {
+                crate::host::retire(old);
             }
             return;
         }
@@ -2196,17 +2261,17 @@ impl Drop for Remake {
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
+/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made or while
+/// traversal is paused: the dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    let Some(ready) = made() else {
+    if !traversal_enabled() {
+        count(hash, P_DROPPED);
+        return false;
+    }
+    let Some(_ready) = made() else {
         count(hash, P_DROPPED);
         return false;
     };
-    if !traversal_enabled() {
-        list.keep(&ready.empty);
-        return true;
-    }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()

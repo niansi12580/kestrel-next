@@ -364,7 +364,7 @@ fn ours(target: Target, value: Option<f64>) {
             kn_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => kn_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => kn_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => kn_gpu::dlss::ask_scale(value.unwrap_or(2.0 / 3.0)),
         Target::Sharpening => kn_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => kn_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => kn_gpu::ask_borderless(value.map(|v| v >= 0.5)),
