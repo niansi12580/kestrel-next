@@ -25,6 +25,44 @@
 
 ---
 
+## Measured Runtime & Telemetry (`v0.2.1`) / 实测运行表现
+
+Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `83,506` listed pipelines + `7,051` quad-mask variants = `90,557` host pipelines), **Ray Tracing ON (`DXR 1.1` Tier 1.1)**, `1280x720 -> 1920x1080` (`FSR 3.1.6 Quality`), borderless `3840x2160` output:
+
+- **Test Hardware (`GPU: AMD`)**: Windows 10/11 x64 · **AMD Radeon RX 7900 XTX 24 GB** (`RDNA 3`, Adrenalin `32.0.32029.2010`) · 18-core / 36-thread Intel AVX2 workstation CPU (`Haswell-EP`) · 32 GB DDR4 RAM · NVMe SSD.
+- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (character control, interiors & exteriors, hardware ray-traced lighting & mirror reflections, XMA2 audio/voice, PC keyboard key-cap prompts & 1:1 mouse camera).
+
+| Metric / 指标 | Measured Value / 实测数据 (`v0.2.1`) |
+| :--- | :--- |
+| **Native Frame Rate (Real, pre-FG)** | **`18.5 FPS` avg / `18.6 FPS` median** (`12.6–23.8 FPS` across `2,438–10,508 draws/frame`) |
+| **Steady-State 1% Low (Real, pre-FG)** | **`10.3 FPS`** (`97.5 ms` median p99 frame time) |
+| **Presented Frame Rate (`FSR 3.1.6` 2x FG)** | **`35.3 FPS` avg / `36.4 FPS` median / `47.1 FPS` peak** (`0` dropped generated frames) |
+| **System RAM (Private & Resident)** | **`8.1 GB` peak** (`8,268 MB` in world; `3.6 GB` at main menu) |
+| **Dedicated GPU VRAM** | **`9.8 GB` / `23.2 GB`** (`2.7 GB` streamed textures, `1.7 GB` placed pools, `976 MB` heap mirror) |
+| **Session Stability** | **`44+ min` continuous play, `0` crashes, `0` D3D12 device removals, `0` dropped draws** |
+
+### Known Caveats / 已知局限
+- **CPU submission bottleneck in dense scenes**: Heavy exterior views (`8,800–10,500 draws/frame`) dip to `12.6–14.6 FPS` native (`~27–30 FPS` with FSR 2x FG) on older Haswell-EP single-core IPC while GPU load stays around `55–60%`.
+- **First-launch shader/pipeline cache build**: Cold first launch compiles `.blob` caches (`~35–40 min` once); once `>=200` drawn pipelines are recorded (`drawn-pipelines.txt`), subsequent launches unlock via `LARP_PIPELINE_HOLD=drawn` in `~14–17s`.
+- **First-encounter world pipeline loads**: Pipelines drawn for the first time in a new area load from disk `.blob` caches on demand (brief hitch on first encounter, then kept in `drawn-pipelines.txt` for future runs).
+
+---
+
+## Upstream Lineage & What Kestrel-Next Changes / 上游血统与核心改动
+
+Built on the open-source `GPL-3.0-or-later` foundations of **`larp`** (`gamingwithhomie/larp` / `larpcity/larp` `v1.2.3-amd.1`), **`larp-amd`** (`iceboerg00/larp-amd` `4.5.1`), and **`ReVictory`**. Key engineering additions in **Kestrel-Next**:
+
+1. **`crates/kn-recomp` (15 Prologue-Verified AVX2 / Runtime AVX-512 Hot Detours)**:
+   - Surgical native Rust replacements for 15 zero-overlap hot functions (allocator bump/alignment, LOD scale/multipliers, shader parameter & open-hash lookup, AVX2 spatial radius/segment culling, critical-section/MPMC queues/streaming bitmasks, and descriptor-slot clearing) with live `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` TLS index discovery.
+2. **AMD RDNA 3 (`RX 7000`) World-Entry TDR Stability (`crates/larp-gpu/src/draw.rs`, `host.rs`)**:
+   - Retains full contiguous root-constant staging (`DestOffsetIn32BitValues = 0`) on spilled root signatures to prevent `0x887A0006` AMD driver timeouts on world entry, preserves synchronous `signal_copies()` ordering before direct-queue fence checks, and enables zero-overhead Windows D3D12 DRED breadcrumbs by default so `no-live-quads-learned.txt` self-healing operates out of the box.
+3. **Many-Core (`14+4`) & Dual-CCD (`ccd0`) Thread Placement (`crates/larp-hle/src/modules/placement.rs`)**:
+   - Automatically binds title/frame threads to the first 14 physical cores on `>=16`-core hosts while reserving 4 uncontended physical cores for background PSO compilation, DirectStorage decompression, audio DSP, and D3D12 driver threads, alongside `THREAD_PRIORITY_HIGHEST` GPU submission boosting.
+4. **2x Supersampled Tactical Slate `F9` / `F10` Overlay & Zero-Download Portable Launcher**:
+   - 2x supersampled `Microsoft YaHei UI` bilingual (`zh-CN` / `en`) HUD & live settings menu with `CPUID` / `DXGI_ADAPTER_DESC1` hardware model telemetry, plus a folder-picker PowerShell launcher (`scripts/start-kestrel-next.ps1`) that makes zero network requests.
+
+---
+
 ## Quick Start & Hotkeys / 快速开始与快捷键
 
 ### Using Prebuilt Release / 使用发行包（推荐普通玩家）
