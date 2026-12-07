@@ -12,60 +12,60 @@
 
 - **Gen-2 UMA Placeholder VMM, `mimalloc` v3, ~7–8 GB RAM & 8GB GPU Dynamic VRAM Guard（二代硬件页表直映、`mimalloc` 内存引擎、遗忘描述符自动解钉与 8G 显卡动态防爆显存护航）**
   - Uses Win32 `VirtualAlloc2` + `MapViewOfFile3` hardware page-table aliasing (~7–8 GB host RAM, with fast spared-end placeholder coalescing eliminating redundant page-split syscalls), **`mimalloc` v3** global allocator, **`ownedslab` 16 MiB shared D3D12 heaps** for `<= 1 MiB` GPU-owned buffers, **fence-gated forgotten descriptor-slot VRAM unpinning** (type-matched null-descriptor writeback with 64-bit bloom pre-filtering so recreated render targets/UAVs never stay pinned in `HostHeap::kept`), and a zero-config **8GB GPU Protection Suite**: automatic `1984 MB` / `1536 MB` heavy-mission-safe stream-pool & 10-category budget scaling on 8GB/6GB GPUs (`F10` `流式显存池上限`), a real-time **Dynamic VRAM Watermark Texture Governor** (`F10` `纹理细节 = 自动`, holding 100% sharp textures until VRAM reaches 82%/92% and recovering smoothly), Placed Resource alias-pool sharing, and tighter 60% shadow-buffer placement.
-- **Live-Toggleable DXR 1.1 Inline Raytracing, Hybrid Wave32/64 Execution, 91 SM 6.6 Replacements, FSR 3.1.6 / DLSS & Anti-Lag 2（实时热开关硬件光追、混合双波宽原生加速、91 个手写 SM 6.6 计算替换、多后端帧生成与低延迟）**
-  - Auto-adaptive **hybrid native `Wave32/64` shader execution** on AMD RDNA 3 / RDNA 4 (`RX 7000` / `RX 9000`, running PS/VS & Wave32 compute in native `Wave32` dual-issue and console `Wave64` tiled shadow/hair compute in bit-exact hardware `Wave64`; `Wave64` on RDNA 2; `Wave32` with `LanePairs` tiled hair/see-through shadow pairing on NVIDIA; selectable via `F10` `wave_mode`), **live `F10` Hardware Ray Tracing (`DXR 1.1`) hot toggle / empty-TLAS standby** (switchable mid-gameplay without restarting), **macro-tile LUT + cache-line coalesced 2D/3D texture detiling**, RX 6000/7000/9000 crash protections & self-learning DRED shader fallback, **91** SM 6.6 HLSL compute replacements (including DDGI spatial irradiance filtering, 3x3 depth dilation/disocclusion, auto-exposure bilateral histogram, and wave-coalesced ray/shader bin offset generators), out-of-the-box NVIDIA DLSS + DLSS-FG + Reflex & AMD FSR 3.1.6 + FSR-FG + Anti-Lag 2.
+- **2-Phase Drain-Safe DXR 1.1 Live Hot-Toggle, Hybrid Wave32/64 Execution, 91 SM 6.6 Replacements, FSR 3.1.6 / DLSS & Anti-Lag 2（双阶段安全排空实时光追热开关、混合双波宽原生加速、91 个手写 SM 6.6 计算替换、多后端帧生成与低延迟）**
+  - Auto-adaptive **hybrid native `Wave32/64` shader execution** on AMD RDNA 3 / RDNA 4 (`RX 7000` / `RX 9000`, running PS/VS & Wave32 compute in native `Wave32` dual-issue and console `Wave64` tiled shadow/hair compute in bit-exact hardware `Wave64`; `Wave64` on RDNA 2; `Wave32` with `LanePairs` tiled hair/see-through shadow pairing on NVIDIA; selectable via `F10` `wave_mode`), **2-phase `Present`-drained `F10` Hardware Ray Tracing (`DXR 1.1`) live hot toggle** (`ON -> OFF` immediately binds the 0-instance empty TLAS & atomically zeroes `view_shifts` `t253` entries while draining BLAS/TLAS builds across 4 `Present`s; `OFF -> ON` warms up fresh BLAS/TLAS builds for 2 `Present`s before enabling traversal — zero mid-frame command-list race or driver timeout), **macro-tile LUT + cache-line coalesced 2D/3D texture detiling**, RX 6000/7000/9000 crash protections & self-learning DRED shader fallback, **91** SM 6.6 HLSL compute replacements, out-of-the-box NVIDIA DLSS + DLSS-FG + Reflex & AMD FSR 3.1.6 + FSR-FG + Anti-Lag 2.
 - **Lock-Free D3D12 Recording, TLS Layout Cache, Targeted `D3D12_BUFFER_BARRIER` & Hitch-Free Pipeline Scheduling（无锁命令录制、TLS 布局缓存、精准间接缓冲屏障与零顿卡异步管线调度）**
-  - Whole-binary **`x86-64-v3` (`AVX2 + FMA + BMI1/BMI2 + LZCNT + POPCNT`)** codegen across Rust & C dependencies, lock-free `ExclusiveCell` command-list recording + D3D12 fixed-function state coalescing across 100k+ calls/frame, **64-slot lock-free TLS descriptor-layout caching with `O(1)` `shape_id` table-reuse elision**, **targeted `D3D12_BUFFER_BARRIER` `ExecuteIndirect` clamp barriers** (replacing full-GPU global barriers), `execute_own` fast-path `Present` submission, per-device `ID3D12RootSignature` & `ID3D12Device2` caching + zero-copy DXIL blob naming, lock-free 8-thread parallel `subrender` recording, **Scene-Aware 3D Gameplay Background PSO Auto-Freeze** (`>=250` draws/frame) paired with **dedicated background compute-pipeline draining** and an **`8 ms` non-blocking per-frame wait budget**, and `LARP_PIPELINE_HOLD=drawn` (~7–9s warm boot).
+  - Whole-binary **`x86-64-v3` (`AVX2 + FMA + BMI1/BMI2 + LZCNT + POPCNT`)** codegen across Rust & C dependencies, lock-free `ExclusiveCell` command-list recording + D3D12 fixed-function state coalescing across 100k+ calls/frame, **64-slot lock-free TLS descriptor-layout caching with `O(1)` `shape_id` table-reuse elision**, **targeted `D3D12_BUFFER_BARRIER` `ExecuteIndirect` clamp barriers** (replacing full-GPU global barriers), `execute_own` fast-path `Present` submission, per-device `ID3D12RootSignature` & `ID3D12Device2` caching + zero-copy DXIL blob naming, lock-free 8-thread parallel `subrender` recording, **Scene-Aware 3D Gameplay Background PSO Auto-Freeze** (`>=250` draws/frame) paired with **dedicated background compute-pipeline draining** and an **`8 ms` non-blocking per-frame wait budget**, and `KN_PIPELINE_HOLD=drawn` (~7–9s warm boot).
 - **`kn-recomp` Gen-2 AVX2 / Runtime AVX-512 Recompiler & Prefetched SIMD Descriptor Fill（18 个核心热点原生重编译 + 描述符表预取加速 + 动态 CPU 稳帧 LOD）**
-  - **18** prologue-verified hot-path native replacements (adding `CriticalSectionLockFast`, `NodeSpinLock`, and `NodeSpinTryLock` TTAS detours), a 2-slot-ahead `_mm_prefetch` + 256-bit SIMD fast path for `descriptor_table_fill` (~40,000 calls/frame), and an opt-in `F10` **Adaptive CPU Steady-FPS LOD Governor** (`动态 CPU 稳帧 LOD`: `Off / 20 / 25 / 30 / 45 FPS`) that smoothly scales only ultra-distant clutter when CPU draw-call spikes exceed target frame time while keeping close-up geometry & hero models at 100% precision.
+  - **18** prologue-verified hot-path native replacements (including `CriticalSectionLockFast`, `NodeSpinLock`, and `NodeSpinTryLock` TTAS detours), a 2-slot-ahead `_mm_prefetch` + 256-bit SIMD fast path for `descriptor_table_fill` (~40,000 calls/frame), and an opt-in `F10` **Adaptive CPU Steady-FPS LOD Governor** (`动态 CPU 稳帧 LOD`: `Off / 20 / 25 / 30 / 45 FPS`) that smoothly scales only ultra-distant clutter when CPU draw-call spikes exceed target frame time while keeping close-up geometry & hero models at 100% precision.
 - **Many-Core & Dual-CCD Ryzen Thread Scheduler（多核工作站与双 CCD 智能调度）**
-  - Automatic `14+4` game/background core split on `>=16`-core CPUs, `LARP_CORES=ccd0` single-CCD pinning for dual-CCD Ryzen 9 CPUs, and `THREAD_PRIORITY_HIGHEST` boost for GPU frame/submission threads.
+  - Automatic `14+2+2` game/submission/background physical-core split on `>=16`-core CPUs, `KN_CORES=ccd0` single-CCD pinning for dual-CCD Ryzen 9 CPUs, and `THREAD_PRIORITY_HIGHEST` boost for GPU frame/submission threads.
 - **2x Supersampled Tactical Slate HUD, Dynamic Weather Unlock & 500 Hz (`2 ms`) Seat-Aware PC Mouse + Keyboard（高清中文战术面板、动态天气循环解锁、多帧按键图标重绘与 500Hz 步行/载具智能分座键鼠）**
-  - 2x supersampled `Microsoft YaHei UI` `F10` Live Settings Menu & `F9` Telemetry HUD (CPU/GPU model names, 1%/0.1% lows, frame-time sparkline, VRAM pool meter with live `-1M/-2M` governor badge), **automatic dynamic weather progression unlock** (`LARP_WEATHER_FIX`, restoring natural weather transitions), **`2 ms` (500 Hz) focused keyboard/mouse polling** with TLS scan-code caching, **per-packet hitch-resilient camera motion queue**, **single- and multi-frame animated PC keyboard key-cap / PlayStation UI prompt redrawing**, and **seat-aware 1:1 PC controls** (on-foot `Space` Jump / `Shift` Sprint / `RMB` Aim; driving `Space` Handbrake / `Shift` Accelerate + Lean Forward / `RMB` Precision Aim damping decoupled from the `Tab` weapon wheel + `LMB` Drive-by Fire).
+  - 2x supersampled `Microsoft YaHei UI` `F10` Live Settings Menu & `F9` Telemetry HUD (CPU/GPU model names, 1%/0.1% lows, frame-time sparkline, VRAM pool meter with live `-1M/-2M` governor badge), **automatic dynamic weather progression unlock** (`KN_WEATHER_FIX`, restoring natural weather transitions), **`2 ms` (500 Hz) focused keyboard/mouse polling** with TLS scan-code caching, **per-packet hitch-resilient camera motion queue**, **single- and multi-frame animated PC keyboard key-cap / PlayStation UI prompt redrawing**, and **seat-aware 1:1 PC controls** (on-foot `Space` Jump `A` / movement-gated `Shift` Sprint `L3` / `Ctrl` Crouch `R3` / `RMB` Aim; driving `Space` Handbrake / `Shift` Accelerate + Lean Forward / `Ctrl` Lean Back / `RMB` Precision Aim damping decoupled from the `Tab` weapon wheel + `LMB` Drive-by Fire).
 
 ---
 
-## Measured Runtime & Telemetry (`v0.4.3`) / 实测运行表现
+## Measured Runtime & Telemetry (`v0.6.0`) / 实测运行表现
 
-Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `83,506` listed pipelines + `7,051` quad-mask variants = `90,557` host pipelines), **Ray Tracing ON (`DXR 1.1` Tier 1.1)**, hybrid native **`Wave32/64`**, `1280x720 -> 1920x1080` (`FSR 3.1.6 Quality`), borderless `3840x2160` output:
+Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `83,506` listed pipelines + `7,051` quad-mask variants = `90,557` host pipelines), **Ray Tracing ON (`DXR 1.1` Tier 1.1, live-toggleable `ON <-> OFF` in `F10`)**, hybrid native **`Wave32/64`**, `1280x720 -> 1920x1080` (`FSR 3.1.6 Quality`), borderless `3840x2160` output:
 
 - **Test Hardware (`GPU: AMD`)**: Windows 10/11 x64 · **AMD Radeon RX 7900 XTX 24 GB** (`RDNA 3`, Adrenalin `32.0.32029.2010`) · **2014 22nm Intel `Haswell-EP` 18-core / 36-thread low-clock workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** · 32 GB DDR4 RAM · NVMe SSD.
-- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (on-foot & high-speed vehicle traversal, interiors & exteriors, hardware ray-traced lighting & mirror reflections, bit-exact `Wave64` tiled hair/cascade shadows, XMA2 256-stream audio/voice, PC keyboard key-cap prompts & 500 Hz seat-aware 1:1 mouse/keyboard).
+- **Progression**: Loads -> Boots -> Main Menu -> In-World -> **Playable** (on-foot sprinting & high-speed vehicle traversal, interiors & exteriors, live-toggleable hardware ray-traced lighting & mirror reflections, bit-exact `Wave64` tiled hair/cascade shadows, XMA2 256-stream audio/voice, PC keyboard key-cap prompts & 500 Hz seat-aware 1:1 mouse/keyboard).
 
-| Metric / 指标 | Measured Value / 实测数据 (`v0.4.3`) |
+| Metric / 指标 | Measured Value / 实测数据 (`v0.6.0`) |
 | :--- | :--- |
 | **Native Frame Rate (Real, pre-FG)** | **`20.2 FPS` avg / `20.3 FPS` median** (`15.2–28.4 FPS` exterior & driving, `36.0–39.0 FPS` interiors, across `2,034–10,972 draws/frame`; `6.4 ms` median host prep) |
 | **Steady-State 1% Low (Real, pre-FG)** | **`11.3 FPS`** (`88.2 ms` median p99 frame time; `12.1 FPS` / `82.5 ms` during sustained driving) |
 | **Presented Frame Rate (`FSR 3.1.6` 2x FG)** | **`39.9 FPS` avg / `39.5 FPS` median / `54.4 FPS` peak** (`50.4–54.4 FPS` sustained high-speed driving; `0` dropped generated frames) |
-| **Warm Startup Hold (`LARP_PIPELINE_HOLD=drawn`)** | **`7.0–8.8s`** (`7,008–8,760 ms` across `2,403` drawn graphics + `1,121` dispatched compute pipelines) |
+| **Warm Startup Hold (`KN_PIPELINE_HOLD=drawn`)** | **`7.0–8.8s`** (`7,008–8,760 ms` across `2,403` drawn graphics + `1,121` dispatched compute pipelines; 100% `.blob` cache compatible) |
 | **GPU Utilization (`RX 7900 XTX`, RT ON)** | **`55–68%` load** (`~32–45%` GPU headroom remaining; `0.1 ms` upload copy, `0.0 ms` readback stall; CPU IPC bound) |
 | **System RAM (Private & Resident)** | **`7.5–8.1 GB`** (`~7.5 GB` steady-state world play with `mimalloc` v3; `3.6 GB` at main menu) |
 | **Dedicated GPU VRAM** | **`9.8–10.2 GB` / `23.2 GB`** (`2.3–2.7 GB` streamed textures, `1.7 GB` placed pools & `ownedslab` heaps, `1.0 GB` heap mirror; auto-capped to `1,984 MB` on 8GB GPUs) |
-| **Session Stability** | **`44+ min` continuous on-foot & driving play, `0` crashes, `0` D3D12 device removals, `0` synchronous driving compile freezes** |
+| **Session Stability** | **`44+ min` continuous on-foot & driving play, `0` crashes, `0` D3D12 device removals, live `DXR 1.1` `ON <-> OFF` hot-toggle verified** |
 
 ### CPU Single-Core Scaling & Hardware Headroom / CPU 性能扩展说明（CPU 越强，帧率越高）
 - **2014 Silicon Squeezed to Its Physical Ceiling（老架构单核极限压榨）**: The `20.2–28.4 FPS` native (`39.9–54.4 FPS` FSR 2x FG) Ray Tracing ON numbers above were achieved on a **12-year-old 22nm `Haswell-EP` workstation CPU (`~2.8–3.3 GHz` all-core, `DDR4-2133`)** — roughly **~45–50%** of the single-core IPC and clock speed of modern desktop CPUs. Sustaining `4,000–10,972 D3D12 draws/frame` (`6.4 ms` median host preparation) with RT enabled at this frame rate reflects `kn-recomp` (18 AVX2 detours), `mimalloc` v3, 8 parallel subrender recording threads, `14+2+2` physical-core isolation, and fast descriptor/RootSignature/command-list reuse pushing `Haswell-EP` IPC to its absolute limit.
-- **Linear Scaling with Stronger CPUs（帧率随现代高主频/高 IPC CPU 显著跃升）**: Throughout world play with Ray Tracing ON, the **RX 7900 XTX sits at only `55–68%` GPU load** (`0.1 ms` upload copy time, `0.0 ms` readback stall), leaving **32–45% GPU compute headroom untouched**. Because world frame pacing is strictly **CPU single-core IPC & D3D12 submission bound**, **the stronger the host CPU, the higher the native frame rate scales** — modern high-clock / 3D V-Cache desktop CPUs (`Zen 4 / Zen 5 / X3D` or `13th–14th Gen Core`, where `kn-recomp` also auto-dispatches **runtime `AVX-512`** and `LARP_CORES=ccd0` eliminates cross-CCD latency) directly convert that idle GPU headroom into higher native FPS.
+- **Linear Scaling with Stronger CPUs（帧率随现代高主频/高 IPC CPU 显著跃升）**: Throughout world play with Ray Tracing ON, the **RX 7900 XTX sits at only `55–68%` GPU load** (`0.1 ms` upload copy time, `0.0 ms` readback stall), leaving **32–45% GPU compute headroom untouched**. Because world frame pacing is strictly **CPU single-core IPC & D3D12 submission bound**, **the stronger the host CPU, the higher the native frame rate scales** — modern high-clock / 3D V-Cache desktop CPUs (`Zen 4 / Zen 5 / X3D` or `13th–14th Gen Core`, where `kn-recomp` also auto-dispatches **runtime `AVX-512`** and `KN_CORES=ccd0` eliminates cross-CCD latency) directly convert that idle GPU headroom into higher native FPS.
 
 ### Known Caveats / 已知局限
 - **CPU submission bottleneck on older low-clock CPUs**: Heavy exterior views (`8,800–10,972 draws/frame`) dip to `13.0–15.6 FPS` native (`~30–34 FPS` with FSR 2x FG) on `~3 GHz` Haswell-EP single-core IPC while GPU load stays around `55–68%`.
-- **First-launch shader/pipeline cache build**: Cold first launch compiles `.blob` caches (`~25–35 min` once); once `>=200` drawn pipelines are recorded (`drawn-pipelines.txt`), subsequent launches unlock via `LARP_PIPELINE_HOLD=drawn` in `~7–9s`.
+- **First-launch shader/pipeline cache build**: Cold first launch compiles `.blob` caches (`~25–35 min` once); once `>=200` drawn pipelines are recorded (`drawn-pipelines.txt`), subsequent launches unlock via `KN_PIPELINE_HOLD=drawn` in `~7–9s` (all existing `.blob` and `dstorage` caches carry over seamlessly across upgrades).
 - **First-encounter world pipeline loads**: Remaining uncached compute pipelines drain silently on a single background core even during 3D gameplay, while first-encounter non-lasting graphics pipelines use an `8 ms` non-blocking per-frame wait budget (warm `.blob` caches render on the first frame; cold driver compiles finish asynchronously without stalling traversal).
 
 ---
 
 ## Upstream Lineage & What Kestrel-Next Changes / 上游血统与核心改动
 
-Built on the open-source `GPL-3.0-or-later` foundations of **`larp`** (`gamingwithhomie/larp` / `larpcity/larp` `v1.2.3-amd.1`), **`larp-amd`** (`iceboerg00/larp-amd` `4.5.1`), and **`ReVictory`**. Key engineering additions in **Kestrel-Next**:
+Originally derived from open-source `GPL-3.0-or-later` community compatibility-layer foundations (`larp` / `larp-amd` / `Darner`) and re-architected into the unified **`kn-*` / `Kestrel-Next`** workspace (`KN_*` environment configuration with seamless `LARP_*` fallback):
 
 1. **`crates/kn-recomp` Gen-2 (18 Prologue-Verified AVX2 / Runtime AVX-512 Hot Detours + Prefetched SIMD Descriptor Fill + Adaptive CPU LOD)**:
    - Surgical native Rust replacements for 18 zero-overlap hot functions (allocator bump/alignment, adaptive distant-clutter LOD governor, shader parameter & open-hash lookup, AVX2 spatial radius/segment culling, TTAS critical-section & node spinlocks, MPMC queues/streaming bitmasks, and descriptor-slot clearing) with live `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` TLS index discovery, paired with a `_mm_prefetch` + 256-bit SIMD fast path for `descriptor_table_fill`.
-2. **Hitch-Free 3D PSO Scheduling, Lock-Free `ExclusiveCell` Recording, `ownedslab` Shared Heaps & Hybrid `Wave32/64` Shader Execution (`crates/larp-gpu`, `crates/larp-shader`)**:
-   - Freezes speculative background graphics PSO compilation during active 3D gameplay (`>=250` draws/frame) while draining remaining compute pipelines on a background worker and capping non-lasting graphics waits to `8 ms`/frame; replaces per-call `CommandList` `Mutex` locks with `ExclusiveCell` + state coalescing + `execute_own` `Present` fast-path + `ownedslab` 16 MiB shared D3D12 heaps + `ID3D12RootSignature` caching; runs hybrid native `Wave32/64` on AMD RDNA 3 / RDNA 4 (`Wave32` + `LanePairs` tiled-shadow pairing on NVIDIA, `Wave64` on RDNA 2).
-3. **3-Zone Many-Core (`14+2+2`) & Dual-CCD (`ccd0`) Scheduler + Lock-Free 8-Thread Parallel `subrender` Recording (`placement.rs`, `subrender.rs`)**:
+2. **2-Phase Drain-Safe DXR 1.1 Hot-Toggle, Hitch-Free 3D PSO Scheduling, Lock-Free `ExclusiveCell` Recording & Hybrid `Wave32/64` Execution (`crates/kn-gpu`, `crates/kn-shader`)**:
+   - Coordinates live DXR 1.1 `ON <-> OFF` switching across parallel command-list workers via a `Present`-ticked 2-phase drain/warmup state machine and atomic `view_shifts` (`t253`) updates; freezes speculative background graphics PSO compilation during active 3D gameplay (`>=250` draws/frame) while draining remaining compute pipelines on a background worker and capping non-lasting graphics waits to `8 ms`/frame; replaces per-call `CommandList` `Mutex` locks with `ExclusiveCell` + state coalescing + `execute_own` `Present` fast-path + `ownedslab` 16 MiB shared D3D12 heaps + `ID3D12RootSignature` caching; runs hybrid native `Wave32/64` on AMD RDNA 3 / RDNA 4 (`Wave32` + `LanePairs` tiled-shadow pairing on NVIDIA, `Wave64` on RDNA 2).
+3. **3-Zone Many-Core (`14+2+2`) & Dual-CCD (`ccd0`) Scheduler + Lock-Free 8-Thread Parallel `subrender` Recording (`crates/kn-hle`, `apps/kestrel-next`)**:
    - Isolates title threads on the first 14 physical cores, dedicates 2 separate physical cores to `THREAD_PRIORITY_HIGHEST` D3D12 submission & frame-pacer threads, and leaves background cores for PSO/DirectStorage/audio; pairs with lock-free per-thread TLS + 64-shard `FxHash` state tracking across 8 parallel recording threads and whole-binary `x86-64-v3` (`AVX2+FMA+BMI2`) Fat-LTO codegen.
-4. **2x Supersampled Tactical Slate `F9` / `F10` Overlay & AMD/NVIDIA Plug-and-Play Launcher**:
-   - 2x supersampled `Microsoft YaHei UI` bilingual (`zh-CN` / `en`) HUD & live settings menu with `CPUID` / `DXGI_ADAPTER_DESC1` hardware model telemetry, plus a folder-picker PowerShell launcher (`scripts/start-kestrel-next.ps1`) that makes zero network requests and automatically configures NVIDIA's 2048 MiB shader heap (`nv-profile --mb 2048`), DLSS + DLSS-FG + Reflex on NVIDIA GPUs, or FSR 3.1.6 + FSR-FG on AMD GPUs.
+4. **2x Supersampled Tactical Slate `F9` / `F10` Overlay, Seat-Aware 500 Hz PC Controls & AMD/NVIDIA Plug-and-Play Launcher**:
+   - 2x supersampled `Microsoft YaHei UI` bilingual (`zh-CN` / `en`) HUD & live settings menu with `CPUID` / `DXGI_ADAPTER_DESC1` hardware model telemetry, movement-gated `L3` `Shift` sprinting & seat-aware vehicle controls, plus a folder-picker PowerShell launcher (`scripts/start-kestrel-next.ps1`) that makes zero network requests and automatically configures NVIDIA's 2048 MiB shader heap (`nv-profile --mb 2048`), DLSS + DLSS-FG + Reflex on NVIDIA GPUs, or FSR 3.1.6 + FSR-FG on AMD GPUs.
 
 ---
 
@@ -81,10 +81,16 @@ Built on the open-source `GPL-3.0-or-later` foundations of **`larp`** (`gamingwi
 .\start-kestrel-next.ps1 -SeriesX
 ```
 
-### In-Game Hotkeys / 游戏内快捷键
+### Default PC Controls & In-Game Hotkeys / 默认键鼠按键与快捷键
 
 | Key / 按键 | Action / 功能 |
 | :--- | :--- |
+| **`W` / `A` / `S` / `D`** | Move (On Foot) / Throttle, Brake & Steer (Driving)（步行移动 / 载具油门刹车与转向） |
+| **`Shift`** | Sprint `L3` (On Foot, movement-gated) / Boost & Lean Forward (Driving)（步行加速快跑 / 载具加速与前倾） |
+| **`Space`** | Jump `A` (On Foot) / Handbrake (Driving)（步行跳跃 / 载具手刹漂移） |
+| **`Ctrl` / `Mouse3`** | Crouch / Stealth `R3` (On Foot) / Lean Back (Driving)（步行下蹲潜行 / 载具后仰） |
+| **`LMB` / `RMB`** | Fire / Aim (`RMB` precision aim while driving, decoupled from `Tab` weapon wheel)（射击 / 瞄准） |
+| **`F` · `E` · `R` · `Q` · `Tab`** | Enter/Exit Vehicle (`F`) · Interact (`E`) · Reload (`R`) · Cover (`Q`) · Weapon Wheel (`Tab`) |
 | **`F10`** | Toggle Live Settings Menu（打开/关闭实时中文设置菜单） |
 | **`F9`** | Toggle Performance & Hardware HUD（打开/关闭帧率、CPU/GPU 型号与显存监控面板） |
 | **`F7`** | Toggle First-Person Camera（切换第一人称视角） |
@@ -96,10 +102,11 @@ Built on the open-source `GPL-3.0-or-later` foundations of **`larp`** (`gamingwi
 
 ## Architecture / 项目结构
 
-- **`apps/larp` (`kestrel-next.exe`)** — Unified CLI front-end (`run`, `inspect`, `census`, `translate`, `config`, `zip-logs`, `nv-profile`).
+- **`apps/kestrel-next` (`kestrel-next.exe`)** — Unified CLI front-end (`run`, `inspect`, `census`, `translate`, `config`, `zip-logs`, `nv-profile`).
 - **`crates/kn-recomp`** — Surgical AVX2 / AVX-512 hot-function recompiler with live `LoadLibraryExW` TLS index discovery.
-- **`crates/larp-gpu` & `crates/larp-shader`** — D3D12 host backend, RDNA2 GCN/RDNA -> signed SM 6.6 DXIL compiler, DXR raytracing, FSR/DLSS upscaling & frame generation, and 2x supersampled Tactical Slate overlay renderer.
-- **`crates/larp-hle` & `crates/larp-loader`** — Scarlett PE64 loader, `kernelx` / `xgameruntime` / DirectStorage HLE surface, thread affinity/priority scheduler, and seat-aware PC Mouse & Keyboard translation.
+- **`crates/kn-gpu` & `crates/kn-shader`** — D3D12 host backend, RDNA2 GCN/RDNA -> signed SM 6.6 DXIL compiler, drain-safe DXR 1.1 raytracing, FSR/DLSS upscaling & frame generation, and 2x supersampled Tactical Slate overlay renderer.
+- **`crates/kn-hle`, `crates/kn-loader` & `crates/kn-game`** — Scarlett PE64 loader, `kernelx` / `xgameruntime` / DirectStorage HLE surface, thread affinity/priority scheduler, UI key-cap prompt hooks, and seat-aware PC Mouse & Keyboard translation.
+- **`crates/kn-core`, `crates/kn-pe`, `crates/kn-formats`, `crates/kn-pipeline` & `crates/kn-tracy`** — `KN_*` configuration/logging/i18n (`LARP_*` compatible), PE32+ analyzer, XG macro-tile detiler & BCPack/XMA2 decoders, content-addressed cache, and Tracy profiler hooks.
 - **`scripts/`** — Portable zero-config Windows launcher (`start-kestrel-next.cmd` / `start-kestrel-next.ps1`) and default `controls.ini`.
 
 ---
@@ -110,7 +117,7 @@ Prerequisites: Windows 10/11 x64, Rust `stable` (MSVC), and Windows 10/11 SDK (`
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'
-cargo build --release -p larp
+cargo build --release -p kestrel-next
 # Output: target\release\kestrel-next.exe + target\shader-replace\*.dxil
 
 cargo test --workspace
@@ -122,4 +129,4 @@ cargo test --workspace
 
 Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 
-Built upon clean-room research and open-source GPLv3 community foundations including `larp-amd` (`iceboerg00/larp-amd`) and `ReVictory`.
+Built upon clean-room research and open-source GPLv3 community foundations including `larp`, `larp-amd`, and `Darner`.

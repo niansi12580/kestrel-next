@@ -206,29 +206,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "kn-recomp"
-version = "0.5.0"
-dependencies = [
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "larp"
-version = "0.5.0"
+name = "kestrel-next"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "kn-core",
+ "kn-game",
+ "kn-gpu",
+ "kn-hle",
+ "kn-loader",
+ "kn-pe",
  "kn-recomp",
- "larp-core",
- "larp-game",
- "larp-gpu",
- "larp-hle",
- "larp-loader",
- "larp-pe",
- "larp-shader",
- "larp-tracy",
+ "kn-shader",
+ "kn-tracy",
  "memchr",
  "mimalloc",
  "tracing",
@@ -237,8 +229,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-core"
-version = "0.5.0"
+name = "kn-core"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -246,16 +238,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-formats"
-version = "0.5.0"
+name = "kn-formats"
+version = "0.6.0"
 
 [[package]]
-name = "larp-game"
-version = "0.5.0"
+name = "kn-game"
+version = "0.6.0"
 dependencies = [
- "larp-core",
- "larp-formats",
- "larp-loader",
+ "kn-core",
+ "kn-formats",
+ "kn-loader",
  "memchr",
  "thiserror",
  "tracing",
@@ -264,17 +256,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-gpu"
-version = "0.5.0"
+name = "kn-gpu"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "larp-core",
- "larp-formats",
- "larp-pipeline",
- "larp-shader",
- "larp-tracy",
+ "kn-core",
+ "kn-formats",
+ "kn-pipeline",
+ "kn-shader",
+ "kn-tracy",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -285,17 +277,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-hle"
-version = "0.5.0"
+name = "kn-hle"
+version = "0.6.0"
 dependencies = [
  "blake3",
- "larp-core",
- "larp-formats",
- "larp-game",
- "larp-gpu",
- "larp-loader",
- "larp-pe",
- "larp-tracy",
+ "kn-core",
+ "kn-formats",
+ "kn-game",
+ "kn-gpu",
+ "kn-loader",
+ "kn-pe",
+ "kn-tracy",
  "opus-pure",
  "tracing",
  "windows-sys",
@@ -303,45 +295,53 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-loader"
-version = "0.5.0"
+name = "kn-loader"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake3",
  "iced-x86",
- "larp-core",
- "larp-pe",
- "larp-tracy",
+ "kn-core",
+ "kn-pe",
+ "kn-tracy",
  "thiserror",
  "tracing",
  "windows-sys",
 ]
 
 [[package]]
-name = "larp-pe"
-version = "0.5.0"
+name = "kn-pe"
+version = "0.6.0"
 dependencies = [
  "object",
  "thiserror",
 ]
 
 [[package]]
-name = "larp-pipeline"
-version = "0.5.0"
+name = "kn-pipeline"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake3",
- "larp-core",
- "larp-tracy",
+ "kn-core",
+ "kn-tracy",
  "tracing",
 ]
 
 [[package]]
-name = "larp-shader"
-version = "0.5.0"
+name = "kn-recomp"
+version = "0.6.0"
+dependencies = [
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "kn-shader"
+version = "0.6.0"
 dependencies = [
  "blake3",
- "larp-tracy",
+ "kn-tracy",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -352,8 +352,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-tracy"
-version = "0.5.0"
+name = "kn-tracy"
+version = "0.6.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

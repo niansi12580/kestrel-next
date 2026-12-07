@@ -216,7 +216,7 @@
     "setting.subsurface_scatter_quality.label": "Subsurface scattering",
     "setting.sync_interval.about": "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
     "setting.sync_interval.label": "Sync interval",
-    "setting.taa.about": "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS or FSR is active unless overridden here or by LARP_KEEP_GAME_TAA=1).",
+    "setting.taa.about": "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS or FSR is active unless overridden here or by KN_KEEP_GAME_TAA=1).",
     "setting.taa.label": "Temporal anti-aliasing",
     "setting.tessellation.about": "Tessellation level.",
     "setting.tessellation.label": "Tessellation",

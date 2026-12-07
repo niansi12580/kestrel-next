@@ -2,21 +2,21 @@
 resolver = "3"
 members = [
     "crates/kn-recomp",
-    "crates/larp-core",
-    "crates/larp-pe",
-    "crates/larp-loader",
-    "crates/larp-hle",
-    "crates/larp-gpu",
-    "crates/larp-shader",
-    "crates/larp-formats",
-    "crates/larp-pipeline",
-    "crates/larp-game",
-    "crates/larp-tracy",
-    "apps/larp",
+    "crates/kn-core",
+    "crates/kn-pe",
+    "crates/kn-loader",
+    "crates/kn-hle",
+    "crates/kn-gpu",
+    "crates/kn-shader",
+    "crates/kn-formats",
+    "crates/kn-pipeline",
+    "crates/kn-game",
+    "crates/kn-tracy",
+    "apps/kestrel-next",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -24,16 +24,16 @@ publish = false
 
 [workspace.dependencies]
 kn-recomp = { path = "crates/kn-recomp" }
-larp-core = { path = "crates/larp-core" }
-larp-pe = { path = "crates/larp-pe" }
-larp-loader = { path = "crates/larp-loader" }
-larp-hle = { path = "crates/larp-hle" }
-larp-gpu = { path = "crates/larp-gpu" }
-larp-shader = { path = "crates/larp-shader" }
-larp-formats = { path = "crates/larp-formats" }
-larp-pipeline = { path = "crates/larp-pipeline" }
-larp-game = { path = "crates/larp-game" }
-larp-tracy = { path = "crates/larp-tracy" }
+kn-core = { path = "crates/kn-core" }
+kn-pe = { path = "crates/kn-pe" }
+kn-loader = { path = "crates/kn-loader" }
+kn-hle = { path = "crates/kn-hle" }
+kn-gpu = { path = "crates/kn-gpu" }
+kn-shader = { path = "crates/kn-shader" }
+kn-formats = { path = "crates/kn-formats" }
+kn-pipeline = { path = "crates/kn-pipeline" }
+kn-game = { path = "crates/kn-game" }
+kn-tracy = { path = "crates/kn-tracy" }
 
 # External crates
 anyhow = "1.0.104"

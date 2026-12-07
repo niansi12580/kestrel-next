@@ -2,7 +2,7 @@
 //! Kestrel-Next.
 //!
 //! Replaces 18 zero-overlap hot CPU/SIMD functions in native Rust with zero
-//! conflicts against `larp`'s `heapfeed`, `pieces`, `material_bind`,
+//! conflicts against `kestrel-next`'s `heapfeed`, `pieces`, `material_bind`,
 //! `descriptor_tables`, `stream_pager`, `copyback`, `mips`, or `subrender` hooks:
 //!
 //! - [`alloc`] (3 functions): `AllocLcmBump` (`+0x31e30`), `AlignDownRel`
@@ -38,7 +38,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Length of `mov r64, gs:[0x58]` (`65 REX 8B ModRM 25 58 00 00 00`) and its
-/// `larp_loader::tls::redirect` replacement (`call rel32; nop4`).
+/// `kn_loader::tls::redirect` replacement (`call rel32; nop4`).
 const TLS_LOAD_LEN: usize = 9;
 
 /// Size of one executable `DetourPool` allocation (4 KiB = 256 16-byte stub slots).
@@ -48,8 +48,8 @@ static EXPLICIT_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 static DETECTED_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Explicitly sets the Windows static TLS slot index (`gs:[0x58][index]`) of
-/// the mapped title image. Optional: [`apply_safe_for_larp`] automatically
-/// probes the live `larp-loader` TLS thunk (or unredirected slot 0) when unset.
+/// the mapped title image. Optional: [`apply_safe`] automatically
+/// probes the live `kn-loader` TLS thunk (or unredirected slot 0) when unset.
 pub fn set_title_tls_index(index: u32) {
     EXPLICIT_TLS_INDEX.store(index, Relaxed);
 }
@@ -133,7 +133,7 @@ pub fn detect_simd_tier() -> SimdTier {
 }
 
 /// Per-subsystem surgical recompilation configuration controlled by
-/// `LARP_RECOMP` (default `"1"` enabled) and `LARP_RECOMP_*` overrides.
+/// `KN_RECOMP` (default `"1"` enabled) and `KN_RECOMP_*` overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// LCM bump allocator & relative alignment helpers (`alloc`, 3 functions).
@@ -196,8 +196,8 @@ impl Config {
             + (if self.clear { 1 } else { 0 })
     }
 
-    /// Parses `LARP_RECOMP` (default `"1"` enabled when `None` or empty) and
-    /// per-module `LARP_RECOMP_*` overrides.
+    /// Parses `KN_RECOMP` (default `"1"` enabled when `None` or empty) and
+    /// per-module `KN_RECOMP_*` overrides.
     pub fn parse(
         master: Option<&str>,
         spatial_env: Option<&str>,
@@ -253,18 +253,22 @@ impl Config {
         cfg
     }
 
-    /// Reads `LARP_RECOMP` and `LARP_RECOMP_{SPATIAL,SYNC,ALLOC,LOD,LOOKUP,CLEAR}`
-    /// from the process environment.
+    /// Reads `KN_RECOMP` and `KN_RECOMP_{SPATIAL,SYNC,ALLOC,LOD,LOOKUP,CLEAR}`
+    /// (falling back to `LARP_RECOMP*`) from the process environment.
     pub fn from_env() -> Self {
-        let get = |k: &str| std::env::var(k).ok();
+        let get = |suffix: &str| {
+            std::env::var(format!("KN_{suffix}"))
+                .or_else(|_| std::env::var(format!("LARP_{suffix}")))
+                .ok()
+        };
         Self::parse(
-            get("LARP_RECOMP").as_deref(),
-            get("LARP_RECOMP_SPATIAL").as_deref(),
-            get("LARP_RECOMP_SYNC").as_deref(),
-            get("LARP_RECOMP_ALLOC").as_deref(),
-            get("LARP_RECOMP_LOD").as_deref(),
-            get("LARP_RECOMP_LOOKUP").as_deref(),
-            get("LARP_RECOMP_CLEAR").as_deref(),
+            get("RECOMP").as_deref(),
+            get("RECOMP_SPATIAL").as_deref(),
+            get("RECOMP_SYNC").as_deref(),
+            get("RECOMP_ALLOC").as_deref(),
+            get("RECOMP_LOD").as_deref(),
+            get("RECOMP_LOOKUP").as_deref(),
+            get("RECOMP_CLEAR").as_deref(),
         )
     }
 }
@@ -277,7 +281,7 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// Summary of surgical detours installed by [`apply_safe_for_larp`].
+/// Summary of surgical detours installed by [`apply_safe`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Applied {
     /// LCM bump allocator & relative alignment functions replaced (out of 3).
@@ -361,14 +365,14 @@ pub fn is_tls_load(c: &[u8]) -> bool {
         && reg != 4
 }
 
-/// Whether `c` begins with `larp_loader::tls::redirect`'s 9-byte replacement
+/// Whether `c` begins with `kn_loader::tls::redirect`'s 9-byte replacement
 /// (`call rel32; nop dword ptr [rax + 0]`).
 pub fn is_redirected_tls_load(c: &[u8]) -> bool {
     c.len() >= TLS_LOAD_LEN && c[0] == 0xe8 && c[5..TLS_LOAD_LEN] == [0x0f, 0x1f, 0x40, 0x00]
 }
 
 /// Compares `live` mapped code bytes against `expected` file bytes, accepting
-/// both raw `mov r64, gs:[0x58]` and `larp_loader::tls::redirect` (`call rel32; nop4`).
+/// both raw `mov r64, gs:[0x58]` and `kn_loader::tls::redirect` (`call rel32; nop4`).
 pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
     if live.len() != expected.len() {
         return false;
@@ -444,7 +448,7 @@ fn is_readable_range(va: usize, len: usize) -> bool {
     true
 }
 
-/// Decodes a `larp_loader::tls::thunks` / `victory_loader::tls::thunks` 17/18-byte
+/// Decodes a `kn_loader::tls::thunks` 17/18-byte
 /// stub (`mov r, gs:[0x58]; lea r, [r + index * 8]; ret`) and returns `index`.
 #[cfg(windows)]
 fn decode_redirected_tls_thunk(thunk_addr: usize) -> Option<u32> {
@@ -560,7 +564,7 @@ fn decode_tls_load_site(base: usize, size: usize, site_rva: usize) -> Option<u32
 }
 
 /// Probes the title's static TLS slot index (`gs:[0x58][index]`) from the mapped
-/// image at `[base, base + size)` without depending on `larp-loader` or `victory-loader`.
+/// image at `[base, base + size)` without depending on `kn-loader`.
 #[cfg(windows)]
 pub fn probe_title_tls_index(base: usize, size: usize) -> Option<u32> {
     let explicit = EXPLICIT_TLS_INDEX.load(Relaxed);
@@ -805,7 +809,7 @@ pub(crate) unsafe fn install_detour(
 pub fn verify_prologues_with_config(base: usize, size: usize, cfg: Config) -> (usize, usize) {
     let simd = detect_simd_tier();
     if !cfg.any() {
-        println!("recomp         disabled via LARP_RECOMP (SIMD: {simd})");
+        println!("recomp         disabled via KN_RECOMP (SIMD: {simd})");
         return (0, 0);
     }
 
@@ -843,7 +847,7 @@ pub fn verify_prologues_with_config(base: usize, size: usize, cfg: Config) -> (u
 }
 
 /// Checks mapped memory `[base..base + size)` read-only against all enabled
-/// targets' expected prologues (according to `LARP_RECOMP` and `LARP_RECOMP_*`),
+/// targets' expected prologues (according to `KN_RECOMP` and `KN_RECOMP_*`),
 /// returning `(matched, total)` and printing a concise status line.
 ///
 /// Safe to call during dry-run binding (`!execute`) — performs zero writes and
@@ -861,7 +865,7 @@ pub unsafe fn apply_with_config(base: usize, size: usize, cfg: Config) -> Applie
     let simd_tier = detect_simd_tier();
     let total_enabled = cfg.enabled_target_count();
     if !cfg.any() {
-        println!("recomp         disabled via LARP_RECOMP (SIMD: {simd_tier})");
+        println!("recomp         disabled via KN_RECOMP (SIMD: {simd_tier})");
         tracing::info!(simd = simd_tier.as_str(), "kn-recomp: disabled via configuration");
         return Applied {
             simd_tier,
@@ -962,12 +966,13 @@ pub unsafe fn apply_with_config(base: usize, size: usize, cfg: Config) -> Applie
     }
 }
 
-/// Applies the 15 zero-overlap pure-CPU/SIMD surgical hot-function detours that
-/// coexist cleanly alongside `larp-amd`:
+/// Applies the 18 zero-overlap pure-CPU/SIMD surgical hot-function detours for
+/// Kestrel-Next:
 ///
-/// - Reads `LARP_RECOMP` (default `"1"` enabled; `"0"`/`"off"` disabled) plus
-///   per-module `LARP_RECOMP_SPATIAL`, `LARP_RECOMP_SYNC`, `LARP_RECOMP_ALLOC`,
-///   `LARP_RECOMP_LOD`, `LARP_RECOMP_LOOKUP`, and `LARP_RECOMP_CLEAR` overrides.
+/// - Reads `KN_RECOMP` (default `"1"` enabled; `"0"`/`"off"` disabled) plus
+///   per-module `KN_RECOMP_SPATIAL`, `KN_RECOMP_SYNC`, `KN_RECOMP_ALLOC`,
+///   `KN_RECOMP_LOD`, `KN_RECOMP_LOOKUP`, and `KN_RECOMP_CLEAR` overrides
+///   (with `LARP_RECOMP*` fallback).
 /// - Allocates an executable `DetourPool` within ±2 GiB of `[base, base + size)`.
 /// - Verifies the title's static TLS slot index (`gs:[0x58][index]`) and every
 ///   expected prologue before patching.
@@ -977,8 +982,8 @@ pub unsafe fn apply_with_config(base: usize, size: usize, cfg: Config) -> Applie
 /// # Safety
 /// The image of `size` bytes at `base` must stay mapped for the lifetime of
 /// the process and no title thread may execute its code while patching.
-pub unsafe fn apply_safe_for_larp(base: usize, size: usize) -> Applied {
-    // SAFETY: delegated to caller of `apply_safe_for_larp`.
+pub unsafe fn apply_safe(base: usize, size: usize) -> Applied {
+    // SAFETY: delegated to caller of `apply_safe`.
     unsafe { apply_with_config(base, size, Config::from_env()) }
 }
 
@@ -988,7 +993,7 @@ mod tests {
 
     #[test]
     fn config_default_and_env_override_parsing() {
-        // Default (`LARP_RECOMP` unset) enables all 6 pure-CPU/SIMD modules (18 functions).
+        // Default (`KN_RECOMP` unset) enables all 6 pure-CPU/SIMD modules (18 functions).
         let def = Config::parse(None, None, None, None, None, None, None);
         assert_eq!(def, Config::all());
         assert_eq!(def.enabled_target_count(), 18);
@@ -1051,12 +1056,12 @@ mod tests {
     }
 
     #[test]
-    fn same_code_accepts_raw_and_larp_redirected_tls_loads() {
+    fn same_code_accepts_raw_and_redirected_tls_loads() {
         // `push rbp; mov rax, gs:[0x58]; ret`
         let expected: [u8; 11] = [0x55, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0, 0xc3];
         assert!(same_code(&expected, &expected));
 
-        // Redirected by `larp_loader::tls::redirect`: `push rbp; call rel32; nop4; ret`
+        // Redirected by `kn_loader::tls::redirect`: `push rbp; call rel32; nop4; ret`
         let redirected: [u8; 11] = [
             0x55, 0xe8, 0x78, 0x56, 0x34, 0x12, 0x0f, 0x1f, 0x40, 0x00, 0xc3,
         ];
@@ -1091,7 +1096,7 @@ mod tests {
             let pool = DetourPool::new(img as usize, img_len).expect("nearby page");
             let thunk_addr = pool.base;
 
-            // Emit exact `larp-loader::tls::thunks` entry for `rax` (`reg = 0`) with TLS index 5 (`disp = 40`).
+            // Emit exact `kn-loader::tls::thunks` entry for `rax` (`reg = 0`) with TLS index 5 (`disp = 40`).
             let disp = (5u32 * 8).to_le_bytes();
             let mut thunk = Vec::new();
             thunk.extend_from_slice(&[0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0]);
@@ -1225,8 +1230,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn real_title_prologues_match_when_game_exe_env_set() {
-        let path = std::env::var("LARP_TEST_GAME_EXE")
-            .or_else(|_| std::env::var("VICTORY_TEST_GAME_EXE"));
+        let path = std::env::var("KN_TEST_GAME_EXE")
+            .or_else(|_| std::env::var("LARP_TEST_GAME_EXE"));
         let Ok(path) = path else {
             return;
         };

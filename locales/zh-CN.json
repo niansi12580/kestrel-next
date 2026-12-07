@@ -216,7 +216,7 @@
     "setting.subsurface_scatter_quality.label": "次表面散射",
     "setting.sync_interval.about": "每帧等待屏幕刷新的次数；仅在帧率上限为 0 时生效。",
     "setting.sync_interval.label": "垂直同步间隔",
-    "setting.taa.about": "游戏的时间性抗锯齿：0 为关闭，大于 0 为开启（游戏默认 1；开启 DLSS 或 FSR 时自动置 0 以避免双重模糊，除非在此处或通过 LARP_KEEP_GAME_TAA=1 覆盖）。",
+    "setting.taa.about": "游戏的时间性抗锯齿：0 为关闭，大于 0 为开启（游戏默认 1；开启 DLSS 或 FSR 时自动置 0 以避免双重模糊，除非在此处或通过 KN_KEEP_GAME_TAA=1 覆盖）。",
     "setting.taa.label": "时间性抗锯齿",
     "setting.tessellation.about": "曲面细分级别。",
     "setting.tessellation.label": "曲面细分",

@@ -33,14 +33,14 @@ pub(crate) const COMPUTE_LOD_SCALE_PROLOGUE: &[u8] = &[
 
 /// First 15 bytes of `+0x1a7930` (stops right before `mov r9, gs:[0x58]` at
 /// `+0x1a793f` so verification passes identically before and after
-/// `larp_loader::tls::redirect`).
+/// `kn_loader::tls::redirect`).
 pub(crate) const GET_LOD_MULTIPLIERS_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x05, 0xed,
     0x11, 0xc6, 0x06,
 ];
 
 /// Offset right after `GET_LOD_MULTIPLIERS_PROLOGUE` where `mov r9, gs:[0x58]`
-/// (or its `larp_loader::tls::redirect` thunk call) starts.
+/// (or its `kn_loader::tls::redirect` thunk call) starts.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const GET_LOD_MULTIPLIERS_TLS_LOAD_RVA: usize =
     GET_LOD_MULTIPLIERS_RVA + GET_LOD_MULTIPLIERS_PROLOGUE.len();

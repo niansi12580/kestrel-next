@@ -7,7 +7,7 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 # Enable AVX2/FMA codegen for C/C++ dependencies compiled via `cc` (mimalloc, D3D12MA, zstd).
 CFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
 CXXFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
-# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# Tracy's client (`kn-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"

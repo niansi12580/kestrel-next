@@ -216,7 +216,7 @@
     "setting.subsurface_scatter_quality.label": "次表面散射",
     "setting.sync_interval.about": "每幀等待螢幕更新的次數；僅在幀率上限為 0 時生效。",
     "setting.sync_interval.label": "垂直同步間隔",
-    "setting.taa.about": "遊戲的時間性反鋸齒：0 為關閉，大於 0 為開啟（遊戲預設 1；開啟 DLSS 或 FSR 時自動設為 0，除非在此處或透過 LARP_KEEP_GAME_TAA=1 覆寫）。",
+    "setting.taa.about": "遊戲的時間性反鋸齒：0 為關閉，大於 0 為開啟（遊戲預設 1；開啟 DLSS 或 FSR 時自動設為 0，除非在此處或透過 KN_KEEP_GAME_TAA=1 覆寫）。",
     "setting.taa.label": "時間性反鋸齒",
     "setting.tessellation.about": "曲面細分層級。",
     "setting.tessellation.label": "曲面細分",

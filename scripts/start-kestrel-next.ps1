@@ -78,6 +78,9 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 
 # Resolve game directory: parameter -> env -> game_dir.txt -> GUI folder picker
+if (-not $GameDir -and $env:KN_GAME_DIR) {
+    $GameDir = $env:KN_GAME_DIR
+}
 if (-not $GameDir -and $env:LARP_GAME_DIR) {
     $GameDir = $env:LARP_GAME_DIR
 }
@@ -165,7 +168,7 @@ try {
 
 $IsLowVramGpu = ($MaxVramMb -gt 0 -and $MaxVramMb -le 9200)
 if ($IsLowVramGpu) {
-    if ($effectiveConsole -eq 'series-x' -and $env:LARP_FORCE_SERIES_X -ne '1') {
+    if ($effectiveConsole -eq 'series-x' -and $env:KN_FORCE_SERIES_X -ne '1' -and $env:LARP_FORCE_SERIES_X -ne '1') {
         Write-Host "  [8GB VRAM Guard] Detected $MaxVramMb MB GPU: auto-switching from Series X to Series S profile to prevent VRAM overflow." -ForegroundColor Yellow
         $effectiveConsole = 'series-s'
     } else {
@@ -232,7 +235,7 @@ if ($DetectedTitleId) {
     }
 }
 
-Get-ChildItem Env:LARP_*, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem Env:KN_*, Env:LARP_*, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue | ForEach-Object {
     Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
 }
 
@@ -240,34 +243,34 @@ $effectiveControls = if ($Gamepad -and -not $PSBoundParameters.ContainsKey('Cont
 $effectivePrompts  = if ($Gamepad -and -not $PSBoundParameters.ContainsKey('Prompts'))  { 'auto' } else { $Prompts }
 
 $envVars = [ordered]@{
-    LARP_GAME_DIR            = $GameDir
-    LARP_CACHE_DIR           = $CacheDir
-    LARP_DATA_DIR            = $DataDir
-    LARP_SHADER_REPLACE      = $ShaderReplaceDir
-    LARP_DISPLAY_MODE        = $DisplayMode
-    LARP_PIPELINE_HOLD       = $PipelineHold
-    LARP_PRELOAD_THREADS     = $PreloadThreads
-    LARP_DSTORAGE_WORKERS    = $DStorageWorkers
-    LARP_DSTORAGE_STAGING_MB = $DStorageStagingMb
-    LARP_DSTORAGE_CACHE_GB   = $DStorageCacheGb
-    LARP_CORES               = $Cores
-    LARP_FRAME_PRIORITY      = $FramePriority
-    LARP_RECOMP              = $recompValue
-    LARP_CONTROLS            = $effectiveControls
-    LARP_PROMPTS             = $effectivePrompts
-    LARP_FSR_VERSION         = '3'
-    LARP_FSR_FG_VERSION      = '3.1'
-    LARP_LOG                 = $LogFilter
+    KN_GAME_DIR            = $GameDir
+    KN_CACHE_DIR           = $CacheDir
+    KN_DATA_DIR            = $DataDir
+    KN_SHADER_REPLACE      = $ShaderReplaceDir
+    KN_DISPLAY_MODE        = $DisplayMode
+    KN_PIPELINE_HOLD       = $PipelineHold
+    KN_PRELOAD_THREADS     = $PreloadThreads
+    KN_DSTORAGE_WORKERS    = $DStorageWorkers
+    KN_DSTORAGE_STAGING_MB = $DStorageStagingMb
+    KN_DSTORAGE_CACHE_GB   = $DStorageCacheGb
+    KN_CORES               = $Cores
+    KN_FRAME_PRIORITY      = $FramePriority
+    KN_RECOMP              = $recompValue
+    KN_CONTROLS            = $effectiveControls
+    KN_PROMPTS             = $effectivePrompts
+    KN_FSR_VERSION         = '3'
+    KN_FSR_FG_VERSION      = '3.1'
+    KN_LOG                 = $LogFilter
 }
-if ($PipelineWaitMs)                     { $envVars['LARP_PIPELINE_WAIT_MS'] = $PipelineWaitMs }
-if ($GpuDebug)                           { $envVars['LARP_D3D12_DRED']       = '1' }
-if (Test-Path -LiteralPath $FsrDir)      { $envVars['LARP_FSR_PATH']         = $FsrDir }
-if (Test-Path -LiteralPath $DlssDir)     { $envVars['LARP_DLSS_PATH']        = $DlssDir }
-if (Test-Path -LiteralPath $XessDir)     { $envVars['LARP_XESS_PATH']        = $XessDir }
-if (Test-Path -LiteralPath $ControlsIni) { $envVars['LARP_CONTROLS_INI']     = $ControlsIni }
-if ($MouseSens)                          { $envVars['LARP_MOUSE_SENS']       = $MouseSens }
+if ($PipelineWaitMs)                     { $envVars['KN_PIPELINE_WAIT_MS'] = $PipelineWaitMs }
+if ($GpuDebug)                           { $envVars['KN_D3D12_DRED']       = '1' }
+if (Test-Path -LiteralPath $FsrDir)      { $envVars['KN_FSR_PATH']         = $FsrDir }
+if (Test-Path -LiteralPath $DlssDir)     { $envVars['KN_DLSS_PATH']        = $DlssDir }
+if (Test-Path -LiteralPath $XessDir)     { $envVars['KN_XESS_PATH']        = $XessDir }
+if (Test-Path -LiteralPath $ControlsIni) { $envVars['KN_CONTROLS_INI']     = $ControlsIni }
+if ($MouseSens)                          { $envVars['KN_MOUSE_SENS']       = $MouseSens }
 if ($PSBoundParameters.ContainsKey('Resolution') -and $Resolution) {
-    $envVars['LARP_RESOLUTION'] = $Resolution
+    $envVars['KN_RESOLUTION'] = $Resolution
 }
 
 foreach ($k in $envVars.Keys) {
