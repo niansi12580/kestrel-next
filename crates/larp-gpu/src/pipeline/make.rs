@@ -667,6 +667,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         raise_maker(p);
         if !p.lasting()
+            && !holding_input()
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
@@ -682,22 +683,48 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// Default shared per-frame wait budget in active gameplay for non-lasting
+/// graphics pipelines: warm blobs (1-3 ms) finish on the first frame without
+/// dropping a draw, while cold driver compiles (250-1200 ms) finish on the
+/// foreground worker without freezing vehicle traversal.
+const DEFAULT_PLAY_WAIT_BUDGET_MS: u64 = 8;
+
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS));
+    };
+    if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("auto") {
+        return Some(Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS));
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "all" | "unlimited" | "infinite"
+    ) {
+        return None;
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .or(Some(Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS)))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Shared per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`, default 8 ms;
+/// `0` or `off` waits synchronously for every draw) for non-lasting graphics
+/// pipelines once the menu hold has released.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
-        if let Some(d) = budget {
-            tracing::info!(
+        match budget {
+            Some(d) => tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
-            );
+                "pipelines: non-lasting graphics draws in play use non-blocking per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+            ),
+            None => tracing::info!(
+                "pipelines: non-lasting graphics draws wait synchronously in play (LARP_PIPELINE_WAIT_MS=0)"
+            ),
         }
         budget
     })
@@ -1610,9 +1637,12 @@ const MAKING: u8 = 3;
 
 /// The workers' queue: what a draw or dispatch asks for, then the first
 /// lane (a `drawn` hold's, [`hold_drawn`]; empty with an `all` hold), then
-/// the rest in the order queued.
+/// remaining compute pipelines (drained ahead of speculative graphics, and
+/// drained by one lowest-priority worker even during 3D `BG_PSO_FROZEN`),
+/// then remaining speculative graphics pipelines in the order queued.
 struct Queue {
     first: VecDeque<Arc<Pending>>,
+    compute_rest: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
@@ -1626,6 +1656,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             first: VecDeque::new(),
+            compute_rest: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
         }
@@ -1646,6 +1677,8 @@ impl Queue {
         } else if first {
             p.first.store(true, Ordering::Relaxed);
             self.first.push_back(p.clone());
+        } else if p.computes() {
+            self.compute_rest.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1653,14 +1686,25 @@ impl Queue {
     }
 
     /// The next to make, and whether it is of the rest (not asked for, not
-    /// of the first lane); of the rest only if `rest`.
-    fn pop(&mut self, rest: bool) -> Option<(Arc<Pending>, bool)> {
+    /// of the first lane); compute rest and graphics rest are gated
+    /// independently so a single low-priority worker can finish remaining
+    /// compute pipelines while 3D gameplay freezes speculative graphics PSOs.
+    fn pop(&mut self, allow_compute_rest: bool, allow_graphics_rest: bool) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]);
         // a queued one can have been asked for since, and claimed.
         let (p, of_rest) = match take_at(&mut self.requested, REQUESTED).or_else(|| take_at(&mut self.first, QUEUED)) {
             Some(p) => (p, false),
-            None if rest => (take_at(&mut self.queued, QUEUED)?, true),
-            None => return None,
+            None => {
+                let rest = (allow_compute_rest
+                    .then(|| take_at(&mut self.compute_rest, QUEUED))
+                    .flatten())
+                .or_else(|| {
+                    allow_graphics_rest
+                        .then(|| take_at(&mut self.queued, QUEUED))
+                        .flatten()
+                })?;
+                (rest, true)
+            }
         };
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, of_rest))
@@ -1713,8 +1757,10 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
         if role == Role::Leave {
             return None;
         }
-        let allow_rest = role == Role::Any && !(released && BG_PSO_FROZEN.load(Ordering::Relaxed));
-        if let Some(job) = queue.pop(allow_rest) {
+        let frozen = released && BG_PSO_FROZEN.load(Ordering::Relaxed);
+        let allow_compute_rest = role == Role::Any && (!frozen || index <= 1);
+        let allow_graphics_rest = role == Role::Any && !frozen;
+        if let Some(job) = queue.pop(allow_compute_rest, allow_graphics_rest) {
             return Some(job);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2025,13 +2071,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_wait_budget_handles_opt_in_values() {
-        assert_eq!(parse_wait_budget(None), None);
-        assert_eq!(parse_wait_budget(Some("")), None);
+    fn parse_wait_budget_defaults_on_and_respects_overrides() {
+        let def = Some(Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS));
+        assert_eq!(parse_wait_budget(None), def);
+        assert_eq!(parse_wait_budget(Some("")), def);
+        assert_eq!(parse_wait_budget(Some(" default ")), def);
+        assert_eq!(parse_wait_budget(Some("auto")), def);
+        assert_eq!(parse_wait_budget(Some("-5")), def);
+        assert_eq!(parse_wait_budget(Some("invalid")), def);
         assert_eq!(parse_wait_budget(Some("0")), None);
         assert_eq!(parse_wait_budget(Some(" 0 ")), None);
-        assert_eq!(parse_wait_budget(Some("-5")), None);
-        assert_eq!(parse_wait_budget(Some("invalid")), None);
+        assert_eq!(parse_wait_budget(Some("off")), None);
+        assert_eq!(parse_wait_budget(Some("OFF")), None);
+        assert_eq!(parse_wait_budget(Some("all")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
     }
@@ -2092,7 +2144,15 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {
-        std::iter::from_fn(|| queue.pop(rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
+        std::iter::from_fn(|| queue.pop(rest, rest))
+            .map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest))
+            .collect()
+    }
+
+    fn drained_split(queue: &mut Queue, compute_rest: bool, graphics_rest: bool) -> Vec<(String, bool)> {
+        std::iter::from_fn(|| queue.pop(compute_rest, graphics_rest))
+            .map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest))
+            .collect()
     }
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {
@@ -2157,16 +2217,26 @@ mod tests {
     }
 
     #[test]
-    fn queue_without_a_first_lane_keeps_the_order_queued() {
+    fn queue_without_a_first_lane_prioritizes_compute_rest_and_drains_compute_while_graphics_frozen() {
         let mut queue = Queue::new();
-        let [a, b, c] = [pending("vertex", "a"), pending("compute", "b"), pending("vertex", "c")];
-        for p in [&a, &b, &c] {
+        let [a, b, c, d] = [
+            pending("vertex", "a"),
+            pending("compute", "b"),
+            pending("vertex", "c"),
+            pending("compute", "d"),
+        ];
+        for p in [&a, &b, &c, &d] {
             assert_eq!(queue.push(p, QUEUED, false), Some(true));
         }
         assert_eq!(queue.push(&c, REQUESTED, false), Some(false));
-        // A title thread claimed `a` meanwhile: passed over.
-        a.queue_state.store(MAKING, Ordering::Relaxed);
-        assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+        // During 3D BG_PSO_FROZEN, worker 1 drains requested + compute_rest (`b`, `d`)
+        // while leaving speculative graphics (`a`) paused.
+        assert_eq!(
+            drained_split(&mut queue, true, false),
+            named(&[("c", false), ("b", true), ("d", true)])
+        );
+        // Once unpaused in menus/loading, speculative graphics (`a`) drains too.
+        assert_eq!(drained_split(&mut queue, true, true), named(&[("a", true)]));
     }
 
     #[test]

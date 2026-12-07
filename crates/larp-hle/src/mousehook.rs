@@ -174,7 +174,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = mnk::mouse_sensitivity();
+        let aim_scale = if mnk::driver_aim_held() { 0.60 } else { 1.0 };
+        let sens = mnk::mouse_sensitivity() * aim_scale;
         let invert_y = mnk::mouse_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.

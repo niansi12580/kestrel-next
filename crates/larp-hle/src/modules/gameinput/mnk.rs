@@ -15,15 +15,18 @@
 //!   own menus, when the window loses focus, and with F6 (F6 again, or a
 //!   click in the window, takes it back);
 //! - the mouse buttons by seat: on foot, as a passenger and flying, left =
-//!   RT (fire), right = LT (aim); driving, left = RB, right = LB; middle = R3
-//!   everywhere;
+//!   RT (fire), right = LT (aim); driving, left = RB (drive-by shoot) while
+//!   right engages precision aim damping without touching LB (which opens the
+//!   `Tab` radial weapon/radio wheel); middle = R3 everywhere;
 //! - the keys: Darner's stand-in table (WASD move, I/J/K/L look, Z/C
 //!   triggers, Space, R, Shift and Ctrl, the letters by where they are on
 //!   the keyboard) plus `bindings.ini` (`LARP_MNK_BINDINGS`, Darner's file
 //!   format; unset: `bindings.ini` in the package's folder or `bin\`, else
 //!   Darner's own default): a key the file binds drives
 //!   only what the file says. `LARP_BINDINGS_ONLY=1`: the file's keys alone.
-//!   In the driver's seat W and S are throttle and brake (RT, LT);
+//!   In the driver's seat W and S are throttle and brake (RT, LT), Space is
+//!   handbrake (A), Shift accelerates and leans/pitches forward (RT + LStickY),
+//!   Ctrl leans/pitches back (-LStickY), and E/H honks the horn (L3);
 //! - the weapon wheel: while it is open the mouse pushes the right stick
 //!   toward where it moves (`LARP_WHEEL_SENS`, default 0.008).
 //!
@@ -490,8 +493,36 @@ pub fn printed_letters() -> [u8; 26] {
     })
 }
 
+/// Seat-aware button translation in `VehicleSeat::Driver`:
+/// - On foot `Space` is Jump (`X`) and `Shift` is Sprint (`A`), whereas in a
+///   vehicle the console title maps Handbrake to `A`: remap `Space` (`X`) -> `A`
+///   and suppress `Shift` (`A`/`LS`) so `Shift` accelerates/leans forward
+///   instead of slamming the handbrake.
+/// - Suppress `Ctrl` (`LS`/`RS`) while driving so `Ctrl` pitches/wheelies back
+///   without honking, and map `E`/`H` fallback keys to Horn (`LS`).
+fn driver_remap_button(vk: u8, bit: u32) -> Option<u32> {
+    match (vk, bit) {
+        (0x20, X | A) => Some(A),
+        (0x10 | 0xA0 | 0xA1, A | LEFT_STICK) => None,
+        (0x11 | 0xA2 | 0xA3, LEFT_STICK | RIGHT_STICK) => None,
+        (b'E', RIGHT_SHOULDER) | (b'H', RIGHT_STICK) => Some(LEFT_STICK),
+        _ => Some(bit),
+    }
+}
+
+fn any_shift_held(keys: &[KeyState]) -> bool {
+    keys.iter()
+        .any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1))
+}
+
+fn any_ctrl_held(keys: &[KeyState]) -> bool {
+    keys.iter()
+        .any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3))
+}
+
 /// The pad from `bindings.ini` alone (`LARP_BINDINGS_ONLY=1`). Driving, MoveUp
-/// and MoveDown also press the right and left triggers.
+/// and MoveDown also press the right and left triggers, Space pulls the
+/// handbrake (`A`), and Shift accelerates + pitches forward instead of braking.
 fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     let held = |vk: u8| {
         keys.iter()
@@ -504,13 +535,33 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
             0.0
         }
     };
-    let buttons = b
-        .buttons
-        .iter()
-        .fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all });
+    let mut buttons = b.buttons.iter().fold(0, |all, &(vk, bit)| {
+        if !held(vk) {
+            return all;
+        }
+        let mapped = if driving {
+            driver_remap_button(vk, bit)
+        } else {
+            Some(bit)
+        };
+        match mapped {
+            Some(mapped_bit) => all | mapped_bit,
+            None => all,
+        }
+    });
+    if driving
+        && !b.buttons.iter().any(|&(vk, _)| vk == b'E')
+        && held(b'E')
+    {
+        buttons |= LEFT_STICK;
+    }
     let (lt, rt, left_x, up, down) = (axis(0), axis(1), axis(3) - axis(2), axis(5), axis(4));
     let (left_trigger, right_trigger, left_y) = if driving {
-        (lt.max(down), rt.max(up), 0.0)
+        let brake = lt.max(down);
+        let shift = if any_shift_held(keys) { 1.0 } else { 0.0 };
+        let ctrl = if any_ctrl_held(keys) { 1.0 } else { 0.0 };
+        let throttle = rt.max(up).max(if brake == 0.0 { shift } else { 0.0 });
+        (brake, throttle, shift - ctrl)
     } else {
         (lt, rt, up - down)
     };
@@ -526,8 +577,9 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
 }
 
 /// The keys' pad: the table, and the file's buttons, a key the file binds
-/// driving only that. Driving: W and S are the triggers, Shift and Ctrl
-/// pitch (the table's stick clicks on them are off).
+/// driving only that. Driving: W/Shift and S are throttle and brake, Space is
+/// handbrake (`A`), Shift and Ctrl pitch forward/back (without handbrake/horn),
+/// and E/H honks the horn (`LS`).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let b = &*BINDINGS;
     let driving = seat == VehicleSeat::Driver;
@@ -545,26 +597,44 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
     let buttons = FALLBACK_BUTTONS
         .iter()
-        .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
-        })
-        .fold(0, |all, (_, bit)| all | bit);
+        .filter(|&&(vk, _)| !rebound(vk) && on_key(vk) != 0.0)
+        .fold(0, |all, &(vk, bit)| {
+            let mapped = if driving {
+                driver_remap_button(vk, bit)
+            } else {
+                Some(bit)
+            };
+            match mapped {
+                Some(mapped_bit) => all | mapped_bit,
+                None => all,
+            }
+        });
     let buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
         if keys
             .iter()
             .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
         {
-            all | bit
+            let mapped = if driving {
+                driver_remap_button(vk, bit)
+            } else {
+                Some(bit)
+            };
+            match mapped {
+                Some(mapped_bit) => all | mapped_bit,
+                None => all,
+            }
         } else {
             all
         }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
-        (
-            on(KEY_LT).max(on(KEY_MOVE_DOWN)),
-            on(KEY_RT).max(on(KEY_MOVE_UP)),
-            on_key(0xA0) - on_key(0xA2),
-        )
+        let brake = on(KEY_LT).max(on(KEY_MOVE_DOWN));
+        let shift = if any_shift_held(keys) { 1.0 } else { 0.0 };
+        let ctrl = if any_ctrl_held(keys) { 1.0 } else { 0.0 };
+        let throttle = on(KEY_RT)
+            .max(on(KEY_MOVE_UP))
+            .max(if brake == 0.0 { shift } else { 0.0 });
+        (brake, throttle, shift - ctrl)
     } else {
         (on(KEY_LT), on(KEY_RT), on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN))
     };
@@ -637,6 +707,8 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static WHEEL_DX: AtomicI32 = AtomicI32::new(0);
 static WHEEL_DY: AtomicI32 = AtomicI32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+/// True while RMB is held in `VehicleSeat::Driver` (precision aim damping without triggering LB).
+static DRIVER_AIMING: AtomicBool = AtomicBool::new(false);
 /// The player has not let the mouse go with F6.
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
 /// The mouse buttons the window's messages have seen down (bit = virtual key 1, 2, 4).
@@ -648,6 +720,11 @@ static WHEEL: Mutex<(f32, f32, bool)> = Mutex::new((0.0, 0.0, false));
 
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
+}
+
+/// Whether right-click precision aim is held in the driver's seat.
+pub fn driver_aim_held() -> bool {
+    DRIVER_AIMING.load(Ordering::Relaxed)
 }
 
 pub(crate) fn clear_camera_motion() {
@@ -811,6 +888,7 @@ fn apply_capture(capture: bool) {
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
         SWALLOWED.store(0, Ordering::Relaxed);
+        DRIVER_AIMING.store(false, Ordering::Relaxed);
         // SAFETY: lets the cursor go.
         unsafe { wm::ClipCursor(std::ptr::null()) };
         tracing::info!(
@@ -856,6 +934,7 @@ pub(crate) fn on_button(message: u32) -> bool {
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     LATCHED.store(0, Ordering::Relaxed);
+    DRIVER_AIMING.store(false, Ordering::Relaxed);
     apply_capture(false);
 }
 
@@ -896,6 +975,7 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
         }
     }
     if !mouse_captured() {
+        DRIVER_AIMING.store(false, Ordering::Relaxed);
         return pad;
     }
     let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
@@ -904,15 +984,16 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
         pad.buttons |= RIGHT_STICK;
     }
     if seat == VehicleSeat::Driver {
-        if !wheel {
-            if rmb {
-                pad.buttons |= LEFT_SHOULDER;
-            }
-            if lmb {
-                pad.buttons |= RIGHT_SHOULDER;
-            }
+        // In this build, holding `LEFT_SHOULDER` (`LB`) always opens the `Tab`
+        // radial weapon/equipment/radio wheel (`hud_quick_select`), even in a
+        // vehicle. Leave `LB` exclusively to `Tab`, apply precision camera
+        // damping while RMB is held, and fire drive-by weapons with LMB (`RB`).
+        DRIVER_AIMING.store(!wheel && rmb, Ordering::Relaxed);
+        if !wheel && lmb {
+            pad.buttons |= RIGHT_SHOULDER;
         }
     } else {
+        DRIVER_AIMING.store(false, Ordering::Relaxed);
         pad.left_trigger = if rmb { 1.0 } else { 0.0 };
         pad.right_trigger = if lmb { 1.0 } else { 0.0 };
     }
@@ -985,6 +1066,71 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn driving_swaps_space_to_handbrake_and_shift_to_throttle_lean_without_braking() {
+        // Space: Jump (X) on foot, Handbrake (A) when driving.
+        let space = held(&[0x20]);
+        assert_eq!(stand_in_pad(&space, VehicleSeat::None).buttons, X);
+        assert_eq!(stand_in_pad(&space, VehicleSeat::Passenger).buttons, X);
+        assert_eq!(stand_in_pad(&space, VehicleSeat::Driver).buttons, A);
+
+        // Shift: Sprint (A) on foot, Throttle (RT) + Lean/Pitch Forward (+1.0) without Handbrake (A) when driving.
+        let lshift = held(&[0xA0]);
+        let foot_shift = stand_in_pad(&lshift, VehicleSeat::None);
+        assert_eq!(foot_shift.buttons, A);
+        let drv_shift = stand_in_pad(&lshift, VehicleSeat::Driver);
+        assert_eq!(drv_shift.buttons & A, 0, "Shift must not pull handbrake while driving");
+        assert_eq!(drv_shift.right_trigger, 1.0);
+        assert_eq!(drv_shift.left_y, 1.0);
+
+        // Ctrl: Crouch (LS) on foot, Lean/Pitch Back (-1.0) without Horn (LS) when driving.
+        let lctrl = held(&[0xA2]);
+        assert_eq!(stand_in_pad(&lctrl, VehicleSeat::None).buttons, LEFT_STICK);
+        let drv_ctrl = stand_in_pad(&lctrl, VehicleSeat::Driver);
+        assert_eq!(drv_ctrl.buttons & LEFT_STICK, 0, "Ctrl must not honk horn while driving");
+        assert_eq!(drv_ctrl.left_y, -1.0);
+
+        // E: Horn (LS) when driving; Tab: Weapon Wheel (LB) both on foot and when driving.
+        let e_key = [KeyState {
+            scan_code: 0x12,
+            virtual_key: b'E',
+            ..Default::default()
+        }];
+        assert_eq!(stand_in_pad(&e_key, VehicleSeat::Driver).buttons, LEFT_STICK);
+        assert_eq!(stand_in_pad(&held(&[VK_TAB]), VehicleSeat::Driver).buttons, LEFT_SHOULDER);
+    }
+
+    #[test]
+    fn driving_rmb_engages_precision_aim_without_triggering_lb_weapon_wheel() {
+        let prev_cap = CAPTURED.swap(true, Ordering::SeqCst);
+        let prev_latched = LATCHED.swap(1 << 2, Ordering::SeqCst); // RMB held
+        let prev_swallowed = SWALLOWED.swap(0, Ordering::SeqCst);
+
+        let drv_rmb = mouse_pad(VehicleSeat::Driver);
+        assert_eq!(
+            drv_rmb.buttons & LEFT_SHOULDER,
+            0,
+            "RMB while driving must never press LB (prevents Tab weapon-wheel popup/flicker)"
+        );
+        assert!(driver_aim_held());
+
+        // Holding RMB + LMB while driving fires via RB while keeping precision aim active.
+        LATCHED.store((1 << 2) | (1 << 1), Ordering::SeqCst);
+        let drv_both = mouse_pad(VehicleSeat::Driver);
+        assert_eq!(drv_both.buttons, RIGHT_SHOULDER);
+        assert!(driver_aim_held());
+
+        // On foot / Passenger, RMB maps back to LT aim and clears driver_aim_held.
+        let foot_both = mouse_pad(VehicleSeat::Passenger);
+        assert!(!driver_aim_held());
+        assert_eq!((foot_both.left_trigger, foot_both.right_trigger), (1.0, 1.0));
+
+        DRIVER_AIMING.store(false, Ordering::SeqCst);
+        SWALLOWED.store(prev_swallowed, Ordering::SeqCst);
+        LATCHED.store(prev_latched, Ordering::SeqCst);
+        CAPTURED.store(prev_cap, Ordering::SeqCst);
     }
 
     #[test]

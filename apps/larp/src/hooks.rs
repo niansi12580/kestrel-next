@@ -67,6 +67,7 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
 /// breaks when an effect command buffer is full. Call before the title
 /// runs.
 pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    log_default_audio_output();
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
         tracing::warn!(
             "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
@@ -100,6 +101,209 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
         Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
         Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
+/// Logs the active Windows default WASAPI render endpoint (`eMultimedia` vs
+/// `eCommunications`) on a short-lived worker thread so silent GPU DisplayPort /
+/// HDMI monitor endpoints are immediately visible in console and logs.
+fn log_default_audio_output() {
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("larp-audio-probe".into())
+            .spawn(probe_wasapi_default_endpoints)
+            .and_then(|h| h.join().map_err(|_| std::io::Error::other("join")));
+    }
+}
+
+#[cfg(windows)]
+fn is_gpu_display_audio_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("amd high definition audio")
+        || lower.contains("nvidia high definition audio")
+        || lower.contains("intel(r) display audio")
+        || lower.contains("hd audio driver for display audio")
+}
+
+#[cfg(windows)]
+fn probe_wasapi_default_endpoints() {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: Guid,
+        pid: u32,
+    }
+
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        ptr: *const u16,
+        p2: usize,
+    }
+
+    const CLSID_MMDEVICE_ENUMERATOR: Guid = Guid {
+        d1: 0xBCDE_0395,
+        d2: 0xE52F,
+        d3: 0x467C,
+        d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMMDEVICE_ENUMERATOR: Guid = Guid {
+        d1: 0xA956_64D2,
+        d2: 0x9614,
+        d3: 0x4F35,
+        d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+    const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+        fmtid: Guid {
+            d1: 0xA45C_254E,
+            d2: 0xDF1C,
+            d3: 0x4EFD,
+            d4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+        },
+        pid: 14,
+    };
+
+    unsafe {
+        let ole32_name: [u16; 10] = [
+            b'o' as u16, b'l' as u16, b'e' as u16, b'3' as u16, b'2' as u16,
+            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let ole32 = LoadLibraryW(ole32_name.as_ptr());
+        if ole32.is_null() {
+            return;
+        }
+        let (Some(co_init), Some(co_create), Some(co_uninit), Some(pv_clear)) = (
+            GetProcAddress(ole32, c"CoInitializeEx".as_ptr().cast()),
+            GetProcAddress(ole32, c"CoCreateInstance".as_ptr().cast()),
+            GetProcAddress(ole32, c"CoUninitialize".as_ptr().cast()),
+            GetProcAddress(ole32, c"PropVariantClear".as_ptr().cast()),
+        ) else {
+            return;
+        };
+
+        let co_init: unsafe extern "system" fn(*const c_void, u32) -> i32 =
+            std::mem::transmute(co_init);
+        let co_create: unsafe extern "system" fn(
+            *const Guid,
+            *mut c_void,
+            u32,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(co_create);
+        let co_uninit: unsafe extern "system" fn() = std::mem::transmute(co_uninit);
+        let pv_clear: unsafe extern "system" fn(*mut PropVariant) -> i32 =
+            std::mem::transmute(pv_clear);
+
+        let hr_init = co_init(std::ptr::null(), 0);
+        let uninit = hr_init >= 0;
+
+        let mut enumerator: *mut c_void = std::ptr::null_mut();
+        if co_create(
+            &CLSID_MMDEVICE_ENUMERATOR,
+            std::ptr::null_mut(),
+            23,
+            &IID_IMMDEVICE_ENUMERATOR,
+            &mut enumerator,
+        ) == 0
+            && !enumerator.is_null()
+        {
+            let release = |obj: *mut c_void| {
+                let vtbl = *(obj as *const *const usize);
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                rel(obj);
+            };
+            let endpoint_name = |role: i32| -> Option<String> {
+                let enum_vtbl = *(enumerator as *const *const usize);
+                let get_default: unsafe extern "system" fn(
+                    *mut c_void,
+                    i32,
+                    i32,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*enum_vtbl.add(4));
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                if get_default(enumerator, 0, role, &mut dev) != 0 || dev.is_null() {
+                    return None;
+                }
+                let dev_vtbl = *(dev as *const *const usize);
+                let open_props: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*dev_vtbl.add(4));
+                let mut store: *mut c_void = std::ptr::null_mut();
+                let mut out = None;
+                if open_props(dev, 0, &mut store) == 0 && !store.is_null() {
+                    let store_vtbl = *(store as *const *const usize);
+                    let get_val: unsafe extern "system" fn(
+                        *mut c_void,
+                        *const PropertyKey,
+                        *mut PropVariant,
+                    ) -> i32 = std::mem::transmute(*store_vtbl.add(5));
+                    let mut pv = PropVariant {
+                        vt: 0,
+                        r1: 0,
+                        r2: 0,
+                        r3: 0,
+                        ptr: std::ptr::null(),
+                        p2: 0,
+                    };
+                    if get_val(store, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv) == 0
+                        && pv.vt == 31
+                        && !pv.ptr.is_null()
+                    {
+                        let len = (0..512).take_while(|&i| *pv.ptr.add(i) != 0).count();
+                        out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                            pv.ptr, len,
+                        )));
+                    }
+                    let _ = pv_clear(&mut pv);
+                    release(store);
+                }
+                release(dev);
+                out
+            };
+
+            let playback = endpoint_name(1).or_else(|| endpoint_name(0));
+            let comm = endpoint_name(2);
+            release(enumerator);
+
+            match (playback, comm) {
+                (Some(play), Some(c)) if play != c && is_gpu_display_audio_name(&play) => {
+                    tracing::warn!(
+                        default_playback = %play,
+                        default_communications = %c,
+                        "audio: Windows default playback output is a GPU display audio endpoint while communications uses speakers/headset; if silent, switch Windows sound output to your speakers/headset"
+                    );
+                    println!("audio output   {play} (note: speakers/headset detected on '{c}')");
+                }
+                (Some(play), _) => {
+                    tracing::info!(default_playback = %play, "audio: Windows default playback output");
+                    println!("audio output   {play}");
+                }
+                (None, _) => {
+                    tracing::warn!("audio: Windows reported no active default playback endpoint");
+                }
+            }
+        }
+        if uninit {
+            co_uninit();
+        }
     }
 }
 
