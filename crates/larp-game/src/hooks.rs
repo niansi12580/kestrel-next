@@ -1201,6 +1201,17 @@ impl AudioMixUnlock {
     }
 }
 
+/// One byte-verified in-place patch site for unlocking dynamic weather cycle
+/// progression (preventing permanent clear-weather hold overrides and instant
+/// clock-snap transitions when mission scripts leave persistence unset).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherPatchSite {
+    pub verify_at: usize,
+    pub expected: &'static [u8],
+    pub patch_offset: usize,
+    pub replacement: &'static [u8],
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1298,6 +1309,7 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub weather_unlock: &'static [WeatherPatchSite],
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1996,6 +2008,68 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    weather_unlock: &[
+        // Forward caller's persistence boolean (`mov r8b, bl`) instead of forcing permanent hold (`mov r8b, 1`).
+        WeatherPatchSite {
+            verify_at: 0x3E9_5138,
+            expected: &[
+                0x20, 0xCA, 0x40, 0x08, 0xD7, 0x75, 0x26, 0x89, 0xC1, 0x41, 0xB0, 0x01, 0xE8, 0x67,
+                0xBD, 0x4D, 0xFE,
+            ],
+            patch_offset: 9,
+            replacement: &[0x41, 0x88, 0xD8],
+        },
+        // Release weather override gently (`mov dl, 1`) on overtime fallback instead of hard-snapping (`xor edx, edx`).
+        WeatherPatchSite {
+            verify_at: 0x237_1C00,
+            expected: &[
+                0xF6, 0xE9, 0x29, 0x02, 0x00, 0x00, 0x31, 0xD2, 0xE8, 0x03, 0xF0, 0xFF, 0xFF, 0xC5,
+                0xF0, 0x57,
+            ],
+            patch_offset: 6,
+            replacement: &[0xB2, 0x01],
+        },
+        // Release weather override gently on extended setter fallback.
+        WeatherPatchSite {
+            verify_at: 0x3E9_5185,
+            expected: &[
+                0x4D, 0xFE, 0xEB, 0xC0, 0x89, 0xC1, 0x31, 0xD2, 0xE8, 0x7E, 0xBA, 0x4D, 0xFE, 0xEB,
+                0xB5, 0xCC,
+            ],
+            patch_offset: 6,
+            replacement: &[0xB2, 0x01],
+        },
+        // Release weather override gently on scene weather fallback.
+        WeatherPatchSite {
+            verify_at: 0x334_A4A2,
+            expected: &[
+                0x31, 0xC9, 0xE8, 0xF7, 0x7C, 0x02, 0xFF, 0x89, 0xE9, 0x31, 0xD2, 0xE8, 0x5E, 0x67,
+                0x02, 0xFF,
+            ],
+            patch_offset: 9,
+            replacement: &[0xB2, 0x01],
+        },
+        // Keep raw calendar day counter untouched when timed weather hold expires (`nop` 5-byte call).
+        WeatherPatchSite {
+            verify_at: 0x237_10B7,
+            expected: &[
+                0xC5, 0xFC, 0x11, 0x06, 0xC5, 0xF8, 0x77, 0xE8, 0xDD, 0xBF, 0xE3, 0x02, 0xC5, 0xFA,
+                0x10, 0x05,
+            ],
+            patch_offset: 7,
+            replacement: &[0x90, 0x90, 0x90, 0x90, 0x90],
+        },
+        // Keep raw calendar time-of-day seconds untouched when timed weather hold expires (`nop` 5-byte call).
+        WeatherPatchSite {
+            verify_at: 0x237_10D6,
+            expected: &[
+                0xC5, 0xFA, 0x2C, 0xD0, 0xE8, 0xD1, 0xBE, 0xE3, 0x02, 0x8B, 0x35, 0xE3, 0x50, 0x7D,
+                0x08, 0x85,
+            ],
+            patch_offset: 4,
+            replacement: &[0x90, 0x90, 0x90, 0x90, 0x90],
+        },
+    ],
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2047,5 +2121,27 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn weather_unlock_sites_fit_within_verified_windows() {
+        let sites = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .map(|h| h.weather_unlock)
+            .expect("the build's weather unlock sites");
+        assert_eq!(sites.len(), 6);
+        for s in sites {
+            assert!(!s.replacement.is_empty());
+            assert!(
+                s.patch_offset + s.replacement.len() <= s.expected.len(),
+                "patch window out of bounds at {:#x}",
+                s.verify_at
+            );
+            assert_ne!(
+                &s.expected[s.patch_offset..s.patch_offset + s.replacement.len()],
+                s.replacement,
+                "replacement must differ from original bytes at {:#x}",
+                s.verify_at
+            );
+        }
     }
 }

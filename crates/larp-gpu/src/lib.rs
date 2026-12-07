@@ -135,6 +135,7 @@ mod writers;
 pub use copystat::Counting;
 pub use host::{adaptive_lod_status, alt_enter, ask_adaptive_lod, ask_borderless, ask_wave_mode, borderless_status, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_adaptive_lod_sink, set_frame_telemetry_hook, wave_mode_status};
 pub use hostmem::title_wc_heap;
+pub use rt::{ask_ray_tracing, ray_tracing_status};
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

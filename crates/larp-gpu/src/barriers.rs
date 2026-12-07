@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+    D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -897,7 +898,8 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
-    /// (`crate::indirect`).
+    /// (`crate::indirect`; superseded by targeted `clamp_after` buffer barrier).
+    #[allow(dead_code)]
     ClampAfter,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
@@ -979,6 +981,45 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
+}
+
+/// Orders an indirect-argument clamp's compute UAV writes into `scratch`
+/// before `ExecuteIndirect` reads them, using a targeted Enhanced Buffer
+/// Barrier (`D3D12_BUFFER_BARRIER` on `scratch` alone rather than a full-GPU
+/// global UAV barrier) while keeping `scratch` in `COMMON` with zero closing
+/// state transitions.
+pub(crate) fn clamp_after(list: &HostList, scratch: &ID3D12Resource) {
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| {
+            format!(
+                "wait (ours, {}): buffer {}",
+                Wait::ClampAfter.name(),
+                Wait::ClampAfter.global().text()
+            )
+        });
+        recorded(list, Wait::ClampAfter.site());
+        crate::passes::by(Wait::ClampAfter.site());
+    }
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(SYNC_COMPUTE_SHADING as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(SYNC_EXECUTE_INDIRECT as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(ACCESS_UNORDERED_ACCESS as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(ACCESS_INDIRECT_ARGUMENT as i32),
+        // SAFETY: borrowed COM pointer wrapped in `ManuallyDrop` (never released
+        // here; `HostList` owns `scratch` until list reset).
+        pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(scratch) }),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const barrier },
+    };
+    // SAFETY: an open `ID3D12GraphicsCommandList7`; `barrier` and `scratch`
+    // outlive the call.
+    unsafe { list.list7.Barrier(std::slice::from_ref(&group)) };
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture

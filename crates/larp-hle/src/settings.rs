@@ -254,9 +254,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
-        Target::Borderless => match text.trim() {
+        Target::Borderless | Target::RayTracing => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
+            t if s.target == Target::RayTracing && t.eq_ignore_ascii_case("standby") => Some(0.0),
+            t if s.target == Target::RayTracing && t.eq_ignore_ascii_case("false") => Some(0.0),
+            t if s.target == Target::RayTracing && t.eq_ignore_ascii_case("true") => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::Exposure => match text.trim() {
@@ -365,6 +368,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
+        Target::RayTracing => larp_gpu::ask_ray_tracing(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => {
             let mode = match value {
@@ -449,6 +453,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::Borderless => larp_gpu::borderless_status(),
+        Target::RayTracing => larp_gpu::ray_tracing_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::StreamBudget => larp_gpu::pager::stream_budget_status(),
@@ -793,6 +798,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
+            | Target::RayTracing
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -836,6 +842,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
+            | Target::RayTracing
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1049,5 +1056,17 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn ray_tracing_live_switch_parses_off_on_and_default() {
+        let s = SETTINGS.iter().find(|s| s.key == "ray_tracing").expect("the ray_tracing option");
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.env, Some("LARP_RT"));
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
     }
 }

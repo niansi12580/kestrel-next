@@ -46,6 +46,9 @@ pub enum Target {
     /// The window as a borderless one over its monitor (`larp_gpu::host::ask_borderless`):
     /// 0 off, 1 on.
     Borderless,
+    /// Live hardware ray tracing (`DXR 1.1`) traversal and per-frame BVH builds
+    /// (`larp_gpu::ask_ray_tracing`): 0 off (empty-TLAS standby), 1 on.
+    RayTracing,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -90,6 +93,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
+            Target::RayTracing => Some("on"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -116,6 +120,7 @@ impl Target {
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
+            | Target::RayTracing
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -368,6 +373,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_BORDERLESS"),
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Hardware ray tracing (DXR 1.1)",
+        about: "Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off binds an empty 0-instance TLAS for fast-miss standby while keeping BVH memory ready so turning back on works immediately without restarting.",
+        target: Target::RayTracing,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RT"),
     },
     Setting {
         key: "frame_generation",

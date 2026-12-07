@@ -171,6 +171,8 @@
     "setting.ped_prop_max_texture_quality.label": "Accessoire-Texturen",
     "setting.pom_quality.about": "Qualität des Parallax Occlusion Mapping.",
     "setting.pom_quality.label": "POM-Qualität",
+    "setting.ray_tracing.about": "Schaltet DXR-1.1-Raytracing und dynamische BVH-Builds im laufenden Spiel um. Aus bindet ein leeres TLAS als Standby, ohne Neustart.",
+    "setting.ray_tracing.label": "Hardware-Raytracing (DXR 1.1)",
     "setting.reflection_quality.about": "Qualität von Reflexionen.",
     "setting.reflection_quality.label": "Reflexionsqualität",
     "setting.reflex.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Boost hält den höchsten Takt (NVIDIA).",

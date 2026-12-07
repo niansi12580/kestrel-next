@@ -171,6 +171,8 @@
     "setting.ped_prop_max_texture_quality.label": "Textures accessoires",
     "setting.pom_quality.about": "Qualité du Parallax Occlusion Mapping.",
     "setting.pom_quality.label": "Qualité POM",
+    "setting.ray_tracing.about": "Active ou met en veille à chaud le ray tracing matériel DXR 1.1 et les constructions BVH par image sans redémarrer.",
+    "setting.ray_tracing.label": "Ray tracing matériel (DXR 1.1)",
     "setting.reflection_quality.about": "Qualité des reflets.",
     "setting.reflection_quality.label": "Qualité reflets",
     "setting.reflex.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Boost maintient l'horloge max (NVIDIA).",

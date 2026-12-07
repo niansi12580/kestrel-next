@@ -1406,40 +1406,114 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
 }
 
-/// The title released `resource`: the views naming it go stale.
-pub(crate) fn forget(resource: usize) {
+/// Batches of forgotten `(view_key, NullDesc)` pairs queued by [`forget_resource`],
+/// gated by the submission number `started()` at the moment the `Resource` was
+/// released so title view-heap slots are only overwritten with type-matched null
+/// descriptors and unpinned after every submission that could read the old view
+/// has finished on the GPU (`ready_after <= crate::host::finished()`).
+static PENDING_FORGOTTEN: std::sync::Mutex<
+    std::collections::VecDeque<(u64, Vec<(u64, host::NullDesc)>)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static PENDING_FORGOTTEN_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The title released `resource` (`is_buffer` captured before `Resource::drop`
+/// invalidates the `Resource` pointer): the views naming it go stale, and
+/// fence-gated unpinning of any title view-heap slots that still retain the
+/// released host `ID3D12Resource` is queued.
+pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     WAITING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entries) = views.by_resource.remove(&resource) else {
+    let mut forgotten: Vec<(u64, host::NullDesc)> = Vec::new();
+    {
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = views.by_resource.remove(&resource) else {
+            return;
+        };
+        // Under the views' lock, after the generation is changed: a record read
+        // after a count names no view this release ended at or before it.
+        let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        for i in entries {
+            let (view, generation) = views.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            let old_key = (u64::from(generation) << 32) | u64::from(i);
+            let null_desc = host::NullDesc::for_view(&view, resource, is_buffer);
+            forgotten.push((old_key, null_desc));
+            views.index.remove(&view);
+            // (Below the bits that say a record is no table entry.)
+            views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            views.free.push(i);
+            if ended.len() == ENDED_LOG {
+                ended.pop_front();
+            }
+            // (The count is given under the log's lock: the log's are in order.)
+            ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+            // Under the lock: a staged view made of the entry after this asks
+            // for its generation and finds the new one.
+            stage::forgot(i, generation);
+        }
+    }
+    if !forgotten.is_empty() {
+        let ready_after = crate::host::started();
+        let mut q = PENDING_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back((ready_after, forgotten));
+        PENDING_FORGOTTEN_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn forgotten_bloom_bit(key: u64) -> u64 {
+    1u64 << ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63)
+}
+
+/// Drains forgotten view batches whose in-flight GPU submissions have completed
+/// and sweeps shader-visible view heaps to unpin stale `HostHeap::kept`
+/// `ID3D12Resource` references and replace their descriptors with type-matched
+/// null views.
+pub(crate) fn unpin_forgotten_title_slots() {
+    if !PENDING_FORGOTTEN_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
         return;
-    };
-    // Under the views' lock, after the generation is changed: a record read
-    // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    }
+    let done = crate::host::finished();
+    let mut batch: std::collections::HashMap<u64, host::NullDesc> = std::collections::HashMap::new();
+    {
+        let mut q = PENDING_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|(ready_after, _)| *ready_after <= done) {
+            if let Some((_, items)) = q.pop_front() {
+                for (k, nd) in items {
+                    batch.insert(k, nd);
+                }
+            }
         }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
+        if q.is_empty() {
+            PENDING_FORGOTTEN_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
         }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-        // Under the lock: a staged view made of the entry after this asks
-        // for its generation and finds the new one.
-        stage::forgot(i, generation);
+    }
+    if batch.is_empty() {
+        return;
+    }
+    let mut bloom = 0u64;
+    for &k in batch.keys() {
+        bloom |= forgotten_bloom_bit(k);
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let step = u64::from(increment(VIEWS_KIND).unwrap_or(32));
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: `SHADER_HEAPS` read guard keeps every listed `Heap` alive.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host_heap)) = heap.host.get()
+        {
+            host_heap.unpin_forgotten_title_slots(heap.start, step, &batch, bloom);
+        }
     }
 }
 
@@ -1894,7 +1968,45 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::host::NullDesc;
+    use super::{View, forgotten_bloom_bit, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn null_desc_captures_pointer_free_view_class_before_resource_drop() {
+        let fake_buf = 0xDEAD_1000usize;
+        let fake_tex = 0xDEAD_2000usize;
+
+        // Buffer SRV without explicit desc uses dropping_is_buffer=true without dereferencing fake_buf.
+        assert_eq!(
+            NullDesc::for_view(&View::Shader(fake_buf, None), fake_buf, true),
+            NullDesc::BufferSrv
+        );
+        // Raw / untyped Buffer UAV -> BufferUav { raw: true, float: false }.
+        assert_eq!(
+            NullDesc::for_view(&View::Unordered(fake_buf, 0, None), fake_buf, true),
+            NullDesc::BufferUav { raw: true, float: false }
+        );
+        // Typed float Buffer UAV (R32G32B32A32_FLOAT = 2, D3D12_UAV_DIMENSION_BUFFER = 1).
+        let mut typed_float_uav = [0u32; 10];
+        typed_float_uav[0] = 2;
+        typed_float_uav[1] = 1;
+        typed_float_uav[4] = 64; // NumElements
+        assert_eq!(
+            NullDesc::for_view(&View::Unordered(fake_buf, 0, Some(typed_float_uav)), fake_buf, true),
+            NullDesc::BufferUav { raw: false, float: true }
+        );
+        // 3D Texture UAV (R16G16B16A16_FLOAT = 10, D3D12_UAV_DIMENSION_TEXTURE3D = 8).
+        let mut tex3d_uav = [0u32; 10];
+        tex3d_uav[0] = 10;
+        tex3d_uav[1] = 8;
+        assert_eq!(
+            NullDesc::for_view(&View::Unordered(fake_tex, 0, Some(tex3d_uav)), fake_tex, false),
+            NullDesc::TextureUav { dimension: Some(8), format: Some(10) }
+        );
+        // Bloom bit is always a single non-zero bit.
+        let bit = forgotten_bloom_bit((1u64 << 32) | 42);
+        assert_eq!(bit.count_ones(), 1);
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

@@ -34,6 +34,145 @@ const NULL_KIND_DEFAULT_SRV: u8 = 4;
 const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
 
+/// Pointer-free snapshot of the type-matched null descriptor standing for a
+/// `Resource`-backed [`View`] once its `Resource` is released (`forget_resource`),
+/// captured before `Resource::drop` invalidates the `Resource` pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NullDesc {
+    BufferSrv,
+    BufferUav {
+        raw: bool,
+        float: bool,
+    },
+    TextureSrv(Option<[u32; 10]>),
+    TextureUav {
+        dimension: Option<u32>,
+        format: Option<u32>,
+    },
+    Cbv,
+    Default2D,
+}
+
+impl NullDesc {
+    pub(crate) fn for_view(view: &View, dropping_resource: usize, dropping_is_buffer: bool) -> Self {
+        let is_buffer = |r: &usize| {
+            if *r == dropping_resource {
+                dropping_is_buffer
+            } else {
+                crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+            }
+        };
+        match view {
+            View::Unordered(r, _, desc) => {
+                if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
+                    let raw = null_uav_buffer_raw(view);
+                    let float = !raw && null_uav_format(unordered_format(view)) == DXGI_FORMAT_R32_FLOAT;
+                    Self::BufferUav { raw, float }
+                } else {
+                    Self::TextureUav {
+                        dimension: desc.map(|d| d[1]),
+                        format: unordered_format(view),
+                    }
+                }
+            }
+            View::Placed(true, resource, desc) => {
+                if resource[0] == 1 {
+                    let raw = null_uav_buffer_raw(view);
+                    let float = !raw && null_uav_format(unordered_format(view)) == DXGI_FORMAT_R32_FLOAT;
+                    Self::BufferUav { raw, float }
+                } else {
+                    Self::TextureUav {
+                        dimension: Some(desc[1]),
+                        format: unordered_format(view),
+                    }
+                }
+            }
+            View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => Self::BufferSrv,
+            View::Placed(false, resource, _) if resource[0] == 1 => Self::BufferSrv,
+            View::Shader(_, Some(desc)) => Self::TextureSrv(Some(*desc)),
+            View::Placed(false, _, desc) => {
+                Self::TextureSrv(Some(desc[..10].try_into().unwrap_or([0; 10])))
+            }
+            View::Constant(..) => Self::Cbv,
+            _ => Self::Default2D,
+        }
+    }
+
+    pub(crate) fn null_kind(&self) -> u8 {
+        match self {
+            Self::Cbv => NULL_KIND_CBV,
+            Self::BufferSrv => NULL_KIND_BUF_SRV,
+            Self::BufferUav { raw: true, .. } => NULL_KIND_BUF_UAV_RAW,
+            Self::BufferUav { raw: false, float: true } => NULL_KIND_BUF_UAV_FLOAT,
+            Self::BufferUav { raw: false, float: false } => NULL_KIND_BUF_UAV,
+            Self::TextureSrv(Some(words)) if null_like_desc(words).is_some() => NULL_KIND_OTHER,
+            Self::TextureUav { .. } => NULL_KIND_OTHER,
+            Self::TextureSrv(_) | Self::Default2D => NULL_KIND_DEFAULT_SRV,
+        }
+    }
+
+    fn write(&self, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        match self {
+            Self::BufferSrv => null_buffer_view(at),
+            Self::TextureSrv(Some(words)) => null_like(words, at),
+            Self::TextureSrv(None) | Self::Default2D => null_view(at),
+            Self::Cbv => {
+                let Some(host) = host() else { return };
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                // SAFETY: a slot of our heap; a zero location makes a null view.
+                unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+                crate::shows::wrote(at, None, "null");
+            }
+            Self::BufferUav { raw, float } => {
+                let Some(host) = host() else { return };
+                let desc = if *raw {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                NumElements: 1,
+                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    }
+                } else {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: if *float { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R32_UINT },
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        ..Default::default()
+                    }
+                };
+                // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&desc),
+                        at,
+                    )
+                };
+                crate::shows::wrote(at, None, "null");
+            }
+            Self::TextureUav { dimension, format } => {
+                let Some(host) = host() else { return };
+                let desc = null_uav_desc(*dimension, *format);
+                // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&desc),
+                        at,
+                    )
+                };
+                crate::shows::wrote(at, None, "null");
+            }
+        }
+    }
+}
+
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     match view {
@@ -1224,6 +1363,52 @@ impl HostHeap {
         }
         self.unmake(index);
         true
+    }
+
+    /// Sweeps title slots `0..self.count` for any forgotten `(generation, index)`
+    /// keys in `batch` whose GPU submissions have all completed, replacing their
+    /// descriptors with type-matched null views and unpinning `self.kept` VRAM
+    /// references without locking unaffected stripe mutexes.
+    pub(crate) fn unpin_forgotten_title_slots(
+        &self,
+        heap_start: u64,
+        title_step: u64,
+        batch: &std::collections::HashMap<u64, NullDesc>,
+        bloom: u64,
+    ) -> usize {
+        if self.sampler || batch.is_empty() {
+            return 0;
+        }
+        let mut unpinned = 0usize;
+        for index in 0..self.count {
+            let key = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if key == 0 || (bloom & super::forgotten_bloom_bit(key)) == 0 {
+                continue;
+            }
+            let Some(&null_desc) = batch.get(&key) else {
+                continue;
+            };
+            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != key {
+                continue;
+            }
+            null_desc.write(self.cpu(index));
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize]
+                .store(null_desc.null_kind(), std::sync::atomic::Ordering::Relaxed);
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
+            self.note_buffer(index, None);
+            let handle = heap_start + u64::from(index) * title_step;
+            crate::texevents::not_shown(handle);
+            self.keep(index, None);
+            unpinned += 1;
+        }
+        unpinned
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.

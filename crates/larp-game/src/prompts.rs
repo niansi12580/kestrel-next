@@ -356,27 +356,64 @@ fn icon_number(name: &[u8]) -> Option<u32> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-/// The shapes a sprite places, back to front, when it is one still frame of
-/// placements; `None` when it changes over time or masks.
-fn still_shapes(sprite: &Sprite) -> Option<Vec<u16>> {
-    let mut placed: Vec<(Depth, u16)> = sprite
-        .placements
-        .iter()
-        .map(|placement| match placement.change {
-            Change::Place(character) if placement.frame == 0 => Some((placement.depth, character)),
-            Change::Place(_)
-            | Change::Mask(_)
-            | Change::Replace(_)
-            | Change::Modify
-            | Change::Remove
-            | Change::Unread => None,
-        })
-        .collect::<Option<_>>()?;
-    placed.sort_unstable();
-    if placed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+/// Distinct back-to-front shape stacks placed across every frame of `sprite`:
+/// single-frame sprites and multi-frame sprites animated via `Change::Modify`
+/// yield one stack, while multi-frame timeline sprites switching characters via
+/// `Change::Replace` or `Change::Remove` + `Change::Place` yield each distinct
+/// frame's stack so every frame is redrawn consistently. Returns `None` when
+/// the sprite uses masks, unread placements, duplicate depths in one frame, or
+/// partially overlaps shapes between two distinct frame stacks.
+fn sprite_shape_frames(sprite: &Sprite) -> Option<Vec<Vec<u16>>> {
+    if sprite.placements.is_empty() {
+        return Some(Vec::new());
+    }
+    let max_frame = sprite.placements.iter().map(|p| p.frame).max().unwrap_or(0);
+    let mut active: std::collections::BTreeMap<Depth, u16> = std::collections::BTreeMap::new();
+    let mut frames: Vec<Vec<u16>> = Vec::new();
+    let mut cursor = 0usize;
+    for frame in 0..=max_frame {
+        while let Some(p) = sprite.placements.get(cursor).filter(|p| p.frame == frame) {
+            cursor += 1;
+            match p.change {
+                Change::Place(character) => {
+                    if active.insert(p.depth, character).is_some() {
+                        return None;
+                    }
+                }
+                Change::Replace(character) => {
+                    if !active.contains_key(&p.depth) {
+                        return None;
+                    }
+                    active.insert(p.depth, character);
+                }
+                Change::Modify => {
+                    if !active.contains_key(&p.depth) {
+                        return None;
+                    }
+                }
+                Change::Remove => {
+                    active.remove(&p.depth);
+                }
+                Change::Mask(_) | Change::Unread => return None,
+            }
+        }
+        let stack: Vec<u16> = active.values().copied().collect();
+        if !stack.is_empty() && !frames.contains(&stack) {
+            // Distinct frame stacks must not partially share shape IDs (which
+            // would write conflicting roles to a shared shape).
+            if frames
+                .iter()
+                .any(|prev| prev.iter().any(|s| stack.contains(s)))
+            {
+                return None;
+            }
+            frames.push(stack);
+        }
+    }
+    if cursor != sprite.placements.len() {
         return None;
     }
-    Some(placed.into_iter().map(|(_, shape)| shape).collect())
+    Some(frames)
 }
 
 /// The controls an icon number pictures.
@@ -457,11 +494,23 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     let sprites = movie.sprites().ok_or(Refusal::Unreadable)?;
     let timeline = movie.timeline().ok_or(Refusal::Unreadable)?;
     let uses = uses(&sprites, &timeline).ok_or(Refusal::Unreadable)?;
-    let mut icons: Vec<(u32, Vec<u16>)> = sprites
-        .iter()
-        .filter_map(|sprite| Some((wanted.remove(&sprite.id)?, still_shapes(sprite)?)))
-        .collect();
-    if icons.iter().filter(|(_, shapes)| shapes.len() >= 2).count() < FEWEST_ICONS {
+    let mut icons: Vec<(u32, Vec<u16>)> = Vec::new();
+    let mut valid_icon_sprites = 0usize;
+    for sprite in &sprites {
+        let Some(number) = wanted.remove(&sprite.id) else {
+            continue;
+        };
+        let Some(frame_stacks) = sprite_shape_frames(sprite) else {
+            continue;
+        };
+        if frame_stacks.iter().any(|shapes| shapes.len() >= 2) {
+            valid_icon_sprites += 1;
+        }
+        for shapes in frame_stacks {
+            icons.push((number, shapes));
+        }
+    }
+    if valid_icon_sprites < FEWEST_ICONS {
         return Err(Refusal::NotIconMovie);
     }
     let definitions = movie.shape_counts();
@@ -1123,5 +1172,67 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn multi_frame_prompt_sprites_extract_distinct_non_overlapping_stacks() {
+        use super::{Change, Depth, Placement, Sprite, sprite_shape_frames};
+        let d0 = Depth(1);
+        let d1 = Depth(2);
+
+        // Multi-frame Modify animation keeps one distinct stack.
+        let modify_sprite = Sprite {
+            id: 100,
+            placements: vec![
+                Placement { frame: 0, depth: d0, change: Change::Place(10) },
+                Placement { frame: 0, depth: d1, change: Change::Place(11) },
+                Placement { frame: 1, depth: d0, change: Change::Modify },
+                Placement { frame: 2, depth: d1, change: Change::Modify },
+            ],
+        };
+        assert_eq!(sprite_shape_frames(&modify_sprite), Some(vec![vec![10, 11]]));
+
+        // Multi-frame Replace timeline yields every distinct frame stack in order.
+        let replace_sprite = Sprite {
+            id: 101,
+            placements: vec![
+                Placement { frame: 0, depth: d0, change: Change::Place(10) },
+                Placement { frame: 0, depth: d1, change: Change::Place(11) },
+                Placement { frame: 1, depth: d0, change: Change::Replace(20) },
+                Placement { frame: 1, depth: d1, change: Change::Replace(21) },
+            ],
+        };
+        assert_eq!(
+            sprite_shape_frames(&replace_sprite),
+            Some(vec![vec![10, 11], vec![20, 21]])
+        );
+
+        // Remove + Place on a subsequent frame yields both distinct stacks.
+        let remove_place_sprite = Sprite {
+            id: 102,
+            placements: vec![
+                Placement { frame: 0, depth: d0, change: Change::Place(10) },
+                Placement { frame: 0, depth: d1, change: Change::Place(11) },
+                Placement { frame: 1, depth: d0, change: Change::Remove },
+                Placement { frame: 1, depth: d1, change: Change::Remove },
+                Placement { frame: 1, depth: d0, change: Change::Place(30) },
+                Placement { frame: 1, depth: d1, change: Change::Place(31) },
+            ],
+        };
+        assert_eq!(
+            sprite_shape_frames(&remove_place_sprite),
+            Some(vec![vec![10, 11], vec![30, 31]])
+        );
+
+        // Partial shape overlap across distinct stacks is rejected.
+        let partial_overlap_sprite = Sprite {
+            id: 103,
+            placements: vec![
+                Placement { frame: 0, depth: d0, change: Change::Place(10) },
+                Placement { frame: 0, depth: d1, change: Change::Place(11) },
+                Placement { frame: 1, depth: d1, change: Change::Replace(21) },
+            ],
+        };
+        assert_eq!(sprite_shape_frames(&partial_overlap_sprite), None);
     }
 }

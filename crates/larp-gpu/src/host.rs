@@ -1059,6 +1059,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::descriptor::unpin_forgotten_title_slots();
     crate::shadow::let_go_idle();
 }
 

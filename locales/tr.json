@@ -171,6 +171,8 @@
     "setting.ped_prop_max_texture_quality.label": "Aksesuar doku sınırı",
     "setting.pom_quality.about": "Paralaks oklüzyon haritalama (POM) kalitesi.",
     "setting.pom_quality.label": "POM kalitesi",
+    "setting.ray_tracing.about": "DXR 1.1 donanım ışın izlemeyi ve kare başına BVH oluşturmayı yeniden başlatmadan anında açar veya bekleme moduna alır.",
+    "setting.ray_tracing.label": "Donanım ışın izleme (DXR 1.1)",
     "setting.reflection_quality.about": "Yansıma kalitesi.",
     "setting.reflection_quality.label": "Yansıma kalitesi",
     "setting.reflex.about": "Daha düşük giriş gecikmesi için oyun adımını en geç başlatır. Boost en yüksek saat hızını korur (NVIDIA).",

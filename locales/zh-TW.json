@@ -171,6 +171,8 @@
     "setting.ped_prop_max_texture_quality.label": "行人配件紋理",
     "setting.pom_quality.about": "視差遮蔽貼圖品質。",
     "setting.pom_quality.label": "視差遮蔽品質",
+    "setting.ray_tracing.about": "即時開關 DXR 1.1 硬體光線追蹤與每幀動態 BVH 建構：關閉時綁定 0 實例空頂層結構快速略過，同時保留加速結構池以便隨時無損重新開啟，無需重啟遊戲。",
+    "setting.ray_tracing.label": "硬體光線追蹤 (DXR 1.1)",
     "setting.reflection_quality.about": "反射品質。",
     "setting.reflection_quality.label": "反射品質",
     "setting.reflex.about": "驅動程式盡量延遲每幀遊戲邏輯以降低控制器延遲；增強模式還會鎖定顯示卡高頻。僅限 NVIDIA 顯示卡。",

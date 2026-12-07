@@ -625,11 +625,16 @@ mod sampler {
 
             // Compact Ray Tracing + Low-Latency (Anti-Lag 2 / XeLL) status row.
             let (builds, host_rt) = crate::rt::activity();
-            let rt_live = self.rt.live(builds, now);
-            let rt_word = match (rt_live, host_rt) {
-                (true, _) => larp_core::i18n::text("menu.choice.on"),
-                (false, true) => larp_core::i18n::text("perf.rt_idle"),
-                (false, false) => larp_core::i18n::text("menu.choice.off"),
+            let rt_enabled = crate::rt::live_enabled();
+            let rt_live = rt_enabled && self.rt.live(builds, now);
+            let rt_word = if !rt_enabled {
+                larp_core::i18n::text("menu.choice.off")
+            } else {
+                match (rt_live, host_rt) {
+                    (true, _) => larp_core::i18n::text("menu.choice.on"),
+                    (false, true) => larp_core::i18n::text("perf.rt_idle"),
+                    (false, false) => larp_core::i18n::text("menu.choice.off"),
+                }
             };
             let (lat_word, lat_live) = if crate::xefg::presents() {
                 ("XeLL".to_owned(), true)

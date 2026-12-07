@@ -96,8 +96,8 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -190,6 +190,117 @@ unsafe impl Send for Ready {}
 unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+static LIVE_INIT: Once = Once::new();
+static LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+fn parse_rt_env(raw: &str) -> Option<bool> {
+    let t = raw.trim();
+    if t == "0"
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+        || t.eq_ignore_ascii_case("standby")
+    {
+        Some(false)
+    } else if t == "1"
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn ensure_live_init() {
+    LIVE_INIT.call_once(|| {
+        if let Ok(raw) = std::env::var("LARP_RT")
+            && let Some(on) = parse_rt_env(&raw)
+        {
+            LIVE_ENABLED.store(on, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Whether live hardware ray tracing (`DXR 1.1`) traversal and per-frame
+/// acceleration-structure builds are enabled. When paused (`false`), prebuild
+/// sizing and BVH memory ownership stay active so toggling back on resumes
+/// seamlessly without restarting, while inline ray queries bind the 0-instance
+/// empty TLAS (`ready.empty`) for immediate fast-miss execution.
+pub(crate) fn live_enabled() -> bool {
+    ensure_live_init();
+    LIVE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Dropped once submissions currently in flight finish after a live ray-tracing
+/// toggle, remaking bindless view-heap TLAS descriptors without racing GPU
+/// waves reading the shader-visible heap.
+struct ToggleHeapSlots;
+
+impl Drop for ToggleHeapSlots {
+    fn drop(&mut self) {
+        let entries: Vec<(u64, u64)> = heap_slots()
+            .as_ref()
+            .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        let (valid, stale): (Vec<(u64, u64)>, Vec<(u64, u64)>) = entries
+            .into_iter()
+            .partition(|&(h, t)| crate::descriptor::structure_view_at(h) == Some(t));
+        if !stale.is_empty() {
+            let mut s = heap_slots();
+            if let Some(s) = s.as_mut() {
+                for (h, _) in &stale {
+                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                        crate::host::retire(old);
+                    }
+                }
+            }
+        }
+        for (handle, _) in valid {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+    }
+}
+
+/// Live toggle for hardware ray tracing (`DXR 1.1`) from `settings.ini`,
+/// `LARP_RT`, or the F10 menu (`None` restores the layer default: `on`).
+pub fn ask_ray_tracing(on: Option<bool>) {
+    ensure_live_init();
+    let want = on.unwrap_or(true);
+    let prev = LIVE_ENABLED.swap(want, Ordering::Relaxed);
+    if prev != want && made().is_some() {
+        tracing::info!(
+            enabled = want,
+            "host ray tracing: live DXR 1.1 traversal toggled {}",
+            if want { "on" } else { "off (empty-TLAS standby)" }
+        );
+        crate::host::retire(ToggleHeapSlots);
+    }
+}
+
+/// Human-readable status line for the F10 settings menu.
+pub fn ray_tracing_status() -> String {
+    if !live_enabled() {
+        return "paused (empty-TLAS fast-miss standby)".to_owned();
+    }
+    let tier = TIER.load(Ordering::Relaxed);
+    if made().is_some() {
+        return format!("active (DXR {}.{})", tier / 10, tier % 10);
+    }
+    if !crate::bvh::hooked() {
+        return "unavailable (BVH builder not hooked)".to_owned();
+    }
+    if tier == 0 {
+        "ready (DXR 1.1 on demand)".to_owned()
+    } else {
+        format!("unsupported (tier {}.{})", tier / 10, tier % 10)
+    }
+}
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
@@ -1219,7 +1330,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
-    if let Some(title) = title
+    if live_enabled()
+        && let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
@@ -1727,7 +1839,12 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
-    let shown = s.built.get(&title).cloned().or_else(|| {
+    let shown = if live_enabled() {
+        s.built.get(&title).cloned()
+    } else {
+        None
+    }
+    .or_else(|| {
         made().map(|r| Shown {
             resource: r.empty.clone(),
             // SAFETY: a live buffer.
@@ -2073,7 +2190,10 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
-    C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    let live = live_enabled();
+    if live {
+        C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    }
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2083,6 +2203,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
+        if !live && posts.is_empty() {
+            // Skip per-frame TLAS builds and dynamic BLAS builds/updates while in live
+            // standby. Keep compacted updatable BLASes (`PERFORM_UPDATE`, flag 0x20) in
+            // `MAP` so in-place updates succeed immediately in their compacted range upon
+            // resuming; drop stale entries only when a non-update full build overwrote `dest`.
+            if header(d + 8).is_ok_and(|h| h.flags & 0x20 == 0) {
+                let gone = map().as_mut().and_then(|m| gone(m, dest));
+                ended(dest, gone);
+            }
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -5060,5 +5191,18 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn rt_env_parser_handles_on_off_and_standby_tokens() {
+        use super::parse_rt_env;
+        assert_eq!(parse_rt_env("1"), Some(true));
+        assert_eq!(parse_rt_env("on"), Some(true));
+        assert_eq!(parse_rt_env("TRUE"), Some(true));
+        assert_eq!(parse_rt_env("0"), Some(false));
+        assert_eq!(parse_rt_env("off"), Some(false));
+        assert_eq!(parse_rt_env("FALSE"), Some(false));
+        assert_eq!(parse_rt_env("standby"), Some(false));
+        assert_eq!(parse_rt_env("invalid"), None);
     }
 }

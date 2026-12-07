@@ -2455,6 +2455,80 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+fn parse_weather_fix_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(str::trim),
+        Some(v) if v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("no")
+    )
+}
+
+/// Unlocks natural weather cycle progression in the image at `base` (all-or-nothing
+/// byte-verified across every site in `Hooks::weather_unlock`), unless disabled
+/// via `LARP_WEATHER_FIX=0`. Call before the title runs.
+pub fn weather_progression_unlock(blake3_hex: &str, base: usize) {
+    if !parse_weather_fix_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()) {
+        tracing::info!("hook: dynamic weather progression unlock disabled by LARP_WEATHER_FIX=0");
+        return;
+    }
+    let Some(sites) = larp_game::hooks::hooks(blake3_hex)
+        .map(|h| h.weather_unlock)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    for site in sites {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+        // verify every byte window before writing anything.
+        let got = unsafe {
+            std::slice::from_raw_parts((base + site.verify_at) as *const u8, site.expected.len())
+        };
+        if got != site.expected {
+            tracing::warn!(
+                rva = format_args!("{:#x}", site.verify_at),
+                "hook: dynamic weather progression unlock skipped (byte signature mismatch)"
+            );
+            return;
+        }
+    }
+    for site in sites {
+        let target_rva = site.verify_at + site.patch_offset;
+        let old = &site.expected[site.patch_offset..site.patch_offset + site.replacement.len()];
+        // SAFETY: full window verified above; no title thread runs yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + target_rva, old, site.replacement) } {
+            tracing::warn!("hook: weather unlock site title+{target_rva:#x} failed: {e}");
+            return;
+        }
+    }
+    println!(
+        "weather        dynamic weather progression unlocked ({} sites)",
+        sites.len()
+    );
+    tracing::info!(
+        sites = sites.len(),
+        "hook: dynamic weather progression unlocked"
+    );
+}
+
+#[cfg(test)]
+mod weather_fix_tests {
+    use super::parse_weather_fix_enabled;
+
+    #[test]
+    fn weather_fix_env_defaults_on_and_honors_disable_tokens() {
+        assert!(parse_weather_fix_enabled(None));
+        assert!(parse_weather_fix_enabled(Some("")));
+        assert!(parse_weather_fix_enabled(Some("1")));
+        assert!(parse_weather_fix_enabled(Some("on")));
+        assert!(!parse_weather_fix_enabled(Some("0")));
+        assert!(!parse_weather_fix_enabled(Some("off")));
+        assert!(!parse_weather_fix_enabled(Some("FALSE")));
+        assert!(!parse_weather_fix_enabled(Some(" no ")));
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

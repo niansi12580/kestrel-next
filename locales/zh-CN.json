@@ -171,6 +171,8 @@
     "setting.ped_prop_max_texture_quality.label": "行人配饰纹理",
     "setting.pom_quality.about": "视差遮蔽贴图品质。",
     "setting.pom_quality.label": "视差遮蔽品质",
+    "setting.ray_tracing.about": "实时开关 DXR 1.1 硬件光线追踪与每帧动态 BVH 构建：关闭时绑定 0 实例空顶层结构秒退（释放光追计算与每帧构建开销），同时保留加速结构池以便随时无损重新开启，无需重启游戏。",
+    "setting.ray_tracing.label": "硬件光线追踪 (DXR 1.1)",
     "setting.reflection_quality.about": "反射品质。",
     "setting.reflection_quality.label": "反射品质",
     "setting.reflex.about": "驱动尽量延迟每帧游戏逻辑以降低手柄延迟；增强模式还会锁定显卡高频。仅限 NVIDIA 显卡。",
