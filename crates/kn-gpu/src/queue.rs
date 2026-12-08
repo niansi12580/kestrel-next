@@ -560,21 +560,112 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
+/// Default maximum grace budget at `Present` for an in-flight asynchronous CPU
+/// write-back or cross-queue fence gate (`Held::Value` / `Held::Wait`) before
+/// falling back to the forced drain. Under `frame_rate = uncap` (`0 ns` flip
+/// wait), menu and startup frames reach `Present` in `1–8 ms` while the
+/// title's asynchronous CPU write-back worker (`~4–11 ms`) is still writing UI
+/// bitmap tiles before storing its gate word.
+const DEFAULT_PRESENT_GATE_WAIT_MS: u64 = 100;
+
+fn present_gate_budget() -> std::time::Duration {
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = kn_core::env_var("KN_PRESENT_WAIT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_PRESENT_GATE_WAIT_MS, |v| v.min(1_000));
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+/// Lock-free / `WAITING`-guarded probe checking whether all waiting queues have
+/// drained or at least one waiting queue's front gate is now satisfied, without
+/// contending on [`RELEASING`] while background workers finish writing.
+fn any_waiting_gate_ready() -> bool {
+    let waiting = lock(&WAITING);
+    if waiting.is_empty() {
+        return true;
+    }
+    waiting.iter().any(|&q| {
+        // SAFETY: a live queue: one is freed and taken off `WAITING` only with
+        // `WAITING` locked ([`release`]).
+        let held = unsafe { &(*(q as *const Queue)).held };
+        held.try_lock().is_ok_and(|held| match held.first() {
+            None | Some(Held::Run(..) | Held::Signal(..)) => true,
+            Some(Held::Wait(fence, value)) => crate::fence::value(fence.as_this()) >= *value,
+            Some(Held::Value(wait)) => value_met(wait).is_some(),
+        })
+    })
+}
+
+/// At a present: drains ready work first, then waits up to `budget` (with
+/// [`RELEASING`] released between probes) for any in-flight `Held::Value` or
+/// `Held::Wait` gate — matching the console's hardware queue where `Present`
+/// sits behind `WaitForMemoryValueX` so asynchronous CPU UI/texture write-back
+/// jobs finish writing their bytes before consumer lists run — and only forces
+/// remaining held work if `budget` expires on an orphaned wait.
 fn release_held_at_present(late: bool) {
+    release_held_at_present_with_budget(late, present_gate_budget());
+}
+
+fn release_held_at_present_with_budget(late: bool, budget: std::time::Duration) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
-    RECHECK.store(false, Ordering::SeqCst);
-    if late {
+    let mut empty = {
+        let _guard = releasing(Releaser::Present);
+        RECHECK.store(false, Ordering::SeqCst);
         drain_held(false);
+        lock(&WAITING).is_empty()
+    };
+    if !empty && !budget.is_zero() {
+        const FAST_WINDOW: std::time::Duration = std::time::Duration::from_micros(250);
+        const FAST_STEP: std::time::Duration = std::time::Duration::from_micros(25);
+        const SLEEP_STEP: std::time::Duration = std::time::Duration::from_micros(250);
+        let started = std::time::Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= budget {
+                break;
+            }
+            let remaining = budget - elapsed;
+            if elapsed < FAST_WINDOW {
+                let step_start = std::time::Instant::now();
+                let target = FAST_STEP.min(remaining);
+                while step_start.elapsed() < target {
+                    std::thread::yield_now();
+                }
+            } else {
+                std::thread::sleep(SLEEP_STEP.min(remaining));
+            }
+            if !any_waiting_gate_ready() {
+                continue;
+            }
+            if lock(&WAITING).is_empty() {
+                empty = true;
+                break;
+            }
+            let _guard = releasing(Releaser::Present);
+            RECHECK.store(false, Ordering::SeqCst);
+            drain_held(false);
+            empty = lock(&WAITING).is_empty();
+            if empty {
+                break;
+            }
+        }
     }
-    drain_held(true);
-    drop(guard);
+    if !empty {
+        let _guard = releasing(Releaser::Present);
+        RECHECK.store(false, Ordering::SeqCst);
+        if late {
+            drain_held(false);
+        }
+        if !lock(&WAITING).is_empty() {
+            drain_held(true);
+        }
+    }
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
@@ -1236,48 +1327,54 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::*;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn make_test_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                initial,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        out
+    }
+
+    fn make_test_queue() -> This {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        q
+    }
+
+    fn release_test_com(obj: This) -> u32 {
+        // SAFETY: `obj` is a live COM object of ours; vtable slot 2 is `Release`.
+        let rel: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+        rel(obj)
+    }
+
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
-        let make_fence = |initial: u64| -> This {
-            let mut out: This = std::ptr::null();
-            assert_eq!(
-                crate::fence::create(
-                    std::ptr::null(),
-                    initial,
-                    0,
-                    &crate::fence::FENCE_IIDS[0],
-                    &mut out,
-                ),
-                S_OK
-            );
-            out
-        };
-        let make_queue = || -> This {
-            let desc = QueueDesc {
-                kind: 0,
-                priority: 0,
-                flags: 0,
-                nodes: 0,
-            };
-            let mut q: This = std::ptr::null();
-            assert_eq!(
-                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
-                S_OK
-            );
-            q
-        };
-        let release_com = |obj: This| -> u32 {
-            // SAFETY: `obj` is a live COM object of ours; vtable slot 2 is `Release`.
-            let rel: extern "system" fn(This) -> u32 =
-                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
-            rel(obj)
-        };
+        let _serial = lock(&TEST_LOCK);
         let refs = |obj: This| -> u32 {
             object::add_ref(obj);
-            release_com(obj)
+            release_test_com(obj)
         };
 
-        let (q, gate, signalled) = (make_queue(), make_fence(0), make_fence(0));
+        let (q, gate, signalled) = (make_test_queue(), make_test_fence(0), make_test_fence(0));
         assert_eq!(refs(gate), 1);
         assert_eq!(wait(q, gate, 1), S_OK);
         assert_eq!(refs(gate), 2, "held wait must retain its fence");
@@ -1286,7 +1383,7 @@ mod tests {
 
         // Title releases its own reference while the wait is still queued:
         // the fence stays alive until the wait is drained.
-        assert_eq!(release_com(gate), 1);
+        assert_eq!(release_test_com(gate), 1);
         assert_eq!(crate::fence::value(gate), 0);
 
         crate::fence::set(gate, 1);
@@ -1297,15 +1394,95 @@ mod tests {
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
         assert!(lock(&queue(q).held).is_empty());
-        assert_eq!(release_com(signalled), 0);
-        assert_eq!(release_com(q), 0);
+        assert_eq!(release_test_com(signalled), 0);
+        assert_eq!(release_test_com(q), 0);
 
         // Releasing a queue that still holds a pending wait drops its fence reference.
-        let (q, gate) = (make_queue(), make_fence(0));
+        let (q, gate) = (make_test_queue(), make_test_fence(0));
         assert_eq!(wait(q, gate, 1), S_OK);
         assert_eq!(refs(gate), 2);
-        assert_eq!(release_com(q), 0);
+        assert_eq!(release_test_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
-        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_test_com(gate), 0);
+    }
+
+    #[test]
+    fn release_held_at_present_waits_for_async_value_gate_before_draining() {
+        let _serial = lock(&TEST_LOCK);
+        let q = make_test_queue();
+        let done = make_test_fence(0);
+        let payload = std::sync::Arc::new(AtomicU64::new(0));
+        let gate_word = std::sync::Arc::new(AtomicU64::new(3));
+        let gate_addr = std::sync::Arc::as_ptr(&gate_word) as u64;
+
+        {
+            let mut held = lock(&queue(q).held);
+            // Comparison 7 (`>=`): waits until `gate_word >= 12`.
+            held.push(Held::Value(crate::list::ValueWait::for_test(gate_addr, 7, 12, true)));
+            held.push(Held::Signal(crate::fence::FenceRef::retain(done), 7));
+        }
+        {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(q as usize)) {
+                waiting.push(q as usize);
+            }
+        }
+
+        let worker_payload = payload.clone();
+        let worker_gate = gate_word.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            worker_payload.store(0xCAFE_BABE_1234_5678, Ordering::Release);
+            worker_gate.store(12, Ordering::Release);
+        });
+
+        release_held_at_present_with_budget(true, std::time::Duration::from_millis(100));
+        assert_eq!(
+            payload.load(Ordering::Acquire),
+            0xCAFE_BABE_1234_5678,
+            "present must wait for the async write-back worker before draining held work"
+        );
+        assert_eq!(crate::fence::value(done), 7);
+        assert!(lock(&queue(q).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        worker.join().unwrap();
+        assert_eq!(release_test_com(done), 0);
+        assert_eq!(release_test_com(q), 0);
+    }
+
+    #[test]
+    fn release_held_at_present_forces_past_stuck_value_gate_after_budget() {
+        let _serial = lock(&TEST_LOCK);
+        let q = make_test_queue();
+        let done = make_test_fence(0);
+        let stuck_word = Box::new(AtomicU64::new(0));
+        let stuck_addr = (&raw const *stuck_word) as u64;
+
+        {
+            let mut held = lock(&queue(q).held);
+            held.push(Held::Value(crate::list::ValueWait::for_test(stuck_addr, 7, 99, true)));
+            held.push(Held::Signal(crate::fence::FenceRef::retain(done), 9));
+        }
+        {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(q as usize)) {
+                waiting.push(q as usize);
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let budget = std::time::Duration::from_millis(4);
+        release_held_at_present_with_budget(true, budget);
+        assert!(
+            started.elapsed() >= budget,
+            "must wait out the grace budget before forcing past an unmet gate"
+        );
+        assert_eq!(crate::fence::value(done), 9);
+        assert!(lock(&queue(q).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        assert_eq!(release_test_com(done), 0);
+        assert_eq!(release_test_com(q), 0);
     }
 }
