@@ -74,7 +74,12 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !kn_gpu::dlss::live() => {
+            When::Reset
+                if matches!(
+                    self.def.target,
+                    Target::Upscaler | Target::UpscalerScale | Target::FsrVersion
+                ) && !kn_gpu::dlss::live() =>
+            {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -105,6 +110,9 @@ impl Opt {
                     Target::Upscaler | Target::FrameGenerator => {
                         kn_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
+                    Target::FsrVersion => {
+                        kn_core::i18n::text("menu.default.fsr_version").to_owned()
+                    }
                     Target::Borderless => kn_core::i18n::text("menu.choice.auto").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
@@ -128,6 +136,9 @@ impl Opt {
 
     /// A number as its choice's text if one has it.
     fn number(&self, v: f64) -> String {
+        if self.def.target == Target::FsrVersion && v.abs() < 1e-4 {
+            return "auto".to_owned();
+        }
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
         }
@@ -171,6 +182,17 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// Where the title keeps `g_frame_reset_request` in the image (`0` until
+/// `apps/kestrel-next` `hooks.rs` `upscaler_mode` installed it), so live `F10`
+/// changes to `fsr_version` trigger the same frame reset as `upscaler` /
+/// `upscaler_mode`.
+static RESET_REQUEST_AT: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free mirror of `State::applied` (true once the title's boot settings
+/// apply has run).
+static APPLIED: AtomicBool = AtomicBool::new(false);
+/// Last FSR version override code (`0` = default/auto, `1` = `"4"`,
+/// `2` = `"3.1"`, `u8::MAX` = uninitialised).
+static LAST_FSR_OVERRIDE: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Lock-free mirror of `State::menu.open` so window-message handlers do not
 /// contend on `STATE` every mouse move.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -218,20 +240,65 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn parse_fsr_version_value(text: &str) -> Option<f64> {
+    match text.trim() {
+        t if t.eq_ignore_ascii_case("default") || t.eq_ignore_ascii_case("auto") => Some(0.0),
+        t if t == "4" || t == "4.1" || t == "4.1.2" || t.eq_ignore_ascii_case("fsr4") => {
+            Some(4.0)
+        }
+        t if t == "3.1"
+            || t == "3.1.6"
+            || t == "3"
+            || t.eq_ignore_ascii_case("fsr3")
+            || t.eq_ignore_ascii_case("fsr3.1") =>
+        {
+            Some(3.1)
+        }
+        _ => None,
+    }
+}
+
+fn sync_frame_rate_pacing(val: Option<f64>, update_clock: bool) {
+    use kn_core::pacing::Rate;
+    let rate = match val {
+        None => None,
+        Some(v) if v < 0.5 => Some(Rate::Uncut),
+        Some(v) => {
+            let fps = v.round() as u32;
+            (1..=1000).contains(&fps).then_some(Rate::Fps(fps))
+        }
+    };
+    kn_core::pacing::set_configured_rate(rate);
+    if update_clock {
+        kn_gpu::frame::apply_asked_rate();
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
         return Some(None);
+    }
+    if s.target == Target::FsrVersion {
+        return match parse_fsr_version_value(trimmed)? {
+            v if v.abs() < 1e-4 => Some(None),
+            v => s
+                .choices
+                .iter()
+                .position(|c| (c.value - v).abs() < 1e-4)
+                .map(Some),
+        };
     }
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| c.text.eq_ignore_ascii_case(trimmed))
     {
         return Some(Some(i));
     }
-    let n = value.parse::<f64>().ok()?;
+    let n = trimmed.parse::<f64>().ok()?;
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -248,12 +315,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        // The title's cap takes 0 as its own "no limit" (1,000 frames a
+        // second, a 1 ms frame time) and the frame clock reads the same
+        // variable (`kn_core::pacing`). Every other field keeps 1..=1000.
+        Target::Field { .. } if s.key == "frame_rate" => {
+            kn_core::pacing::parse_rate(text.trim()).map(|rate| f64::from(rate.title()))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
             .ok()
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
+        Target::FsrVersion => parse_fsr_version_value(text.trim()),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`kn_gpu::dlss::wanted`).
@@ -379,6 +453,23 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => kn_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => kn_gpu::dlss::ask_scale(value.unwrap_or(2.0 / 3.0)),
+        Target::FsrVersion => {
+            let (choice, code) = match value {
+                Some(v) if (v - 4.0).abs() < 1e-4 => (Some("4"), 1u8),
+                Some(v) if (v - 3.1).abs() < 1e-4 => (Some("3.1"), 2u8),
+                _ => (None, 0u8),
+            };
+            kn_gpu::fsr::set_version_override(choice);
+            let prev = LAST_FSR_OVERRIDE.swap(code, Ordering::AcqRel);
+            let at = RESET_REQUEST_AT.load(Ordering::Acquire);
+            if prev != u8::MAX && prev != code && at != 0 && APPLIED.load(Ordering::Acquire) {
+                // SAFETY: `g_frame_reset_request` in the mapped title image
+                // (`kn_game::hooks::UpscalerMode::reset_request`), a byte set
+                // to 1 to ask the render thread for a frame reset at the next
+                // frame boundary.
+                unsafe { (*(at as *const AtomicU8)).store(1, Ordering::Release) };
+            }
+        }
         Target::Sharpening => kn_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => kn_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => kn_gpu::ask_borderless(value.map(|v| v >= 0.5)),
@@ -421,6 +512,17 @@ pub(super) fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return kn_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
+    if target == Target::FsrVersion {
+        let key = match text {
+            "4" => Some("menu.choice.fsr_4"),
+            "3.1" => Some("menu.choice.fsr_3_1"),
+            "auto" => Some("menu.choice.auto"),
+            _ => None,
+        };
+        if let Some(k) = key {
+            return kn_core::i18n::text(k).to_owned();
+        }
+    }
     if text.eq_ignore_ascii_case("dlss") {
         return "DLSS".to_owned();
     }
@@ -450,6 +552,7 @@ pub(super) fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "uncap" => Some("menu.choice.uncap"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| kn_core::i18n::text(k).to_owned())
@@ -463,7 +566,7 @@ fn ours_status(target: Target) -> String {
         // The menu's line for Anti-Lag 2 comes with its status text.
         Target::AntiLag2 => String::new(),
         Target::FrameGeneration => kn_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => kn_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::FsrVersion => kn_gpu::dlss::status(),
         Target::Sharpening => kn_gpu::sharpen::status(),
         Target::Exposure => kn_gpu::planes::exposure_status(),
         Target::Borderless => kn_gpu::borderless_status(),
@@ -574,8 +677,13 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    APPLIED.store(false, Ordering::Release);
+    LAST_FSR_OVERRIDE.store(u8::MAX, Ordering::Release);
     for o in &mut opts {
         o.running = o.wanted;
+        if o.def.key == "frame_rate" {
+            sync_frame_rate_pacing(o.written(), false);
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -686,6 +794,12 @@ pub fn live() -> bool {
 /// (`kn_game::hooks::LodScale`).
 pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// Where the title keeps `g_frame_reset_request`, in the image
+/// (`kn_game::hooks::UpscalerMode`).
+pub fn reset_request_at(at: usize) {
+    RESET_REQUEST_AT.store(at, Ordering::Release);
 }
 
 /// The value the `lod_scale` option asks this run for, `None` for the
@@ -882,6 +996,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
@@ -926,6 +1041,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
@@ -955,12 +1071,16 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    APPLIED.store(true, Ordering::Release);
     let external_upscaler = kn_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
+        }
+        if o.def.key == "frame_rate" {
+            sync_frame_rate_pacing(o.written(), false);
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1075,6 +1195,9 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            sync_frame_rate_pacing(o.written(), true);
+        }
         if o.def.target.in_block()
             && let Some(v) = effective_block_value(
                 o.def.key,
@@ -1191,5 +1314,28 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
         assert!(!lod_say(&said), "sixteen lines a run");
         assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn frame_rate_and_fsr_version_parse_choices_and_aliases() {
+        let fr = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate setting");
+        assert_eq!(parse(fr, "default"), Some(None));
+        assert_eq!(parse(fr, "30"), Some(Some(0)));
+        assert_eq!(parse(fr, "60"), Some(Some(2)));
+        assert_eq!(parse(fr, "uncap"), Some(Some(3)));
+        assert_eq!(parse(fr, "0"), Some(Some(3)));
+
+        let fsr = SETTINGS.iter().find(|s| s.key == "fsr_version").expect("fsr_version setting");
+        assert_eq!(fsr.when, When::Reset);
+        assert_eq!(fsr.env, Some("KN_FSR_VERSION"));
+        assert_eq!(parse(fsr, "default"), Some(None));
+        assert_eq!(parse(fsr, "auto"), Some(None));
+        assert_eq!(parse(fsr, "4"), Some(Some(0)));
+        assert_eq!(parse(fsr, "4.1.2"), Some(Some(0)));
+        assert_eq!(parse(fsr, "fsr4"), Some(Some(0)));
+        assert_eq!(parse(fsr, "3.1"), Some(Some(1)));
+        assert_eq!(parse(fsr, "3.1.6"), Some(Some(1)));
+        assert_eq!(parse(fsr, "fsr3"), Some(Some(1)));
+        assert_eq!(parse(fsr, "2.2"), None);
     }
 }

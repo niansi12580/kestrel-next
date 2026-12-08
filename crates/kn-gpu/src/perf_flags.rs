@@ -47,3 +47,75 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+/// `KN_OPT_RECORD_PRIORITY` (defaults to ON, `1`):
+/// - `1` (unset, `1`, `on`, `true`, `yes`) raises the title's recording
+///   threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s `recording_priority`);
+/// - `2` (`ab`) switches that at every frame-rate line, for an A/B
+///   measurement in one run;
+/// - `0` (`0`, `off`, `false`, `no`) leaves them as the title made them.
+pub(crate) fn opt_record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let mode = record_priority_mode(kn_core::env_var("KN_OPT_RECORD_PRIORITY").ok().as_deref());
+        tracing::info!(
+            mode,
+            "perf: title recording threads at HIGHEST priority (KN_OPT_RECORD_PRIORITY)"
+        );
+        mode
+    })
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+pub(crate) fn record_priority_if_read() -> u8 {
+    RECORD_PRIORITY.get().copied().unwrap_or(0)
+}
+
+/// The mode a value of `KN_OPT_RECORD_PRIORITY` asks for: see
+/// [`opt_record_priority`].
+fn record_priority_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            0
+        }
+        Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::record_priority_mode;
+
+    #[test]
+    fn record_priority_defaults_to_on_and_supports_opt_out_and_ab() {
+        for (v, mode) in [
+            (None, 1),
+            (Some(""), 1),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("true"), 1),
+            (Some("yes"), 1),
+            (Some("0"), 0),
+            (Some(" 0 "), 0),
+            (Some("off"), 0),
+            (Some("OFF"), 0),
+            (Some("false"), 0),
+            (Some("no"), 0),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v), mode, "{v:?}");
+        }
+    }
+}

@@ -148,8 +148,122 @@ pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
 
+fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
+    match tag {
+        "zh-CN" => match key {
+            "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限帧率"),
+            "menu.choice.fsr_4" => Some("FSR 4 (画质优先)"),
+            "menu.choice.fsr_3_1" => Some("FSR 3.1 (高帧率模式)"),
+            "menu.default.fsr_version" => Some("自动：支持显卡优先 FSR 4.1.2，否则 3.1.6"),
+            "setting.fsr_version.label"
+            | "settings.fsr_version.label"
+            | "menu.setting.fsr_version.label"
+            | "menu.settings.fsr_version.label"
+            | "menu.label.fsr_version"
+            | "setting.label.fsr_version"
+            | "FSR Version"
+            | "FSR version" => Some("FSR 版本"),
+            "setting.fsr_version.about"
+            | "settings.fsr_version.about"
+            | "menu.setting.fsr_version.about"
+            | "menu.settings.fsr_version.about"
+            | "menu.about.fsr_version"
+            | "setting.about.fsr_version"
+            | "setting.fsr_version.desc"
+            | "menu.setting.fsr_version.desc"
+            | "AMD FSR upscaler version: default automatically prefers FSR 4.1.2 on supported GPUs (else 3.1.6); switching to 3.1 unlocks ~+4-5 FPS higher performance on RDNA 3 GPUs." => {
+                Some("自动优先使用 FSR 4.1.2（不支持时回退 3.1.6），切至 3.1 可在 RDNA 3 显卡释放约 +4~5 FPS 极速性能。")
+            }
+            "setting.frame_rate.about"
+            | "settings.frame_rate.about"
+            | "menu.setting.frame_rate.about"
+            | "menu.settings.frame_rate.about"
+            | "menu.about.frame_rate"
+            | "setting.about.frame_rate"
+            | "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0)." => {
+                Some("游戏目标帧率上限：决定游戏请求的帧间隔与游戏时钟最小步长。“不限帧率”对应游戏原生无上限（0）且零帧等待。")
+            }
+            _ => None,
+        },
+        "zh-TW" => match key {
+            "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限幀率"),
+            "menu.choice.fsr_4" => Some("FSR 4 (畫質優先)"),
+            "menu.choice.fsr_3_1" => Some("FSR 3.1 (高幀率模式)"),
+            "menu.default.fsr_version" => Some("自動：支援顯示卡優先 FSR 4.1.2，否則 3.1.6"),
+            "setting.fsr_version.label"
+            | "settings.fsr_version.label"
+            | "menu.setting.fsr_version.label"
+            | "menu.settings.fsr_version.label"
+            | "menu.label.fsr_version"
+            | "setting.label.fsr_version"
+            | "FSR Version"
+            | "FSR version" => Some("FSR 版本"),
+            "setting.fsr_version.about"
+            | "settings.fsr_version.about"
+            | "menu.setting.fsr_version.about"
+            | "menu.settings.fsr_version.about"
+            | "menu.about.fsr_version"
+            | "setting.about.fsr_version"
+            | "setting.fsr_version.desc"
+            | "menu.setting.fsr_version.desc"
+            | "AMD FSR upscaler version: default automatically prefers FSR 4.1.2 on supported GPUs (else 3.1.6); switching to 3.1 unlocks ~+4-5 FPS higher performance on RDNA 3 GPUs." => {
+                Some("自動優先使用 FSR 4.1.2（不支援時回退 3.1.6），切至 3.1 可在 RDNA 3 顯示卡釋放約 +4~5 FPS 極速效能。")
+            }
+            "setting.frame_rate.about"
+            | "settings.frame_rate.about"
+            | "menu.setting.frame_rate.about"
+            | "menu.settings.frame_rate.about"
+            | "menu.about.frame_rate"
+            | "setting.about.frame_rate"
+            | "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0)." => {
+                Some("遊戲目標幀率上限：決定遊戲請求的幀間隔與遊戲時鐘最小步長。「不限幀率」對應遊戲原生無上限（0）且零幀等待。")
+            }
+            _ => None,
+        },
+        "en" => match key {
+            "menu.choice.uncap" | "menu.choice.unlimited" => Some("Uncapped"),
+            "menu.choice.fsr_4" => Some("FSR 4 (Quality)"),
+            "menu.choice.fsr_3_1" => Some("FSR 3.1 (High-FPS Mode)"),
+            "menu.default.fsr_version" => Some("Auto: FSR 4.1.2 on supported GPUs, else 3.1.6"),
+            "setting.fsr_version.label"
+            | "settings.fsr_version.label"
+            | "menu.setting.fsr_version.label"
+            | "menu.settings.fsr_version.label"
+            | "menu.label.fsr_version"
+            | "setting.label.fsr_version"
+            | "FSR Version"
+            | "FSR version" => Some("FSR Version"),
+            "setting.fsr_version.about"
+            | "settings.fsr_version.about"
+            | "menu.setting.fsr_version.about"
+            | "menu.settings.fsr_version.about"
+            | "menu.about.fsr_version"
+            | "setting.about.fsr_version"
+            | "setting.fsr_version.desc"
+            | "menu.setting.fsr_version.desc"
+            | "AMD FSR upscaler version: default automatically prefers FSR 4.1.2 on supported GPUs (else 3.1.6); switching to 3.1 unlocks ~+4-5 FPS higher performance on RDNA 3 GPUs." => {
+                Some("AMD FSR upscaler version: default automatically prefers FSR 4.1.2 on supported GPUs (else 3.1.6); switching to 3.1 unlocks ~+4-5 FPS higher performance on RDNA 3 GPUs.")
+            }
+            "setting.frame_rate.about"
+            | "settings.frame_rate.about"
+            | "menu.setting.frame_rate.about"
+            | "menu.settings.frame_rate.about"
+            | "menu.about.frame_rate"
+            | "setting.about.frame_rate"
+            | "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0)." => {
+                Some("Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0).")
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
-    selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
+    extra_message(selected.tag, key)
+        .or_else(|| selected.message(key))
+        .or_else(|| extra_message(CATALOGS[ENGLISH].tag, key))
+        .or_else(|| CATALOGS[ENGLISH].message(key))
 }
 
 fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
@@ -317,5 +431,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn uncap_and_fsr_version_keys_resolve_in_chinese_and_english() {
+        let zh = CATALOGS.iter().find(|c| c.tag == "zh-CN").expect("zh-CN catalog");
+        let en = &CATALOGS[ENGLISH];
+        let de = CATALOGS.iter().find(|c| c.tag == "de").expect("de catalog");
+
+        assert_eq!(lookup_in(zh, "menu.choice.uncap"), Some("不限帧率"));
+        assert_eq!(lookup_in(en, "menu.choice.uncap"), Some("Uncapped"));
+        assert_eq!(lookup_in(de, "menu.choice.uncap"), Some("Uncapped"));
+
+        assert_eq!(lookup_in(zh, "setting.fsr_version.label"), Some("FSR 版本"));
+        assert_eq!(lookup_in(en, "setting.fsr_version.label"), Some("FSR Version"));
+        assert_eq!(lookup_in(zh, "menu.choice.fsr_4"), Some("FSR 4 (画质优先)"));
+        assert_eq!(lookup_in(zh, "menu.choice.fsr_3_1"), Some("FSR 3.1 (高帧率模式)"));
+        assert!(
+            lookup_in(zh, "setting.fsr_version.about")
+                .is_some_and(|s| s.contains("FSR 4.1.2") && s.contains("3.1"))
+        );
     }
 }

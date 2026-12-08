@@ -233,6 +233,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
+        for host in list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()) {
+            host.release_pass_dynamic();
+        }
         if !waits_in(list) {
             list.state.lock().tables_done();
         }
@@ -965,6 +968,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     kn_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = kn_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -988,6 +992,111 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     S_OK
+}
+
+/// The title's recording threads (`KN_OPT_RECORD_PRIORITY`, default-on): a
+/// thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
+/// asks, and put back to the priority it had when it no longer does.
+///
+/// The title runs its job threads at `HIGHEST` and the threads that record
+/// its lists at `NORMAL`. On the console each has a processor of its own; on
+/// a host with fewer cores than the title keeps busy, or on our Dual-CCD
+/// layout (`CCD0` dedicated to title + recording threads, `CCD1` to submit
+/// and background), elevating recording threads prevents ready job threads or
+/// Windows background services from preempting render workers mid-frame. Only
+/// the recording threads are touched: a thread already at `HIGHEST` or above
+/// (the render thread) is left as it is, and nothing is ever lowered below
+/// where it was.
+///
+/// Unset, `1` or `on` raises them for the run; `ab` switches the setting at
+/// every frame-rate line of the log, which then says which way the frames
+/// above it ran, for an A/B measurement in one run; `0` or `off` leaves every
+/// thread as the title made it.
+fn recording_priority() {
+    if crate::perf_flags::opt_record_priority() == 0 {
+        return;
+    }
+    let want = record_priority_wanted();
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        /// Not looked at yet.
+        const UNSEEN: i32 = i32::MIN;
+        /// At `HIGHEST` or above already, or its priority unreadable: left
+        /// as it is for the run.
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+            /// raised.
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            /// Whether this thread was named in the log yet.
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    // Once a thread (eight at most): which threads these
+                    // are, for a trace of the scheduler beside the log.
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// `KN_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]).
+fn record_priority_wanted() -> bool {
+    match crate::perf_flags::opt_record_priority() {
+        0 => false,
+        1 => true,
+        _ => RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// At each frame-rate line of the log: with `KN_OPT_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset).
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (KN_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and

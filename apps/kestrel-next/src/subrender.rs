@@ -1,7 +1,7 @@
-//! More recording threads than the title's build has: eight (or six when
-//! `<= 12` logical processors are available to Title + `subrender`, e.g. on a
-//! 6-core CPU or 6-core `CCD0`), or what `KN_SUBRENDER_WORKERS` asks (6 to 8;
-//! 5 leaves the title as it is).
+//! More recording threads than the title's build has: eight when `>= 12`
+//! logical processors are available to Title + `subrender` (including 6-core /
+//! 12-thread SMT `CCD0`), six when `8..12`, or five (the title's own) below `8`,
+//! or what `KN_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -987,15 +987,19 @@ fn active_title_logical_cpus() -> usize {
 /// hard 8-thread structural ceiling of the title's 12-slot
 /// `[res + 0x88 + ctx_id * 8]` resource header mask `0x75e7eb8 = 0x0fff` and
 /// 8-slot `context_slots` array):
-/// - `active_logical_cpus <= 12` (e.g. 6 physical cores / 12 threads on Ryzen 9
-///   9900X `CCD0` or a 6-core Ryzen 5): `6.min(most)` (`1` recording thread per
-///   physical core, avoiding oversubscribing 6 cores with 8 recording threads
-///   plus ~10 title threads).
-/// - `active_logical_cpus > 12` (e.g. 8-core `CCD0` 16 threads on 9950X /
-///   9800X3D or 14-core workstation 28 threads): `8.min(most)` (`most` when
-///   `most == 8`).
+/// - `active_logical_cpus < 8`: `5.min(most)` (leaves the title at its built-in
+///   5 recording threads on `<= 6`-thread CPUs).
+/// - `active_logical_cpus < 12` (`8..=11`, e.g. 4C/8T SMT or 8-core non-SMT):
+///   `6.min(most)`.
+/// - `active_logical_cpus >= 12` (e.g. 6 physical cores / 12 threads on Ryzen 9
+///   9900X `CCD0` or a 6C/12T Ryzen 5, 8-core `CCD0` 16 threads on 9950X /
+///   9800X3D, or 14-core workstation 28 threads): `8.min(most)` (`most` when
+///   `most == 8`), hiding single-channel DDR5 L3 miss stalls during D3D12
+///   command-list recording via 2-way SMT.
 fn default_recording_threads(most: usize, active_logical_cpus: usize) -> usize {
-    if active_logical_cpus <= 12 {
+    if active_logical_cpus < 8 {
+        BUILT.min(most)
+    } else if active_logical_cpus < 12 {
         6.min(most)
     } else {
         8.min(most)
@@ -1004,7 +1008,7 @@ fn default_recording_threads(most: usize, active_logical_cpus: usize) -> usize {
 
 /// The recording threads to run, if more than the build's: what
 /// `KN_SUBRENDER_WORKERS` asks for (`5..=8`), else [`default_recording_threads`]
-/// (`6` on `<= 12` active logical CPUs, `8` on `> 12`).
+/// (`5` on `< 8` active logical CPUs, `6` on `8..12`, `8` on `>= 12`).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = kn_core::env_var("SUBRENDER_WORKERS") else {
         let active_logical = active_title_logical_cpus();
@@ -1209,13 +1213,19 @@ mod tests {
 
     #[test]
     fn default_recording_threads_adapts_for_6_core_ccd0_and_respects_8_thread_cap() {
-        // <= 12 active logical CPUs (e.g. 6-core Ryzen 5 or 6-core CCD0 on Ryzen 9 9900X) -> 6
-        assert_eq!(default_recording_threads(8, 6), 6);
-        assert_eq!(default_recording_threads(8, 8), 6);
-        assert_eq!(default_recording_threads(8, 12), 6);
-        assert_eq!(default_recording_threads(5, 12), 5);
+        // < 8 active logical CPUs -> 5 (keeps the title's built-in 5 recording threads)
+        assert_eq!(default_recording_threads(8, 4), 5);
+        assert_eq!(default_recording_threads(8, 6), 5);
+        assert_eq!(default_recording_threads(8, 7), 5);
 
-        // > 12 active logical CPUs (e.g. 8-core CCD0 16T on 9950X / 9800X3D or 14C/28T workstation) -> 8
+        // 8..12 active logical CPUs -> 6
+        assert_eq!(default_recording_threads(8, 8), 6);
+        assert_eq!(default_recording_threads(8, 10), 6);
+        assert_eq!(default_recording_threads(8, 11), 6);
+
+        // >= 12 active logical CPUs (e.g. 6C/12T CCD0 on Ryzen 9 9900X, 8-core CCD0 16T on 9950X / 9800X3D, or 14C/28T workstation) -> 8
+        assert_eq!(default_recording_threads(8, 12), 8);
+        assert_eq!(default_recording_threads(5, 12), 5);
         assert_eq!(default_recording_threads(8, 13), 8);
         assert_eq!(default_recording_threads(8, 16), 8);
         assert_eq!(default_recording_threads(8, 24), 8);
@@ -1230,7 +1240,7 @@ mod tests {
             (0..count).map(|i| (0u8, 0b11u64 << (i * 2))).collect()
         };
 
-        // Externally pinned process affinity mask (`0-11` = 12 LPs) -> 12 -> 6 threads
+        // Externally pinned process affinity mask (`0-11` = 12 LPs) -> 12 -> 8 threads
         let r9_12c = smt(12);
         let r9_caches = vec![(32 << 20, 0x0000_0fff), (32 << 20, 0x00ff_f000)];
         assert_eq!(
@@ -1238,11 +1248,11 @@ mod tests {
             12
         );
 
-        // Unpinned 9900X (`6+6` = 24 LPs in process mask, Dual-CCD split pins Title to CCD0 `0-11`) -> 12 -> 6 threads
+        // Unpinned 9900X (`6+6` = 24 LPs in process mask, Dual-CCD split pins Title to CCD0 `0-11`) -> 12 -> 8 threads
         let active_9900x =
             title_logical_cpus_for_topology(None, &r9_12c, &r9_caches, 0x00ff_ffff);
         assert_eq!(active_9900x, 12);
-        assert_eq!(default_recording_threads(8, active_9900x), 6);
+        assert_eq!(default_recording_threads(8, active_9900x), 8);
 
         // `KN_CORES=free` on 9900X uses full 24-LP process mask -> 24 -> 8 threads
         let free_9900x =

@@ -3,6 +3,11 @@
 //! (IUnknown, the object methods, then each interface's methods).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::core::PCWSTR;
+
 use crate::object::{
     self, ADAPTER, DXGI_DEVICE, E_INVALIDARG, FACTORY, HRESULT, Iid, MORE_DATA, NOT_FOUND, OUTPUT,
     Object, S_OK, Table, This, guid,
@@ -208,6 +213,7 @@ static FACTORY_FUNCTIONS: Table<32> = {
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Mode {
     width: u32,
     height: u32,
@@ -225,7 +231,7 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
 fn display_size() -> (u32, u32) {
-    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    static SIZE: OnceLock<(u32, u32)> = OnceLock::new();
     *SIZE.get_or_init(|| {
         let size = (3840, 2160);
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
@@ -233,10 +239,68 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// The host's active display refresh in Hz (60 if it cannot be read).
+///
+/// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)` reports the mode of the
+/// primary display, which is the one the title's window is made on (240 on
+/// a 240 Hz monitor). The console's mode list is built from it rather than the
+/// fixed 60 the first port reported, so the title's own arithmetic is not
+/// told that only 60 Hz exists.
+fn host_refresh() -> u32 {
+    static HZ: OnceLock<u32> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        // SAFETY: a plain query of the primary display; `mode` is ours and
+        // zeroed is a valid `DEVMODEW` before `dmSize` is set.
+        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        // SAFETY: a live `DEVMODEW` of the size `dmSize` names.
+        let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+        let hz = mode.dmDisplayFrequency;
+        if ok.as_bool() && (60..=1000).contains(&hz) { hz } else { 60 }
+    })
+}
+
+/// The console's mode list. The native size at 60 Hz is always first (the
+/// title may take the first mode, as before); a rate above 60 or no cap adds
+/// 120 Hz — the highest refresh the title's own interval arithmetic knows
+/// (60, or 120 when the list has one) — and the host display's own refresh
+/// when that is higher, so the title is never told 60 while our clock runs at
+/// 1 ms. Our clock skips the title's interval either way (`frame`).
+fn display_modes(
+    width: u32,
+    height: u32,
+    asked: Option<kn_core::pacing::Rate>,
+    host_hz: u32,
+) -> Vec<Mode> {
+    use kn_core::pacing::Rate;
+    let fast = match asked {
+        Some(Rate::Uncut) => true,
+        Some(Rate::Fps(fps)) => fps > 60,
+        None => false,
+    };
+    let mut hz = vec![60];
+    if fast {
+        hz.push(120);
+        if host_hz > 120 {
+            hz.push(host_hz);
+        }
+    }
+    hz.into_iter()
+        .map(|refresh| Mode {
+            width,
+            height,
+            refresh: [refresh, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        })
+        .collect()
+}
+
+/// Report the modes the title may run at (`KN_FRAME_RATE` decides whether
+/// the high-refresh ones are there; `kn_core::pacing` is the same parser
+/// the clock and the setting use).
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -248,26 +312,21 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
+    let (width, height) = display_size();
+    let modes = display_modes(width, height, kn_core::pacing::asked_rate(), host_refresh());
     if out.is_null() {
-        *count = 1;
+        *count = modes.len() as u32;
         return S_OK;
     }
-    if *count < 1 {
+    let have = *count as usize;
+    if have < modes.len() {
+        // As DXGI: say how many there are, and let the caller allocate.
+        *count = modes.len() as u32;
         return MORE_DATA;
     }
-    *count = 1;
-    let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
+    *count = modes.len() as u32;
+    // SAFETY: the caller gave room for `have` >= `modes.len()` modes.
+    unsafe { std::ptr::copy_nonoverlapping(modes.as_ptr(), out, modes.len()) };
     S_OK
 }
 
@@ -279,3 +338,41 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, display_modes};
+    use kn_core::pacing::Rate;
+
+    fn refresh_rates(modes: &[Mode]) -> Vec<u32> {
+        modes.iter().map(|m| m.refresh[0]).collect()
+    }
+
+    #[test]
+    fn high_refresh_modes_only_when_a_rate_above_60_is_asked_for() {
+        // Unset or 60: exactly the one mode the first port reported.
+        assert_eq!(refresh_rates(&display_modes(3840, 2160, None, 240)), vec![60]);
+        assert_eq!(
+            refresh_rates(&display_modes(3840, 2160, Some(Rate::Fps(60)), 240)),
+            vec![60]
+        );
+        // Above 60: 120 (the highest the title knows) and the host's own.
+        assert_eq!(
+            refresh_rates(&display_modes(3840, 2160, Some(Rate::Fps(120)), 240)),
+            vec![60, 120, 240]
+        );
+        assert_eq!(
+            refresh_rates(&display_modes(3840, 2160, Some(Rate::Uncut), 240)),
+            vec![60, 120, 240]
+        );
+        // A 60 or 120 Hz host does not duplicate the 120.
+        assert_eq!(
+            refresh_rates(&display_modes(3840, 2160, Some(Rate::Uncut), 120)),
+            vec![60, 120]
+        );
+        assert_eq!(
+            refresh_rates(&display_modes(3840, 2160, Some(Rate::Uncut), 60)),
+            vec![60, 120]
+        );
+    }
+}

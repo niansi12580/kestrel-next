@@ -49,30 +49,63 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from all block records; 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
+    let need = (blocks * 16) as usize;
+    if need == 0 {
+        return packed_indices_len(d0, d1, &[]);
+    }
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RECORDS.with_borrow_mut(|records| {
+        if records.len() < need {
+            records.resize(need, 0);
+        }
+        let result = if crate::host::read_into((ib + 12) as *const u8, &mut records[..need]) {
+            packed_indices_len(d0, d1, &records[..need])
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        };
+        // Avoid retaining a multi-megabyte buffer forever after one giant mesh.
+        if records.capacity() > 262_144 {
+            records.clear();
+            records.shrink_to(65_536);
+        }
+        result
+    })
+}
+
+/// The header and block-record arithmetic of [`packed_indices`], pure: the
+/// byte end of the buffer from header dwords `d0`, `d1` and its 16-byte
+/// block `records` (`&[]` when `blocks > 0` falls back to the format's
+/// maximum placement).
+fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
+    let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
+    let furthest = if records.len() >= (blocks * 16) as usize {
+        let mut max = 0u64;
+        for r in records.chunks_exact(16).take(blocks as usize) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+            max = max.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
         }
+        max
     } else {
-        furthest = 0x1FFFF;
-    }
+        0x1FFFF
+    };
     indices + 2 * furthest + 256 + 4
 }
 
@@ -264,7 +297,7 @@ pub(crate) fn report(frames: f64) {
     crate::memory::report(frames);
 }
 
-/// The title's programs that walk structures (`image_bvh*`): larp hash,
+/// The title's programs that walk structures (`image_bvh*`): program hash,
 /// name.
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [
@@ -315,4 +348,103 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_indices_len;
+
+    fn record(x_low: u32, placement: u32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let x = (x_low & !0x4000) | ((placement & 0x1_0000) >> 2);
+        let y = placement & 0xFFFF;
+        out[0..4].copy_from_slice(&x.to_le_bytes());
+        out[4..8].copy_from_slice(&y.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn packed_indices_reuses_scratch_across_sizes_and_mutations() {
+        // Zero blocks short-circuits cleanly.
+        let empty = [0u32, 32u32, 0u32];
+        assert_eq!(super::packed_indices(empty.as_ptr() as u64), packed_indices_len(0, 32, &[]));
+
+        // Medium buffer (64 blocks) + interior record mutation.
+        let blocks = 64u32;
+        let d1 = 200u32;
+        let mut buf = Vec::with_capacity(12 + (blocks as usize) * 16);
+        buf.extend_from_slice(&blocks.to_le_bytes());
+        buf.extend_from_slice(&d1.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..blocks {
+            buf.extend_from_slice(&record(0, if i == 50 { 0x2000 } else { 0x100 }));
+        }
+        let addr = buf.as_ptr() as u64;
+        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+
+        // Mutating an interior record (neither first, mid, nor last) is observed immediately.
+        let off = 12 + 7 * 16;
+        buf[off..off + 16].copy_from_slice(&record(0, 0x9000));
+        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+
+        // Giant buffer (> 256 KiB, triggering scratch shrink-back) followed by small buffer.
+        let big_blocks = 20_000u32;
+        let mut big = Vec::with_capacity(12 + (big_blocks as usize) * 16);
+        big.extend_from_slice(&big_blocks.to_le_bytes());
+        big.extend_from_slice(&1024u32.to_le_bytes());
+        big.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..big_blocks {
+            big.extend_from_slice(&record(0, if i == 19_500 { 0x1_8000 } else { 0x200 }));
+        }
+        assert_eq!(
+            super::packed_indices(big.as_ptr() as u64),
+            packed_indices_len(big_blocks, 1024, &big[12..])
+        );
+        // Subsequent smaller read still matches after shrink-back.
+        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn packed_indices_benchmark_before_vs_after() {
+        for &(blocks, iters) in &[(512u32, 20_000usize), (4096u32, 10_000usize)] {
+            let d1 = 4096u32;
+            let mut buf = Vec::with_capacity(12 + (blocks as usize) * 16);
+            buf.extend_from_slice(&blocks.to_le_bytes());
+            buf.extend_from_slice(&d1.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            for i in 0..blocks {
+                buf.extend_from_slice(&record(0, (i * 37) & 0x7FFF));
+            }
+            let addr = buf.as_ptr() as u64;
+            let expected = packed_indices_len(blocks, d1, &buf[12..]);
+            assert_eq!(super::packed_indices(addr), expected);
+
+            let t_before = std::time::Instant::now();
+            let mut acc_before = 0u64;
+            for _ in 0..iters {
+                let d0 = super::read::<u32>(addr).unwrap();
+                let d1v = super::read::<u32>(addr + 4).unwrap();
+                let mut recs = vec![0u8; ((d0 & 0x1FFFF) as usize) * 16];
+                let ok = crate::host::read_into((addr + 12) as *const u8, &mut recs);
+                acc_before = acc_before.wrapping_add(packed_indices_len(d0, d1v, if ok { &recs } else { &[] }));
+            }
+            let before_ms = t_before.elapsed().as_secs_f64() * 1000.0;
+
+            let t_after = std::time::Instant::now();
+            let mut acc_after = 0u64;
+            for _ in 0..iters {
+                acc_after = acc_after.wrapping_add(super::packed_indices(addr));
+            }
+            let after_ms = t_after.elapsed().as_secs_f64() * 1000.0;
+
+            assert_eq!(acc_before, acc_after);
+            println!(
+                "{iters} packed_indices({blocks} blocks, {} KiB) calls: before = {before_ms:.2} ms | after = {after_ms:.2} ms ({:.2}x)",
+                (blocks * 16) / 1024,
+                before_ms / after_ms.max(1e-6)
+            );
+            assert!(after_ms < before_ms);
+        }
+    }
 }

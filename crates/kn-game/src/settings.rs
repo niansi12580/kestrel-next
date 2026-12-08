@@ -38,6 +38,10 @@ pub enum Target {
     /// What answers the title's upscaler (`kn_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// AMD FSR upscaler version override (`kn_gpu::fsr::set_version_override`):
+    /// `None` / `0` auto (FSR 4.1.2 on supported GPUs, else 3.1.6), `4.0` FSR 4,
+    /// `3.1` FSR 3.1.
+    FsrVersion,
     /// The upscaled picture's sharpening (`kn_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -90,6 +94,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("quality"),
+            Target::FsrVersion => Some("FSR 4.1.2 where supported, else FSR 3.1.6"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
@@ -117,6 +122,7 @@ impl Target {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
@@ -283,12 +289,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0).",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("uncap", 0.0)],
         when: When::Now,
         env: Some("KN_FRAME_RATE"),
     },
@@ -317,6 +323,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("KN_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR Version",
+        about: "AMD FSR upscaler version: default automatically prefers FSR 4.1.2 on supported GPUs (else 3.1.6); switching to 3.1 unlocks ~+4-5 FPS higher performance on RDNA 3 GPUs.",
+        target: Target::FsrVersion,
+        choices: &[c("4", 4.0), c("3.1", 3.1)],
+        when: When::Reset,
+        env: Some("KN_FSR_VERSION"),
     },
     Setting {
         key: "upscaler_sharpening",

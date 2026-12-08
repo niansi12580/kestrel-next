@@ -209,7 +209,7 @@ if ($DetectedTitleId) {
             $seedIni = @(
                 '[picture]',
                 "resolution = $Resolution",
-                'frame_rate = 60',
+                'frame_rate = uncap',
                 'borderless = on',
                 'upscaler = dlss',
                 "upscaler_mode = $upMode",
@@ -226,7 +226,7 @@ if ($DetectedTitleId) {
             $seedIni = @(
                 '[picture]',
                 "resolution = $Resolution",
-                'frame_rate = 60',
+                'frame_rate = uncap',
                 'borderless = on',
                 'upscaler = fsr',
                 "upscaler_mode = $upMode",

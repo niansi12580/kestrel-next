@@ -2720,10 +2720,18 @@ pub(crate) struct HostList {
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
     /// The pass that draws a depth plane's twin into the plane was
-    /// recorded and left the list with its own heap, graphics root
-    /// signature, pipeline, target, viewport, scissor and topology
+    /// recorded and left the list with its own graphics root signature,
+    /// pipeline, target, viewport, scissor and topology, and optionally its
+    /// own descriptor heap if no title view heap was bound
     /// ([`HostList::pass_state_left`]).
-    pass_state: std::sync::atomic::AtomicBool,
+    pass_state: std::sync::atomic::AtomicU8,
+    /// Title view heap pointer currently bound on this list via
+    /// `SetDescriptorHeaps` (0 when none or replaced by a pass/foreign heap).
+    bound_view_heap: std::sync::atomic::AtomicUsize,
+    /// Dynamic `SINGLES` slots allocated on the bound title view heap for
+    /// internal passes recorded directly onto `HostList` (such as
+    /// [`HostList::twin_out`]), given back on clear/drop/tables_done.
+    pass_dynamic: Mutex<Vec<(usize, u32, u32)>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3095,20 +3103,41 @@ impl PlanePass {
     }
 }
 
+const PASS_STATE_NONE: u8 = 0;
+const PASS_STATE_GRAPHICS: u8 = 1;
+const PASS_STATE_ALL: u8 = 2;
+
+/// What state [`HostList::twin_out`] / [`record_plane_pass`] left on a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassState {
+    None,
+    /// Kept the currently bound descriptor heaps; only graphics root, pipeline,
+    /// render targets, viewport, scissor and topology were changed.
+    Graphics,
+    /// Fell back to `PlanePass`'s own descriptor heap; descriptor heaps and
+    /// all state must be restored.
+    All,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.release_pass_dynamic();
+    }
+}
+
 /// Records into `list` the pass that draws `plane`, the twin of the depth
 /// plane of `depth`, into that plane: `depth` in the depth-write state,
-/// `plane` readable by pixel shaders. The pass sets the list's descriptor
-/// heap, graphics root signature, pipeline, depth target, viewport,
-/// scissor and topology and puts none of them back: the list records
-/// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
+/// `plane` readable by pixel shaders. When `host_list` has a title view heap
+/// bound with `SINGLES` headroom, allocates transient SRVs there so
+/// `SetDescriptorHeaps` is not switched; otherwise falls back to `pass.views`.
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> u8 {
+    let list = &host_list.list;
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return PASS_STATE_NONE;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -3122,11 +3151,68 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return PASS_STATE_NONE;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    let total = slices.saturating_mul(mips);
+    if total == 0 {
+        return PASS_STATE_NONE;
+    }
+    let bound_heap = host_list.bound_view_heap.load(Ordering::Relaxed);
+    let dynamic = (bound_heap != 0)
+        .then(|| crate::descriptor::take_dynamic(bound_heap, total))
+        .flatten();
+    if let Some((first, _, _, _)) = dynamic {
+        host_list
+            .pass_dynamic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((bound_heap, first, total));
+    } else {
+        host_list.bound_view_heap.store(0, Ordering::Relaxed);
+    }
+    // Bind invariant descriptor heap (only on fallback), root signature, PSO
+    // and topology once before the (slice, mip) loop instead of re-binding on
+    // every subresource.
+    // SAFETY: an open list; the pass's heap (if fallback), root signature and
+    // pipeline live for the process.
+    unsafe {
+        if dynamic.is_none() {
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        }
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
+            let (cpu, gpu) = match dynamic {
+                Some((_, cpu_start, gpu_start, step)) => {
+                    let idx = slice * mips + mip;
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu_start.ptr + (idx * step) as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: gpu_start.ptr + u64::from(idx * step),
+                        },
+                    )
+                }
+                None => {
+                    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.cpu + (slot * pass.step) as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.gpu + u64::from(slot * pass.step),
+                        },
+                    )
+                }
+            };
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -3155,21 +3241,12 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            // SAFETY: an open list; a slot of our heap or bound title heap;
+            // live resources and objects.
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -3186,14 +3263,12 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    if dynamic.is_some() { PASS_STATE_GRAPHICS } else { PASS_STATE_ALL }
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -7202,7 +7277,9 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
-                pass_state: std::sync::atomic::AtomicBool::new(false),
+                pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
+                bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+                pass_dynamic: Mutex::default(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -7282,14 +7359,19 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut released_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // outside `SMALL_LISTS` (allocator drop resets the allocator).
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    released_leases.push(l);
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(released_leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -10410,7 +10492,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects: Vec<*const crate::bufobj::Object> = Vec::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10418,9 +10500,11 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                let ptr = std::sync::Arc::as_ptr(object);
+                if sent_objects.contains(&ptr) {
                     continue;
                 }
+                sent_objects.push(ptr);
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -11168,7 +11252,9 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.pass_state.store(false, Ordering::Relaxed);
+        self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
+        self.bound_view_heap.store(0, Ordering::Relaxed);
+        self.release_pass_dynamic();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -11453,23 +11539,44 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        let mut left = PASS_STATE_NONE;
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            left = record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
-        self.pass_state.store(true, Ordering::Relaxed);
+        if left != PASS_STATE_NONE {
+            self.pass_state.fetch_max(left, Ordering::Relaxed);
+        }
     }
 
-    /// Before a draw or dispatch sets anything on the list: whether the
-    /// list holds the state of the pass that draws a depth plane's twin
-    /// into the plane ([`HostList::twin_out`]), which the caller replaces
-    /// with the title's.
-    pub(crate) fn pass_state_left(&self) -> bool {
-        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    pub(crate) fn set_bound_view_heap(&self, heap: usize) {
+        self.bound_view_heap.store(heap, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release_pass_dynamic(&self) {
+        let slots = std::mem::take(&mut *self.pass_dynamic.lock().unwrap_or_else(|e| e.into_inner()));
+        for (heap, first, n) in slots {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+    }
+
+    /// Before a draw or dispatch sets anything on the list: what state the
+    /// pass that draws a depth plane's twin into the plane ([`HostList::twin_out`])
+    /// left on the list, which the caller replaces with the title's.
+    pub(crate) fn pass_state_left(&self) -> PassState {
+        let state = self.pass_state.load(Ordering::Relaxed);
+        if state == PASS_STATE_NONE {
+            return PassState::None;
+        }
+        match self.pass_state.swap(PASS_STATE_NONE, Ordering::Relaxed) {
+            PASS_STATE_GRAPHICS => PassState::Graphics,
+            PASS_STATE_ALL => PassState::All,
+            _ => PassState::None,
+        }
     }
 
     /// At submission: the list that runs just before this one with the
@@ -11884,10 +11991,13 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: the textures the list moved into a write
-    /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// For `crate::copyback`: visits the textures the list moved into a write
+    /// state since its reset without allocating a temporary `Vec`.
+    pub(crate) fn for_each_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
+        let d = self.deferred();
+        for (&k, c) in &d.wrote {
+            f(k, c);
+        }
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -11939,10 +12049,13 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// For `crate::copyback`: visits the readback objects' ranges the list
+    /// declared written since its reset without cloning the vector or its ranges.
+    pub(crate) fn for_each_readback_write(&self, mut f: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        let d = self.deferred();
+        for w in &d.readbacks {
+            f(w);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
@@ -14036,6 +14149,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -16655,5 +16769,142 @@ mod switch_and_alt_enter_tests {
         GIVEN.store(0, Ordering::SeqCst);
         report_key_switch(None);
         assert_eq!(GIVEN.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    const MOCK_LIST_VTBL_SLOTS: usize =
+        size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
+
+    #[repr(C)]
+    struct MockCommandList {
+        vtbl: *const [*const (); MOCK_LIST_VTBL_SLOTS],
+        refs: AtomicU32,
+    }
+
+    #[repr(C)]
+    struct SyncListVtbl([*const (); MOCK_LIST_VTBL_SLOTS]);
+    // SAFETY: static immutable COM vtable function-pointer array for unit tests.
+    unsafe impl Sync for SyncListVtbl {}
+
+    unsafe extern "system" fn mock_list_qi(
+        _this: *mut std::ffi::c_void,
+        _riid: *const windows::core::GUID,
+        _out: *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT {
+        windows::core::HRESULT(-2147467262i32) // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn mock_list_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockCommandList>() };
+        obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn mock_list_release(this: *mut std::ffi::c_void) -> u32 {
+        let obj = unsafe { &*this.cast::<MockCommandList>() };
+        let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this.cast::<MockCommandList>()) });
+        }
+        prev - 1
+    }
+
+    unsafe extern "system" fn mock_list_noop(_this: *mut std::ffi::c_void) -> usize {
+        0
+    }
+
+    const fn build_mock_list_vtbl() -> [*const (); MOCK_LIST_VTBL_SLOTS] {
+        let mut t = [mock_list_noop as *const (); MOCK_LIST_VTBL_SLOTS];
+        t[0] = mock_list_qi as *const ();
+        t[1] = mock_list_add_ref as *const ();
+        t[2] = mock_list_release as *const ();
+        t
+    }
+
+    static MOCK_LIST_VTBL: SyncListVtbl = SyncListVtbl(build_mock_list_vtbl());
+
+    pub(crate) fn mock_host_list() -> HostList {
+        let raw = Box::into_raw(Box::new(MockCommandList {
+            vtbl: &raw const MOCK_LIST_VTBL.0,
+            refs: AtomicU32::new(2),
+        }));
+        // SAFETY: `raw` starts with a COM vtable of `ID3D12GraphicsCommandList7` length
+        // and holds 2 references (one for `list`, one for `list7`).
+        let (list, list7) = unsafe {
+            (
+                ID3D12GraphicsCommandList::from_raw(raw.cast()),
+                ID3D12GraphicsCommandList7::from_raw(raw.cast()),
+            )
+        };
+        HostList {
+            list,
+            list7,
+            deferred: Mutex::default(),
+            held_lately: Default::default(),
+            scratch: Mutex::default(),
+            named: Mutex::default(),
+            entries: Mutex::default(),
+            away: Mutex::default(),
+            has_away: std::sync::atomic::AtomicBool::new(false),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            twins: Mutex::default(),
+            pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
+            bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+            pass_dynamic: Mutex::default(),
+            uses_changed: std::sync::atomic::AtomicU64::new(0),
+            texture_writes: std::sync::atomic::AtomicU64::new(0),
+            prelude: OnceLock::new(),
+            behind: OnceLock::new(),
+            leases: Mutex::new([None, None, None]),
+            pipelines: Mutex::default(),
+            budget: OnceLock::new(),
+            card_budget: OnceLock::new(),
+            indirect_args: Mutex::default(),
+            card_constants: Mutex::default(),
+            card_reads: Mutex::default(),
+            repeat: std::sync::atomic::AtomicU8::new(0),
+            hudless: std::sync::atomic::AtomicU64::new(0),
+            card_fills: Mutex::default(),
+            card_declared: Mutex::default(),
+            card_closed: Mutex::default(),
+            id: std::sync::atomic::AtomicU64::new(fresh_id()),
+            refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            _alive: Counted::new(),
+            queries: crate::query::OnList::default(),
+            zones: crate::cardzones::OnList::default(),
+            notes: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            stamps: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            barrier_marks: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn host_list_pass_state_tracks_graphics_all_and_resets_on_clear() {
+        let host_list = mock_host_list();
+        assert_eq!(host_list.pass_state_left(), PassState::None);
+
+        host_list.set_bound_view_heap(0x1234);
+        assert_eq!(host_list.bound_view_heap.load(Ordering::Relaxed), 0x1234);
+
+        host_list.pass_state.fetch_max(PASS_STATE_GRAPHICS, Ordering::Relaxed);
+        assert_eq!(host_list.pass_state_left(), PassState::Graphics);
+        assert_eq!(host_list.pass_state_left(), PassState::None);
+
+        // `PASS_STATE_ALL` dominates `PASS_STATE_GRAPHICS` via `fetch_max`.
+        host_list.pass_state.fetch_max(PASS_STATE_ALL, Ordering::Relaxed);
+        host_list.pass_state.fetch_max(PASS_STATE_GRAPHICS, Ordering::Relaxed);
+        assert_eq!(host_list.pass_state_left(), PassState::All);
+
+        // `clear()` resets both `pass_state` and `bound_view_heap`.
+        host_list.set_bound_view_heap(0x5678);
+        host_list.pass_state.fetch_max(PASS_STATE_GRAPHICS, Ordering::Relaxed);
+        host_list.clear();
+        assert_eq!(host_list.pass_state_left(), PassState::None);
+        assert_eq!(host_list.bound_view_heap.load(Ordering::Relaxed), 0);
     }
 }

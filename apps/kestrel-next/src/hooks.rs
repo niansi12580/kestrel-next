@@ -2056,6 +2056,7 @@ pub fn upscaler_mode(base: usize, mode: &kn_game::hooks::UpscalerMode) -> bool {
             match unsafe { kn_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     kn_hle::dlss::reset_hooked(base + mode.reset_request);
+                    kn_hle::settings::reset_request_at(base + mode.reset_request);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (KN_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
@@ -2543,6 +2544,55 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+fn turn_limit_switch_on(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some(v) if v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// From SASKOMANDO (GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short
+/// (`kn_game::hooks::Hooks::turn_limit`; `KN_TURN_LIMIT=1` leaves it).
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = kn_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if turn_limit_switch_on(kn_core::env_var("KN_TURN_LIMIT").ok().as_deref()) {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (KN_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { kn_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
+#[cfg(test)]
+mod turn_limit_tests {
+    use super::turn_limit_switch_on;
+
+    #[test]
+    fn turn_limit_escape_hatch_defaults_off_and_honors_enable_tokens() {
+        assert!(!turn_limit_switch_on(None));
+        assert!(!turn_limit_switch_on(Some("")));
+        assert!(!turn_limit_switch_on(Some("0")));
+        assert!(!turn_limit_switch_on(Some("off")));
+        assert!(turn_limit_switch_on(Some("1")));
+        assert!(turn_limit_switch_on(Some("on")));
+        assert!(turn_limit_switch_on(Some("TRUE")));
+        assert!(turn_limit_switch_on(Some(" yes ")));
     }
 }
 

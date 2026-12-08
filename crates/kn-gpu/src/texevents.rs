@@ -94,7 +94,10 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -672,8 +675,10 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; offload D3D12 Release() to
+        // `kn-reaper` so dropping large streamed textures does not stall the
+        // submitting or title threads.
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 
@@ -741,13 +746,22 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        if self
+            .by_handle
+            .insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words })
+            .is_none()
+        {
+            track_registry_slot(handle);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            untrack_registry_slot(handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        untrack_registry_slot(handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -787,6 +801,50 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+const REGISTRY_SLOTS_BUCKETS: usize = 8192;
+static REGISTRY_SLOTS: [std::sync::atomic::AtomicU32; REGISTRY_SLOTS_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; REGISTRY_SLOTS_BUCKETS];
+
+const FREED_SLOTS_BUCKETS: usize = 1024;
+static FREED_SLOTS: [std::sync::atomic::AtomicU32; FREED_SLOTS_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; FREED_SLOTS_BUCKETS];
+
+#[inline]
+fn slot_bucket(handle: u64, len: usize) -> usize {
+    let mixed = (handle >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed ^ (mixed >> 32)) as usize) & (len - 1)
+}
+
+#[inline]
+fn track_registry_slot(handle: u64) {
+    REGISTRY_SLOTS[slot_bucket(handle, REGISTRY_SLOTS_BUCKETS)].fetch_add(1, Release);
+}
+
+#[inline]
+fn untrack_registry_slot(handle: u64) {
+    REGISTRY_SLOTS[slot_bucket(handle, REGISTRY_SLOTS_BUCKETS)].fetch_sub(1, Release);
+}
+
+#[inline]
+fn maybe_in_registry(handle: u64) -> bool {
+    REGISTRY_SLOTS[slot_bucket(handle, REGISTRY_SLOTS_BUCKETS)].load(Acquire) != 0
+}
+
+#[inline]
+fn track_freed_slot(handle: u64) {
+    FREED_SLOTS[slot_bucket(handle, FREED_SLOTS_BUCKETS)].fetch_add(1, Release);
+}
+
+#[inline]
+fn untrack_freed_slot(handle: u64) {
+    FREED_SLOTS[slot_bucket(handle, FREED_SLOTS_BUCKETS)].fetch_sub(1, Release);
+}
+
+#[inline]
+fn maybe_freed_slot(handle: u64) -> bool {
+    FREED_SLOTS[slot_bucket(handle, FREED_SLOTS_BUCKETS)].load(Acquire) != 0
+}
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,7 +1148,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                sync_queue_flags(q);
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
@@ -1104,16 +1166,31 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
+    sync_queue_flags(q);
     drop(g);
     drop(spare);
     Some(r)
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+static QUEUE_HAS_WORK: AtomicBool = AtomicBool::new(false);
+static OBJECTS_HAS_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Mirrors queue non-emptiness into `QUEUE_HAS_WORK` / `OBJECTS_HAS_WORK` while
+/// `QUEUE` is held so lock-free empty fast paths (`take`, `take_objects`) can
+/// never miss work added through any `with_queue` / `upload_then` caller.
+#[inline]
+fn sync_queue_flags(q: &Queue) {
+    QUEUE_HAS_WORK.store(!q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty(), Release);
+    OBJECTS_HAS_WORK.store(!q.objects.is_empty(), Release);
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let r = f(q);
+    sync_queue_flags(q);
+    r
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -1433,7 +1510,11 @@ pub(crate) fn placed(view: &View) {
 /// that reads the record finds it noted, and one that reads the record
 /// before finds the note before.
 pub(crate) fn slot_writing(handle: u64, key: u64) {
-    with_registry(|r| r.written.insert(handle, key));
+    with_registry(|r| {
+        if r.written.insert(handle, key).is_none() {
+            track_registry_slot(handle);
+        }
+    });
 }
 
 /// The record of an event was written at `handle` ([`slot_writing`]): its
@@ -2230,7 +2311,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     {
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
-        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
+        let freed_holding = (FREED_COUNT.load(Acquire) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
@@ -2254,8 +2335,10 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
+            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted))
+                && r.lingering.remove(handle).is_some()
+            {
+                untrack_registry_slot(*handle);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2278,7 +2361,7 @@ pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
             && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
-            && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
+            && !(FREED_COUNT.load(Acquire) > 0 && maybe_freed_slot(handle) && freed().contains_key(&handle))
     })
 }
 
@@ -2352,34 +2435,46 @@ pub fn unmapped(at: usize, len: usize) {
 /// slot back ([`slot_returning`]). Where `desc_view_pool_free` is not
 /// detoured this is never called.
 pub(crate) fn slot_freed(handle: u64) {
-    let began = crate::host::started();
-    let frame = crate::frame::current();
-    let showed = with_registry(|r| {
-        r.written.remove(&handle);
-        let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
-        let shows = r.by_handle.get(&handle).and_then(|s| {
-            let slots = r.by_address.get(&s.address)?;
-            slots.iter().find(|(h, _)| *h == handle).map(|(_, hosted)| hosted.clone())
-        });
-        r.forget_slot(handle);
-        // (One released before is with the drain or lingers already.)
-        if let Some(hosted) = &shows {
-            with_queue(|q| q.unbind.push((handle, hosted.clone())));
-        }
-        let showed = shows.or(lingering);
-        // Under the registry's lock: a making judges the slot under it too.
-        let mut freed = freed();
-        if freed.contains_key(&handle) {
-            // Freed again while held back from the pool: the title freed
-            // it twice (must be 0).
+    let showed = if maybe_in_registry(handle) {
+        let began = crate::host::started();
+        let frame = crate::frame::current();
+        with_registry(|r| {
+            if r.written.remove(&handle).is_some() {
+                untrack_registry_slot(handle);
+            }
+            let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
+            let shows = r.by_handle.get(&handle).and_then(|s| {
+                let slots = r.by_address.get(&s.address)?;
+                slots.iter().find(|(h, _)| *h == handle).map(|(_, hosted)| hosted.clone())
+            });
+            r.forget_slot(handle);
+            // (One released before is with the drain or lingers already.)
+            if let Some(hosted) = &shows {
+                with_queue(|q| q.unbind.push((handle, hosted.clone())));
+            }
+            let showed = shows.or(lingering);
+            // Under the registry's lock: a making judges the slot under it too.
+            if showed.is_some() || (FREED_COUNT.load(Acquire) > 0 && maybe_freed_slot(handle)) {
+                let mut freed = freed();
+                if freed.contains_key(&handle) {
+                    // Freed again while held back from the pool: the title freed
+                    // it twice (must be 0).
+                    add(FREED_RENEWED, 1);
+                } else if let Some(hosted) = &showed {
+                    freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
+                    track_freed_slot(handle);
+                    FREED_COUNT.fetch_add(1, Release);
+                    add(FREED_BEGUN, 1);
+                }
+            }
+            showed.is_some()
+        })
+    } else {
+        if FREED_COUNT.load(Acquire) > 0 && maybe_freed_slot(handle) && freed().contains_key(&handle) {
             add(FREED_RENEWED, 1);
-        } else if let Some(hosted) = &showed {
-            freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
-            FREED_COUNT.fetch_add(1, Relaxed);
-            add(FREED_BEGUN, 1);
         }
-        showed.is_some()
-    });
+        false
+    };
     if showed {
         add(FREED_SHOWING, 1);
     }
@@ -2399,11 +2494,16 @@ pub(crate) fn slot_freed(handle: u64) {
 /// showed is let go. After the push the pool may give the slot to a view on
 /// any thread, whose making finds no hold and is made as from nothing.
 pub(crate) fn slot_returning(handle: u64) {
-    if FREED_COUNT.load(Relaxed) == 0 {
+    if FREED_COUNT.load(Acquire) == 0 || !maybe_freed_slot(handle) {
         return;
     }
-    let Some(f) = freed().remove(&handle) else { return };
-    FREED_COUNT.fetch_sub(1, Relaxed);
+    let f = {
+        let mut all = freed();
+        let Some(f) = all.remove(&handle) else { return };
+        untrack_freed_slot(handle);
+        FREED_COUNT.fetch_sub(1, Release);
+        f
+    };
     add(FREED_ENDED, 1);
     #[cfg(feature = "diagnostics")]
     {
@@ -2460,7 +2560,7 @@ fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
 /// write into a slot it freed (counted, must be 0): the hold ends and the
 /// slot is made from it, as the console's slot shows it from the write on.
 pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bool {
-    if FREED_COUNT.load(Relaxed) == 0 {
+    if FREED_COUNT.load(Acquire) == 0 || !maybe_freed_slot(handle) {
         return false;
     }
     let mut all = freed();
@@ -2469,7 +2569,8 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
     }
     if view.is_some() {
         all.remove(&handle);
-        FREED_COUNT.fetch_sub(1, Relaxed);
+        untrack_freed_slot(handle);
+        FREED_COUNT.fetch_sub(1, Release);
         add(FREED_WRITTEN, 1);
         return false;
     }
@@ -2628,8 +2729,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                if let Some(shown) = r.by_handle.remove(&handle)
+                    && r.lingering.insert(handle, (shown, hosted.clone())).is_some()
+                {
+                    untrack_registry_slot(handle);
                 }
                 unbind.push((handle, hosted));
             }
@@ -3564,6 +3667,9 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    if !OBJECTS_HAS_WORK.load(Acquire) {
+        return Vec::new();
+    }
     with_queue(|q| std::mem::take(&mut q.objects))
 }
 
@@ -3627,6 +3733,9 @@ pub(crate) fn take() -> Option<Drained> {
             check(frame);
             mips::frame();
         }
+    }
+    if !QUEUE_HAS_WORK.load(Acquire) {
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -4906,5 +5015,157 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_hosted() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: 0,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
+    #[test]
+    fn release_unbind_only_sets_queue_has_work_and_is_drained_by_take() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Start from a clean queue.
+        let _ = take();
+        assert!(!QUEUE_HAS_WORK.load(Acquire));
+        assert!(take().is_none());
+
+        // Register a single bound handle at `addr` with no pending uploads or
+        // mirrors, then release its address range so only `q.unbind` receives
+        // work.
+        let addr = 0x7000_1000u64;
+        let handle = 0xDEAD_BEEFu64;
+        let hosted = test_hosted();
+        with_registry(|r| {
+            r.by_address.entry(addr).or_default().push((handle, hosted.clone()));
+        });
+        let _ = release(addr, 0x1000, RELEASES);
+
+        assert!(
+            QUEUE_HAS_WORK.load(Acquire),
+            "release() queuing an unbind-only item must publish QUEUE_HAS_WORK"
+        );
+        let drained = take().expect("take() must drain unbind-only work");
+        assert!(drained.uploads.is_empty());
+        assert!(drained.mirrors.is_empty());
+        assert_eq!(drained.unbind.len(), 1);
+        assert_eq!(drained.unbind[0].0, handle);
+        assert!(Arc::ptr_eq(&drained.unbind[0].1, &hosted));
+
+        // After draining, the flag resets and subsequent take() skips the lock.
+        assert!(!QUEUE_HAS_WORK.load(Acquire));
+        assert!(take().is_none());
+    }
+
+    #[test]
+    fn slot_freed_skips_registry_and_freed_locks_when_untouched_and_matches_parity() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let h_untouched = 0x6000_0000_0020u64;
+        let h_written = 0x6000_0000_0040u64;
+        let h_shown = 0x6000_0000_0060u64;
+        let h_lingered = 0x6000_0000_0080u64;
+
+        // Clean slate for test handles.
+        assert!(!maybe_in_registry(h_untouched));
+        assert!(!maybe_freed_slot(h_untouched));
+
+        // 1. Untouched handle skips BOTH `REGISTRY.lock()` and `FREED.lock()`.
+        {
+            let _rg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let _fg = FREED.lock().unwrap_or_else(|e| e.into_inner());
+            slot_freed(h_untouched);
+        }
+
+        // 2. `slot_writing` tracks in `REGISTRY_SLOTS`; freeing clears it without touching `FREED.lock()`.
+        slot_writing(h_written, 0x1234);
+        assert!(maybe_in_registry(h_written));
+        {
+            let _fg = FREED.lock().unwrap_or_else(|e| e.into_inner());
+            slot_freed(h_written);
+        }
+        assert!(!maybe_in_registry(h_written));
+        assert!(!with_registry(|r| r.written.contains_key(&h_written)));
+
+        // 3. Showing a registry texture moves to `FREED` on `slot_freed`, then clears on `slot_returning`.
+        let hosted = test_hosted();
+        let count_before = FREED_COUNT.load(Acquire);
+        with_registry(|r| {
+            let mut resource = [0u32; 14];
+            resource[0] = 3; // Texture2D
+            let mut desc = [0u32; 16];
+            desc[10] = 0x4000;
+            let view = View::Placed(false, resource, desc);
+            let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
+            r.show(h_shown, &view, &found);
+            r.show(h_lingered, &view, &found);
+        });
+        assert!(maybe_in_registry(h_shown));
+        assert!(maybe_in_registry(h_lingered));
+
+        slot_freed(h_shown);
+        assert!(!maybe_in_registry(h_shown));
+        assert_eq!(FREED_COUNT.load(Acquire), count_before + 1);
+        assert!(maybe_freed_slot(h_shown));
+        assert!(freed().contains_key(&h_shown));
+
+        // While `FREED_COUNT > 0`, freeing an untouched handle STILL skips both locks!
+        {
+            let _rg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let _fg = FREED.lock().unwrap_or_else(|e| e.into_inner());
+            slot_freed(h_untouched);
+        }
+
+        // Double-free of `h_shown` skips `REGISTRY.lock()` (count is 0) while still checking `FREED`.
+        {
+            let _rg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            slot_freed(h_shown);
+        }
+        assert!(freed().contains_key(&h_shown));
+
+        // `slot_returning` removes `h_shown` and restores `FREED_COUNT` and `FREED_SLOTS`.
+        slot_returning(h_shown);
+        assert_eq!(FREED_COUNT.load(Acquire), count_before);
+        assert!(!maybe_freed_slot(h_shown));
+        assert!(!freed().contains_key(&h_shown));
+
+        // 4. Lingering transition (as in `release`): bucket count stays tracked until `slot_freed`,
+        //    and `freed_held(..., Some(_), ...)` cleans up `FREED`.
+        with_registry(|r| {
+            r.by_address.remove(&0x4000);
+            if let Some(shown) = r.by_handle.remove(&h_lingered)
+                && r.lingering.insert(h_lingered, (shown, hosted.clone())).is_some()
+            {
+                untrack_registry_slot(h_lingered);
+            }
+        });
+        assert!(maybe_in_registry(h_lingered));
+        slot_freed(h_lingered);
+        assert!(!maybe_in_registry(h_lingered));
+        assert!(freed().contains_key(&h_lingered));
+
+        let some_view = View::Constant(0x1000, 256);
+        assert!(!freed_held(h_lingered, Some(&some_view), false));
+        assert!(!freed().contains_key(&h_lingered));
+        assert_eq!(FREED_COUNT.load(Acquire), count_before);
+        let _ = take();
     }
 }

@@ -8,10 +8,16 @@
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
+//!
+//! `KN_FRAME_RATE` (`kn_core::pacing`, the one parser the settings and
+//! the display modes read too) puts our interval in place of the title's:
+//! `0`/`uncap`/`unlimited` is a zero interval, so every wait ends at once and
+//! the run is limited by the frame's work, not by a 60 Hz tick; a number is
+//! that rate. Unset, the title's own interval paces as before.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -34,6 +40,7 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_TITLE_LENGTH: AtomicU32 = AtomicU32::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -54,6 +61,66 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `KN_FRAME_RATE` from the environment, read once so the hot wait loop never
+/// queries the OS environment block.
+fn env_asked() -> Option<kn_core::pacing::Rate> {
+    static ASKED: std::sync::OnceLock<Option<kn_core::pacing::Rate>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let rate = kn_core::env_var("KN_FRAME_RATE")
+            .ok()
+            .and_then(|spec| kn_core::pacing::parse_rate(&spec))?;
+        let interval = rate.interval();
+        tracing::info!(
+            ?interval,
+            asked = ?rate,
+            "frame interval of ours in place of the title's (KN_FRAME_RATE)"
+        );
+        Some(rate)
+    })
+}
+
+/// `KN_FRAME_RATE` (or the configured `frame_rate` setting): the interval
+/// asked for in place of the title's (zero: no wait at all). `kn_core::pacing`
+/// is the parser the title's setting and the display modes use, so all three
+/// take the same number.
+fn asked() -> Option<Duration> {
+    env_asked()
+        .or_else(kn_core::pacing::configured_rate)
+        .map(|rate| rate.interval())
+}
+
+/// The interval a `SetFrameIntervalX` takes: the one asked for through
+/// `KN_FRAME_RATE` (or `frame_rate`) when set, else the title's (`length` 0 is
+/// its 60 Hz default).
+fn interval_for(length: u32, asked: Option<Duration>) -> Duration {
+    asked.unwrap_or(match length {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    })
+}
+
+/// Updates the active clock interval after a live `F10` `frame_rate` change.
+pub fn apply_asked_rate() {
+    let mut guard = clock();
+    let Some(c) = guard.as_mut() else {
+        return;
+    };
+    let interval = interval_for(LAST_TITLE_LENGTH.load(Ordering::Relaxed), asked());
+    if c.interval == interval {
+        return;
+    }
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    *c = Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    };
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -64,11 +131,13 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    LAST_TITLE_LENGTH.store(length, Ordering::Relaxed);
+    let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = interval_for(length, asked());
+    tracing::info!(?interval, title = ?asked_by_title, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -83,9 +152,12 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// The clock's interval now (a sixtieth before the title set one).
+/// The clock's interval now (a sixtieth before the title set one, unless
+/// overridden by `KN_FRAME_RATE`).
 fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+    clock()
+        .as_ref()
+        .map_or_else(|| asked().unwrap_or(SIXTIETH), |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -119,9 +191,14 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: asked().unwrap_or(SIXTIETH),
         first: 0,
     });
+    if c.interval.is_zero() {
+        // No wait: every wait ends at once, on a tick of its own.
+        let tick = last(kind).load(Ordering::Relaxed) + 1;
+        return (tick, Duration::ZERO);
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
@@ -149,9 +226,10 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
+    let interval = clock_interval();
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -161,7 +239,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    let even = origin && even_pacing() && !interval.is_zero() && limit >= interval;
     if even {
         // Even pacing (`KN_EVEN_PACING=1`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
@@ -169,7 +247,7 @@ pub(crate) extern "system" fn wait(
         // 33 ms cap), which frame generation shows as a judder.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -178,17 +256,21 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
+            let target = begun.map_or(now, |b| b + interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK
@@ -240,4 +322,42 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kn_core::pacing::Rate;
+
+    #[test]
+    fn the_switch_sets_the_interval_and_zero_is_no_wait() {
+        // Unset: the title's, with its 0 meaning a sixtieth.
+        assert_eq!(interval_for(0, None), SIXTIETH);
+        assert_eq!(interval_for(16_667, None), Duration::from_micros(16_667));
+        // A rate: ours in place of the title's, whatever it asked for.
+        assert_eq!(
+            interval_for(0, Some(Rate::Fps(60).interval())),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            interval_for(33_333, Some(Rate::Fps(120).interval())),
+            Duration::from_nanos(8_333_333)
+        );
+        // No cap: no wait, even when the title asks for 33,333 us.
+        assert_eq!(interval_for(0, Some(Rate::Uncut.interval())), Duration::ZERO);
+        assert_eq!(interval_for(33_333, Some(Rate::Uncut.interval())), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_zero_interval_never_waits() {
+        *clock() = Some(Clock {
+            start: Instant::now(),
+            interval: Duration::ZERO,
+            first: 0,
+        });
+        let (tick, wait) = next_tick(0);
+        assert_eq!(wait, Duration::ZERO, "a zero interval slept");
+        assert!(tick >= 1);
+        *clock() = None;
+    }
 }
