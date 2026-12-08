@@ -267,16 +267,68 @@ impl Object {
     }
 }
 
-/// The objects by start; they do not overlap.
-static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
+struct ObjectsTable {
+    /// The objects by start; they do not overlap.
+    map: BTreeMap<usize, Arc<Object>>,
+    /// Reused keys from range removals and replacements.
+    meeting_scratch: Vec<usize>,
+}
+
+impl ObjectsTable {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            meeting_scratch: Vec::new(),
+        }
+    }
+
+    fn insert_if_disjoint(&mut self, object: &Arc<Object>) -> bool {
+        let end = object.start.saturating_add(object.len);
+        if meeting(&self.map, object.start, end).next().is_some() {
+            return false;
+        }
+        self.map.insert(object.start, object.clone());
+        true
+    }
+
+    fn insert_replacing(&mut self, object: &Arc<Object>) -> Vec<Arc<Object>> {
+        let end = object.start.saturating_add(object.len);
+        let mut over = std::mem::take(&mut self.meeting_scratch);
+        over.clear();
+        over.extend(
+            meeting(&self.map, object.start, end)
+                .filter(|o| !Arc::ptr_eq(o, object))
+                .map(|o| o.start),
+        );
+        let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| self.map.remove(&s)).collect();
+        self.meeting_scratch = over;
+        self.map.insert(object.start, object.clone());
+        stale
+    }
+
+    fn remove_meeting(&mut self, start: usize, end: usize) -> Vec<Arc<Object>> {
+        let mut over = std::mem::take(&mut self.meeting_scratch);
+        over.clear();
+        over.extend(meeting(&self.map, start, end).map(|o| o.start));
+        if over.is_empty() {
+            self.meeting_scratch = over;
+            return Vec::new();
+        }
+        let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| self.map.remove(&s)).collect();
+        self.meeting_scratch = over;
+        stale
+    }
+}
+
+static OBJECTS: RwLock<ObjectsTable> = RwLock::new(ObjectsTable::new());
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
+fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
     OBJECTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
+fn objects_mut() -> std::sync::RwLockWriteGuard<'static, ObjectsTable> {
     OBJECTS.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -335,13 +387,8 @@ pub(crate) fn left_out(why: Out) {
 /// caller to let their entries go. The check takes its first hash.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale: Vec<Arc<Object>> = {
-        let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
-        map.insert(object.start, object.clone());
+        let mut table = objects_mut();
+        let stale = table.insert_replacing(object);
         ANY.store(true, Relaxed);
         stale
     };
@@ -364,9 +411,7 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     if !ANY.load(Relaxed) || len == 0 {
         return Vec::new();
     }
-    let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+    let stale = objects_mut().remove_meeting(start, start.saturating_add(len));
     add(STALE, stale.len() as u64);
     stale
 }
@@ -374,7 +419,7 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
 pub(crate) fn meets(start: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && meeting(&objects(), start, start.saturating_add(len.max(1))).next().is_some()
+    ANY.load(Relaxed) && meeting(&objects().map, start, start.saturating_add(len.max(1))).next().is_some()
 }
 
 /// The title's creation of `object` on borrowed memory returned true: it is
@@ -383,11 +428,10 @@ pub(crate) fn meets(start: usize, len: usize) -> bool {
 /// check takes its first hash.
 pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
     {
-        let mut map = objects_mut();
-        if meeting(&map, object.start, object.start + object.len).next().is_some() {
+        let mut table = objects_mut();
+        if !table.insert_if_disjoint(object) {
             return false;
         }
-        map.insert(object.start, object.clone());
         ANY.store(true, Relaxed);
     }
     add(BORROWED_IN + object.heap as usize, 1);
@@ -410,12 +454,12 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    let mut map = objects_mut();
-    if map.get(&start).is_none_or(|o| o.borrowed) {
+    let mut table = objects_mut();
+    if table.map.get(&start).is_none_or(|o| o.borrowed) {
         return None;
     }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = table.map.remove(&start)?;
+    drop(table);
     add(RELEASED, 1);
     Some(gone)
 }
@@ -427,12 +471,12 @@ pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    let mut map = objects_mut();
-    if !map.get(&start).is_some_and(|o| o.borrowed) {
+    let mut table = objects_mut();
+    if !table.map.get(&start).is_some_and(|o| o.borrowed) {
         return None;
     }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = table.map.remove(&start)?;
+    drop(table);
     add(BORROWED_RELEASED, 1);
     Some(gone)
 }
@@ -442,7 +486,7 @@ pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    objects().get(&start).cloned()
+    objects().map.get(&start).cloned()
 }
 
 /// The object holding `address`, in the class or not.
@@ -450,8 +494,8 @@ pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    let map = objects();
-    map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
+    let table = objects();
+    table.map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
 }
 
 /// Whether all of `[at, at + len)` lies in one object of the class.
@@ -466,7 +510,7 @@ pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
         return;
     }
     let hit: Vec<Arc<Object>> =
-        meeting(&objects(), at, at.saturating_add(len)).filter(|o| o.in_class()).cloned().collect();
+        meeting(&objects().map, at, at.saturating_add(len)).filter(|o| o.in_class()).cloned().collect();
     for o in hit {
         o.leave(why);
     }
@@ -854,8 +898,8 @@ pub(crate) mod check {
         let mut bytes = 0usize;
         let mut next = 0usize;
         {
-            let map = objects();
-            for (&start, o) in map.range(from..).chain(map.range(..from)) {
+            let table = objects();
+            for (&start, o) in table.map.range(from..).chain(table.map.range(..from)) {
                 if bytes >= PER_FRAME {
                     next = start;
                     break;
@@ -936,9 +980,9 @@ pub(crate) fn report(frames: f64) {
     let per = |i: usize| d[i] as f64 / frames;
     let mb = |i: usize| d[i] as f64 / 1e6 / frames;
     let (alive, alive_bytes, left, left_bytes, used) = {
-        let map = objects();
+        let table = objects();
         let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for o in map.values() {
+        for o in table.map.values() {
             if o.in_class() {
                 v.0 += 1;
                 v.1 += o.len as u64;
@@ -976,8 +1020,8 @@ pub(crate) fn report(frames: f64) {
         ever[OVERLAID],
     );
     let (borrowed, borrowed_bytes) = {
-        let map = objects();
-        map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
+        let table = objects();
+        table.map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
     };
     let outs: Vec<String> = (0..OUTS)
         .map(|i| format!("{} {:.2} ({} since the start)", OUT_WORDS[i], per(BORROWED_OUT + i), ever[BORROWED_OUT + i]))
@@ -1087,4 +1131,53 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
+        Arc::new(Object {
+            start,
+            len,
+            bind: 0,
+            mem_flags: 0,
+            heap,
+            left: AtomicU8::new(0),
+            open: AtomicU32::new(0),
+            events: AtomicU64::new(0),
+            by_api: true,
+            borrowed,
+            used: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            chain: [0; crate::writers::DEPTH],
+            #[cfg(feature = "diagnostics")]
+            check: std::sync::Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn objects_table_reuses_meeting_scratch_for_removals_and_replacements() {
+        let mut table = ObjectsTable::new();
+        let first = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        assert!(table.insert_if_disjoint(&first));
+
+        let removed = table.remove_meeting(0x1000, 0x2000);
+        assert_eq!(removed.len(), 1);
+        let capacity = table.meeting_scratch.capacity();
+        assert!(capacity > 0);
+        drop(removed);
+
+        assert!(table.remove_meeting(0x5000, 0x6000).is_empty());
+        assert!(table.meeting_scratch.capacity() >= capacity);
+
+        let second = make_obj(0x3000, 0x1000, Heap::WcHeap, false);
+        assert!(table.insert_if_disjoint(&second));
+        let replacement = make_obj(0x3000, 0x1000, Heap::WcHeap, false);
+        let stale = table.insert_replacing(&replacement);
+        assert_eq!(stale.len(), 1);
+        assert!(table.meeting_scratch.capacity() >= capacity);
+        assert!(Arc::ptr_eq(table.map.get(&0x3000).unwrap(), &replacement));
+    }
 }

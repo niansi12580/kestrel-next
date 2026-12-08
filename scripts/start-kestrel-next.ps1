@@ -28,7 +28,11 @@ param(
     [ValidateSet('auto', 'mnk', 'pad')]
     [string]$Controls = 'mnk',
     [ValidateSet('auto', 'playstation', 'keys', 'xbox')]
-    [string]$Prompts = 'keys',
+    [string]$Prompts = 'auto',
+    [ValidateSet('auto', 'on', 'off')]
+    [string]$Rt = 'auto',
+    [string]$FsrVersion = '',
+    [string]$FsrFgVersion = '',
     [string]$MouseSens = '',
     [string]$LogFilter = 'info'
 )
@@ -190,11 +194,12 @@ if ($GpuVendor -eq 'nvidia' -and -not $DryRun) {
     }
 }
 
-# Seed unlocked F10 settings.ini on first launch tailored to NVIDIA/AMD and <=8GB vs >=10GB VRAM
+# Seed unlocked F10 settings.ini on first launch tailored to NVIDIA/AMD and Series X (RTGI ON) vs Series S (non-RT GI)
 if ($DetectedTitleId) {
     $TitleDataDir = Join-Path $DataDir $DetectedTitleId
     New-Item -ItemType Directory -Path $TitleDataDir -Force | Out-Null
     $SettingsIni = Join-Path $TitleDataDir 'settings.ini'
+    $defaultRt = if ($Rt -ne 'auto') { $Rt } elseif ($effectiveConsole -eq 'series-x') { 'on' } else { 'off' }
     if (-not (Test-Path -LiteralPath $SettingsIni)) {
         $hasDlssDll   = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
         $hasDlssFgDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlssg.dll')
@@ -204,12 +209,13 @@ if ($DetectedTitleId) {
             $seedIni = @(
                 '[picture]',
                 "resolution = $Resolution",
+                'frame_rate = 60',
                 'borderless = on',
                 'upscaler = dlss',
                 "upscaler_mode = $upMode",
                 'frame_generation = off',
                 $fgGen,
-                'ray_tracing = off',
+                "ray_tracing = $defaultRt",
                 'reflex = on',
                 'texture_detail = auto',
                 'stream_budget = auto',
@@ -220,12 +226,13 @@ if ($DetectedTitleId) {
             $seedIni = @(
                 '[picture]',
                 "resolution = $Resolution",
+                'frame_rate = 60',
                 'borderless = on',
                 'upscaler = fsr',
                 "upscaler_mode = $upMode",
                 'frame_generation = off',
                 'frame_generator = fsr',
-                'ray_tracing = off',
+                "ray_tracing = $defaultRt",
                 'texture_detail = auto',
                 'stream_budget = auto',
                 'darner_mouse = on',
@@ -233,6 +240,12 @@ if ($DetectedTitleId) {
             ) -join "`n"
         }
         [System.IO.File]::WriteAllText($SettingsIni, $seedIni, [System.Text.UTF8Encoding]::new($false))
+    } elseif ($effectiveConsole -eq 'series-x' -and $Rt -eq 'auto') {
+        $existingIni = Get-Content -LiteralPath $SettingsIni -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($existingIni -match '(?m)^\s*ray_tracing\s*=\s*off\b') {
+            Write-Host '  [Lighting Tip] Series X mode uses hardware RTGI for indirect bounce lighting.' -ForegroundColor Yellow
+            Write-Host '                 If shadowed surfaces look too dark, set Ray Tracing = ON in F10 (and restart once), or pass -SeriesS for non-RT GI.' -ForegroundColor Yellow
+        }
     }
 }
 
@@ -259,11 +272,13 @@ $envVars = [ordered]@{
     KN_RECOMP              = $recompValue
     KN_CONTROLS            = $effectiveControls
     KN_PROMPTS             = $effectivePrompts
-    KN_FSR_VERSION         = '3'
-    KN_FSR_FG_VERSION      = '3.1'
     KN_LOG                 = $LogFilter
 }
+if ($FsrVersion)                         { $envVars['KN_FSR_VERSION']      = $FsrVersion }
+if ($FsrFgVersion)                       { $envVars['KN_FSR_FG_VERSION']   = $FsrFgVersion }
 if ($PipelineWaitMs)                     { $envVars['KN_PIPELINE_WAIT_MS'] = $PipelineWaitMs }
+if ($Rt -eq 'on')                        { $envVars['KN_RT']               = '1' }
+elseif ($Rt -eq 'off')                   { $envVars['KN_RT']               = '0' }
 if ($GpuDebug)                           { $envVars['KN_D3D12_DRED']       = '1' }
 if (Test-Path -LiteralPath $FsrDir)      { $envVars['KN_FSR_PATH']         = $FsrDir }
 if (Test-Path -LiteralPath $DlssDir)     { $envVars['KN_DLSS_PATH']        = $DlssDir }

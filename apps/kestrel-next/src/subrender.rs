@@ -1,5 +1,7 @@
-//! More recording threads than the title's build has: eight, or what
-//! `KN_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has: eight (or six when
+//! `<= 12` logical processors are available to Title + `subrender`, e.g. on a
+//! 6-core CPU or 6-core `CCD0`), or what `KN_SUBRENDER_WORKERS` asks (6 to 8;
+//! 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -781,19 +783,232 @@ fn context_slots_dword_stub(base: usize, s: &Subrender, threads: usize) -> Vec<u
     stub
 }
 
-/// Picks the default parallel recording thread count (`8`, the hard structural
-/// ceiling of the title's 12-slot `[res + 0x88 + ctx_id * 8]` resource header
-/// mask `0x75e7eb8 = 0x0fff` and 8-slot `context_slots` array).
-fn default_recording_threads(most: usize, _logical_cpus: usize) -> usize {
-    8.min(most)
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn GetProcessAffinityMask(
+        process: *mut std::ffi::c_void,
+        process_affinity_mask: *mut usize,
+        system_affinity_mask: *mut usize,
+    ) -> i32;
+    fn GetLogicalProcessorInformationEx(
+        relationship_type: u32,
+        buffer: *mut u8,
+        returned_length: *mut u32,
+    ) -> i32;
+}
+
+/// Computes how many logical processors inside `process_mask` are available to
+/// Title + `subrender` threads under `cores_mode` (`fast` by default, `ccd0`,
+/// `title`, or `free`), given group-0 `cores` `(efficiency_class, mask)` and L3
+/// `caches` `(size_bytes, mask)`.
+fn title_logical_cpus_for_topology(
+    cores_mode: Option<&str>,
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    process_mask: u64,
+) -> usize {
+    if process_mask == 0 {
+        return 16;
+    }
+    let total_process_lps = process_mask.count_ones() as usize;
+    if total_process_lps <= 12 {
+        return total_process_lps;
+    }
+    let mode_lower = cores_mode.map(|s| s.trim().to_ascii_lowercase());
+    if matches!(mode_lower.as_deref(), Some("free" | "title")) {
+        return total_process_lps;
+    }
+    let ccd0_requested = matches!(mode_lower.as_deref(), Some("ccd0"));
+    let Some(fastest) = cores.iter().map(|&(class, _)| class).max() else {
+        return total_process_lps;
+    };
+    let mut fast_cores: Vec<u64> = cores
+        .iter()
+        .filter(|&&(class, mask)| class == fastest && mask != 0)
+        .map(|&(_, mask)| mask)
+        .collect();
+    if fast_cores.is_empty() {
+        return total_process_lps;
+    }
+    fast_cores.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    let fast = fast_cores.iter().fold(0u64, |all, &mask| all | mask);
+
+    let mut l3: Vec<(u64, u64)> = caches
+        .iter()
+        .copied()
+        .filter(|&(_, mask)| mask & fast != 0)
+        .collect();
+    l3.sort_unstable_by_key(|&(_, mask)| (mask & fast).trailing_zeros());
+
+    if ccd0_requested && l3.len() >= 2 {
+        let wanted = l3[0].1 & fast & process_mask;
+        if wanted != 0 {
+            return wanted.count_ones() as usize;
+        }
+    }
+
+    let largest = l3.iter().map(|&(size, _)| size).max();
+    let under = l3
+        .iter()
+        .filter(|&&(size, _)| Some(size) == largest)
+        .fold(0u64, |all, &(_, mask)| all | mask);
+    let better = if under & fast != 0 { under & fast } else { fast };
+    let wanted = better & process_mask;
+    if wanted != 0 && wanted != process_mask {
+        return wanted.count_ones() as usize;
+    }
+
+    let allowed_cores: Vec<u64> = fast_cores
+        .into_iter()
+        .map(|mask| mask & process_mask)
+        .filter(|&mask| mask != 0)
+        .collect();
+
+    // Symmetric Dual-CCD desktop CPUs (`12`–`16` physical cores across `>= 2`
+    // `>= 16 MiB` L3 CCDs, e.g. Ryzen 9 9900X `6+6` or 9950X `8+8`):
+    // `placement` confines Title + `subrender` to `CCD0`.
+    if l3.len() >= 2 && l3[0].0 >= (16 << 20) && allowed_cores.len() <= 16 {
+        let ccd0_mask = l3[0].1 & fast & process_mask;
+        let other_mask = process_mask & !ccd0_mask;
+        let ccd0_cores = allowed_cores
+            .iter()
+            .filter(|&&c| c & ccd0_mask != 0)
+            .count();
+        if ccd0_mask != 0 && other_mask != 0 && ccd0_cores >= 6 {
+            return ccd0_mask.count_ones() as usize;
+        }
+    }
+
+    if allowed_cores.len() >= 16 {
+        let title_mask = allowed_cores[..14]
+            .iter()
+            .fold(0u64, |all, &mask| all | mask);
+        if title_mask != 0 {
+            return title_mask.count_ones() as usize;
+        }
+    }
+
+    total_process_lps
+}
+
+#[cfg(windows)]
+fn query_processor_entries(relation: u32) -> Option<Vec<Vec<u8>>> {
+    let mut len = 0u32;
+    // SAFETY: first call with null buffer queries the required byte size.
+    unsafe {
+        GetLogicalProcessorInformationEx(relation, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 {
+        return None;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `words` is 8-byte aligned and holds at least `len` bytes.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(relation, words.as_mut_ptr().cast(), &mut len)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take(len as usize)
+        .collect();
+    let word = |b: &[u8], at: usize, n: usize| -> u64 {
+        b[at..at + n]
+            .iter()
+            .rev()
+            .fold(0u64, |v, &x| (v << 8) | u64::from(x))
+    };
+    let mut entries = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = word(&bytes, at + 4, 4) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return None;
+        }
+        if word(&bytes, at, 4) as u32 == relation {
+            entries.push(bytes[at..at + size].to_vec());
+        }
+        at += size;
+    }
+    Some(entries)
+}
+
+#[cfg(windows)]
+fn active_title_logical_cpus() -> usize {
+    let mut process_mask = 0usize;
+    let mut system_mask = 0usize;
+    // SAFETY: queries the current process pseudo-handle's affinity mask.
+    let ok = unsafe {
+        GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
+    };
+    if ok == 0 || process_mask == 0 {
+        return std::thread::available_parallelism().map_or(16, |n| n.get());
+    }
+    let mask_u64 = process_mask as u64;
+    if mask_u64.count_ones() <= 12 {
+        return mask_u64.count_ones() as usize;
+    }
+    let word = |b: &[u8], at: usize, n: usize| -> u64 {
+        b[at..at + n]
+            .iter()
+            .rev()
+            .fold(0u64, |v, &x| (v << 8) | u64::from(x))
+    };
+    let mut cores = Vec::new();
+    if let Some(entries) = query_processor_entries(0) {
+        for entry in entries {
+            if entry.len() < 48 || word(&entry, 30, 2) != 1 || word(&entry, 40, 2) != 0 {
+                return mask_u64.count_ones() as usize;
+            }
+            cores.push((entry[9], word(&entry, 32, 8)));
+        }
+    }
+    let caches: Vec<(u64, u64)> = query_processor_entries(2)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.len() >= 56 && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(&entry, 12, 4), word(&entry, 40, 8)))
+        .collect();
+    let cores_mode = kn_core::env_var("KN_CORES").ok();
+    title_logical_cpus_for_topology(cores_mode.as_deref(), &cores, &caches, mask_u64)
+}
+
+#[cfg(not(windows))]
+fn active_title_logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(16, |n| n.get())
+}
+
+/// Picks the default parallel recording thread count from the logical
+/// processors available to Title + `subrender` (capped by `most`, up to the
+/// hard 8-thread structural ceiling of the title's 12-slot
+/// `[res + 0x88 + ctx_id * 8]` resource header mask `0x75e7eb8 = 0x0fff` and
+/// 8-slot `context_slots` array):
+/// - `active_logical_cpus <= 12` (e.g. 6 physical cores / 12 threads on Ryzen 9
+///   9900X `CCD0` or a 6-core Ryzen 5): `6.min(most)` (`1` recording thread per
+///   physical core, avoiding oversubscribing 6 cores with 8 recording threads
+///   plus ~10 title threads).
+/// - `active_logical_cpus > 12` (e.g. 8-core `CCD0` 16 threads on 9950X /
+///   9800X3D or 14-core workstation 28 threads): `8.min(most)` (`most` when
+///   `most == 8`).
+fn default_recording_threads(most: usize, active_logical_cpus: usize) -> usize {
+    if active_logical_cpus <= 12 {
+        6.min(most)
+    } else {
+        8.min(most)
+    }
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `KN_SUBRENDER_WORKERS` asks for (`5..=8`), else `8`.
+/// `KN_SUBRENDER_WORKERS` asks for (`5..=8`), else [`default_recording_threads`]
+/// (`6` on `<= 12` active logical CPUs, `8` on `> 12`).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = kn_core::env_var("SUBRENDER_WORKERS") else {
-        let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
-        let picked = default_recording_threads(most, logical);
+        let active_logical = active_title_logical_cpus();
+        let picked = default_recording_threads(most, active_logical);
         return (picked > BUILT).then_some(picked);
     };
     match text.trim().parse::<usize>() {
@@ -993,10 +1208,55 @@ mod tests {
     const RETAIL_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
     #[test]
-    fn default_recording_threads_respects_hard_8_thread_struct_cap() {
-        assert_eq!(default_recording_threads(8, 12), 8);
+    fn default_recording_threads_adapts_for_6_core_ccd0_and_respects_8_thread_cap() {
+        // <= 12 active logical CPUs (e.g. 6-core Ryzen 5 or 6-core CCD0 on Ryzen 9 9900X) -> 6
+        assert_eq!(default_recording_threads(8, 6), 6);
+        assert_eq!(default_recording_threads(8, 8), 6);
+        assert_eq!(default_recording_threads(8, 12), 6);
+        assert_eq!(default_recording_threads(5, 12), 5);
+
+        // > 12 active logical CPUs (e.g. 8-core CCD0 16T on 9950X / 9800X3D or 14C/28T workstation) -> 8
+        assert_eq!(default_recording_threads(8, 13), 8);
+        assert_eq!(default_recording_threads(8, 16), 8);
         assert_eq!(default_recording_threads(8, 24), 8);
+        assert_eq!(default_recording_threads(8, 28), 8);
         assert_eq!(default_recording_threads(8, 36), 8);
+        assert_eq!(default_recording_threads(10, 36), 8);
+    }
+
+    #[test]
+    fn title_logical_cpus_detects_6_core_ccd0_and_process_affinity_masks() {
+        let smt = |count: usize| -> Vec<(u8, u64)> {
+            (0..count).map(|i| (0u8, 0b11u64 << (i * 2))).collect()
+        };
+
+        // Externally pinned process affinity mask (`0-11` = 12 LPs) -> 12 -> 6 threads
+        let r9_12c = smt(12);
+        let r9_caches = vec![(32 << 20, 0x0000_0fff), (32 << 20, 0x00ff_f000)];
+        assert_eq!(
+            title_logical_cpus_for_topology(None, &r9_12c, &r9_caches, 0x0000_0fff),
+            12
+        );
+
+        // Unpinned 9900X (`6+6` = 24 LPs in process mask, Dual-CCD split pins Title to CCD0 `0-11`) -> 12 -> 6 threads
+        let active_9900x =
+            title_logical_cpus_for_topology(None, &r9_12c, &r9_caches, 0x00ff_ffff);
+        assert_eq!(active_9900x, 12);
+        assert_eq!(default_recording_threads(8, active_9900x), 6);
+
+        // `KN_CORES=free` on 9900X uses full 24-LP process mask -> 24 -> 8 threads
+        let free_9900x =
+            title_logical_cpus_for_topology(Some("free"), &r9_12c, &r9_caches, 0x00ff_ffff);
+        assert_eq!(free_9900x, 24);
+        assert_eq!(default_recording_threads(8, free_9900x), 8);
+
+        // Unpinned 9950X (`8+8` = 32 LPs, CCD0 `0-15` = 16 LPs) -> 16 -> 8 threads
+        let r9_16c = smt(16);
+        let r9_16c_caches = vec![(32 << 20, 0x0000_ffff), (32 << 20, 0xffff_0000)];
+        let active_9950x =
+            title_logical_cpus_for_topology(None, &r9_16c, &r9_16c_caches, 0xffff_ffff);
+        assert_eq!(active_9950x, 16);
+        assert_eq!(default_recording_threads(8, active_9950x), 8);
     }
 
     #[test]

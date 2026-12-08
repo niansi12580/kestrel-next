@@ -12,14 +12,21 @@
 //! `KN_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores (faster efficiency class or larger third-level
-//!   cache), or on homogeneous many-core hosts (`>= 16` physical cores in one
+//!   cache), or on symmetric Dual-CCD desktop CPUs (`12`–`16` physical cores
+//!   across `>= 2` equal `>= 16 MiB` L3 CCDs, such as a `6+6` Ryzen 9 9900X
+//!   or `8+8` Ryzen 9 9950X) split into three isolated zones — Zone 1 (`CCD0`)
+//!   for title simulation/render and `subrender` recording threads sharing one
+//!   L3 cache, Zone 2 (first `2` physical cores of `CCD1` when `CCD1+` has
+//!   `>= 4` physical cores) dedicated to `THREAD_PRIORITY_HIGHEST` D3D12 host
+//!   submission and frame threads, and Zone 3 (remaining `>= 2` physical cores
+//!   of `CCD1+`) isolated for background PSO, DirectStorage and XMA2 workers —
+//!   or on homogeneous many-core hosts (`>= 16` physical cores in one
 //!   group, such as an 18C/36T workstation CPU) to the first
-//!   [`CONSOLE_PROCESSORS`] (`14`) physical cores so the remaining `4+`
-//!   physical cores stay uncontended for background pipeline compilation,
-//!   DirectStorage decompression, XMA audio and driver threads, with the
-//!   layer's threads that do a frame's work beside them, and the title's
-//!   masks are not passed on: the host's scheduler spreads those threads over
-//!   those cores. Every other
+//!   [`CONSOLE_PROCESSORS`] (`14`) physical cores with dedicated GPU submission
+//!   cores so the remaining physical cores stay uncontended for background
+//!   pipeline compilation, DirectStorage decompression, XMA audio and driver
+//!   threads, and the title's masks are not passed on: the host's scheduler
+//!   spreads those threads over those cores. Every other
 //!   thread runs on all the processors the process was started with, so
 //!   that compiles and writes do not take processors from the title's
 //!   threads while the others idle: the layer's pipeline workers, its
@@ -231,16 +238,26 @@ enum Selection {
     /// Symmetric Dual-CCD desktop CPU (`12`–`16` physical cores across `>= 2`
     /// equal `>= 16 MiB` L3 CCDs, `6`–`8` cores per CCD, e.g. Ryzen 9 5900X /
     /// 7900X / 9900X `6+6` or 5950X / 7950X / 9950X `8+8`) in [`Mode::Fast`]:
-    /// automatically pin title + `subrender` + GPU frame threads to `CCD0`
-    /// (`ccd0_mask`) to eliminate cross-CCD Infinity Fabric coherency traffic
-    /// and duplicate single-channel DRAM refills, while isolating background
-    /// PSO / DirectStorage / audio workers strictly onto `CCD1+` (`bg_mask`).
+    /// - Zone 1 (`ccd0_mask`): Title simulation/render + `subrender` parallel
+    ///   recording threads exclusively share `CCD0`'s single L3 cache.
+    /// - Zone 2 (`submit_mask`): When `CCD1+` has `>= 4` physical cores, the
+    ///   first `2` physical cores of `CCD1` are dedicated to
+    ///   `THREAD_PRIORITY_HIGHEST` D3D12 host submission / `execute_own` /
+    ///   copy-queue / FSR FG threads (`frame_thread()`), offloading driver
+    ///   submission work off `CCD0` (falls back to `ccd0_mask` if `CCD1+` has
+    ///   `< 4` allowed physical cores).
+    /// - Zone 3 (`bg_mask`): Remaining physical cores of `CCD1+` (`>= 2` cores
+    ///   in 3-zone mode) isolate background PSO / DirectStorage / XMA2 workers
+    ///   from both Zone 1 and Zone 2.
     DualCcdSplit {
         ccd0_mask: u64,
+        submit_mask: u64,
         bg_mask: u64,
         l3_domains: usize,
         l3_bytes: u64,
         ccd0_cores: usize,
+        submit_cores: usize,
+        bg_cores: usize,
     },
     /// Homogeneous many-core CPU (`>= 16` physical cores in group 0): bind
     /// title threads to the first [`CONSOLE_PROCESSORS`] (`14`) physical cores,
@@ -267,6 +284,8 @@ enum Selection {
 const DUAL_CCD_MIN_L3_BYTES: u64 = 16 << 20;
 const DUAL_CCD_MIN_CORES: usize = 6;
 const DUAL_CCD_MAX_TOTAL_CORES: usize = 16;
+const DUAL_CCD_SUBMIT_CORES: usize = 2;
+const DUAL_CCD_MIN_OTHER_CORES_FOR_3ZONE: usize = 4;
 
 /// Pure topology selection for `mode` (`Mode::Fast` or `Mode::Ccd0`), returning
 /// `(selection, ccd0_fell_back_to_fast)`.
@@ -333,25 +352,58 @@ fn select_affinity(
 
     // Symmetric Dual-CCD desktop CPUs (`12`–`16` cores across `>= 2` equal
     // `>= 16 MiB` L3 CCDs, e.g. `6+6` Ryzen 9 9900X or `8+8` Ryzen 9 9950X):
-    // isolate title + frame threads on CCD0 and background workers on CCD1+.
+    // when CCD1+ has `>= 4` physical cores, form a 3-zone Dual-CCD split:
+    //   Zone 1 (`ccd0_mask`): Title + `subrender` exclusively on CCD0's L3
+    //   Zone 2 (`submit_mask`): first `2` physical cores of CCD1 for D3D12 submission / frame threads
+    //   Zone 3 (`bg_mask`): remaining `>= 2` physical cores of CCD1+ for PSO / DirectStorage / XMA2
     if l3.len() >= 2
         && l3[0].0 >= DUAL_CCD_MIN_L3_BYTES
         && allowed_cores.len() <= DUAL_CCD_MAX_TOTAL_CORES
     {
         let ccd0_mask = l3[0].1 & fast & allowed;
-        let bg_mask = allowed & !ccd0_mask;
+        let other_mask = allowed & !ccd0_mask;
         let ccd0_cores = allowed_cores
             .iter()
             .filter(|&&c| c & ccd0_mask != 0)
             .count();
-        if ccd0_mask != 0 && bg_mask != 0 && ccd0_cores >= DUAL_CCD_MIN_CORES {
+        let other_cores: Vec<u64> = allowed_cores
+            .iter()
+            .copied()
+            .filter(|&c| c & ccd0_mask == 0)
+            .collect();
+        if ccd0_mask != 0 && other_mask != 0 && ccd0_cores >= DUAL_CCD_MIN_CORES {
+            let ccd1_cores: Vec<u64> = other_cores
+                .iter()
+                .copied()
+                .filter(|&c| c & l3[1].1 != 0)
+                .collect();
+            let (submit_mask, bg_mask, submit_cores, bg_cores) =
+                if other_cores.len() >= DUAL_CCD_MIN_OTHER_CORES_FOR_3ZONE
+                    && ccd1_cores.len() >= DUAL_CCD_SUBMIT_CORES
+                {
+                    let submit = ccd1_cores[..DUAL_CCD_SUBMIT_CORES]
+                        .iter()
+                        .fold(0u64, |all, &c| all | c);
+                    let bg = other_mask & !submit;
+                    (
+                        submit,
+                        bg,
+                        DUAL_CCD_SUBMIT_CORES,
+                        other_cores.len() - DUAL_CCD_SUBMIT_CORES,
+                    )
+                } else {
+                    (ccd0_mask, other_mask, 0, other_cores.len())
+                };
             return Some((
                 Selection::DualCcdSplit {
                     ccd0_mask,
+                    submit_mask,
                     bg_mask,
                     l3_domains: l3.len(),
                     l3_bytes: l3[0].0,
                     ccd0_cores,
+                    submit_cores,
+                    bg_cores,
                 },
                 ccd0_fallback,
             ));
@@ -566,25 +618,50 @@ fn chosen(mode: Mode) -> Option<(usize, usize, usize)> {
         }
         Selection::DualCcdSplit {
             ccd0_mask,
+            submit_mask,
             bg_mask,
             l3_domains,
             l3_bytes,
             ccd0_cores,
+            submit_cores,
+            bg_cores,
         } => {
-            tracing::info!(
-                ccd0 = listed(ccd0_mask),
-                ccd1_bg = listed(bg_mask),
-                ccd0_cores,
-                l3_domains,
-                l3_mb = l3_bytes >> 20,
-                "thread placement: Dual-CCD CPU detected ({l3_domains} x {} MB L3): auto-isolating title, subrender & \
-                 GPU frame threads on CCD0 ({ccd0_cores} cores, processors {}) for zero cross-CCD Infinity Fabric \
-                 coherency traffic, and isolating background PSO/DirectStorage/XMA workers onto CCD1+ (processors {})",
-                l3_bytes >> 20,
-                listed(ccd0_mask),
-                listed(bg_mask),
-            );
-            Some((ccd0_mask as usize, ccd0_mask as usize, bg_mask as usize))
+            if submit_cores > 0 {
+                tracing::info!(
+                    ccd0_title = listed(ccd0_mask),
+                    ccd1_submit = listed(submit_mask),
+                    ccd1_bg = listed(bg_mask),
+                    ccd0_cores,
+                    submit_cores,
+                    bg_cores,
+                    l3_domains,
+                    l3_mb = l3_bytes >> 20,
+                    "thread placement: Dual-CCD CPU detected ({l3_domains} x {} MB L3): 3-zone Dual-CCD isolation \
+                     active — Zone 1 title & subrender threads on CCD0 ({ccd0_cores} cores, processors {}), Zone 2 \
+                     D3D12 submission & frame threads on CCD1 ({submit_cores} cores, processors {}), and Zone 3 \
+                     background PSO/DirectStorage/XMA2 workers on CCD1+ ({bg_cores} cores, processors {})",
+                    l3_bytes >> 20,
+                    listed(ccd0_mask),
+                    listed(submit_mask),
+                    listed(bg_mask),
+                );
+            } else {
+                tracing::info!(
+                    ccd0 = listed(ccd0_mask),
+                    ccd1_bg = listed(bg_mask),
+                    ccd0_cores,
+                    bg_cores,
+                    l3_domains,
+                    l3_mb = l3_bytes >> 20,
+                    "thread placement: Dual-CCD CPU detected ({l3_domains} x {} MB L3): auto-isolating title, \
+                     subrender & GPU frame threads on CCD0 ({ccd0_cores} cores, processors {}), and isolating \
+                     background PSO/DirectStorage/XMA2 workers onto CCD1+ ({bg_cores} cores, processors {})",
+                    l3_bytes >> 20,
+                    listed(ccd0_mask),
+                    listed(bg_mask),
+                );
+            }
+            Some((ccd0_mask as usize, submit_mask as usize, bg_mask as usize))
         }
         Selection::HomogeneousManyCore {
             title_mask,
@@ -975,7 +1052,11 @@ mod tests {
         let allowed = (1u64 << 24) - 1;
         let ccd0 = 0x0000_0fff;
         let ccd1 = 0x00ff_f000;
-        // Even if OS reports CCD1 before CCD0, sorting selects CCD0 (`0-11`).
+        let ccd1_submit = 0x0000_f000;
+        let ccd1_bg = 0x00ff_0000;
+        // Even if OS reports CCD1 before CCD0, sorting selects CCD0 (`0-11`),
+        // first 2 physical cores of CCD1 (`12-15`) for GPU submission, and
+        // remaining 4 physical cores of CCD1 (`16-23`) for background work.
         let caches = vec![(32 << 20, ccd1), (32 << 20, ccd0)];
 
         let (fast_sel, _) = select_affinity(Mode::Fast, &cores, &caches, allowed).unwrap();
@@ -983,12 +1064,22 @@ mod tests {
             fast_sel,
             Selection::DualCcdSplit {
                 ccd0_mask: ccd0,
-                bg_mask: ccd1,
+                submit_mask: ccd1_submit,
+                bg_mask: ccd1_bg,
                 l3_domains: 2,
                 l3_bytes: 32 << 20,
                 ccd0_cores: 6,
+                submit_cores: 2,
+                bg_cores: 4,
             }
         );
+        assert_eq!(listed(ccd0), "0-11");
+        assert_eq!(listed(ccd1_submit), "12-15");
+        assert_eq!(listed(ccd1_bg), "16-23");
+        assert_eq!(ccd0 & ccd1_submit, 0);
+        assert_eq!(ccd0 & ccd1_bg, 0);
+        assert_eq!(ccd1_submit & ccd1_bg, 0);
+        assert_eq!(ccd0 | ccd1_submit | ccd1_bg, allowed);
 
         let (ccd0_sel, fallback) = select_affinity(Mode::Ccd0, &cores, &caches, allowed).unwrap();
         assert!(!fallback);
@@ -1001,7 +1092,8 @@ mod tests {
             }
         );
 
-        // 16C/32T Dual-CCD Ryzen 9 (8+8, 2 x 32 MB L3) also auto-splits CCD0 vs CCD1.
+        // 16C/32T Dual-CCD Ryzen 9 (8+8, 2 x 32 MB L3) also 3-zone splits:
+        // Zone 1 CCD0 `0-15` (8C), Zone 2 CCD1 submit `16-19` (2C), Zone 3 CCD1 bg `20-31` (6C).
         let r9_16c = smt_cores(16, 0, 0);
         let r9_allowed = (1u64 << 32) - 1;
         let r9_caches = vec![(32 << 20, 0x0000_ffff), (32 << 20, 0xffff_0000)];
@@ -1010,10 +1102,34 @@ mod tests {
             r9_sel,
             Selection::DualCcdSplit {
                 ccd0_mask: 0x0000_ffff,
-                bg_mask: 0xffff_0000,
+                submit_mask: 0x000f_0000,
+                bg_mask: 0xfff0_0000,
                 l3_domains: 2,
                 l3_bytes: 32 << 20,
                 ccd0_cores: 8,
+                submit_cores: 2,
+                bg_cores: 6,
+            }
+        );
+        assert_eq!(listed(0x0000_ffff), "0-15");
+        assert_eq!(listed(0x000f_0000), "16-19");
+        assert_eq!(listed(0xfff0_0000), "20-31");
+
+        // Restricted mask with < 4 physical cores on CCD1+ (`6+2`) falls back cleanly to 2-zone.
+        let restricted_allowed = 0x0000_ffff; // 6 cores on CCD0 + 2 cores on CCD1
+        let (restricted_sel, _) =
+            select_affinity(Mode::Fast, &cores, &caches, restricted_allowed).unwrap();
+        assert_eq!(
+            restricted_sel,
+            Selection::DualCcdSplit {
+                ccd0_mask: ccd0,
+                submit_mask: ccd0,
+                bg_mask: 0x0000_f000,
+                l3_domains: 2,
+                l3_bytes: 32 << 20,
+                ccd0_cores: 6,
+                submit_cores: 0,
+                bg_cores: 2,
             }
         );
 

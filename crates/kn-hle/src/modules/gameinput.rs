@@ -452,6 +452,49 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
 }
 
+#[cfg(test)]
+#[test]
+fn input_prompt_tracker_live_switches_between_kbm_xbox_and_playstation() {
+    use kn_game::prompts::Style;
+    let mut tracker = InputPromptTracker::default();
+    let t0 = Instant::now();
+    let idle_pad = [Some(PadState::default()), None, None, None];
+
+    // Initial MnK state picks KeyCaps.
+    assert_eq!(
+        tracker.observe(t0, true, false, &idle_pad, &[], (false, 0, 0)),
+        Some(Style::KeyCaps)
+    );
+    // Repeated idle poll causes no switch.
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_millis(16), true, false, &idle_pad, &[], (false, 0, 0)),
+        None
+    );
+    // Pressing A on an XInput pad switches live to Xbox prompts.
+    let xbox_press = [Some(PadState { buttons: A, ..Default::default() }), None, None, None];
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_millis(32), true, false, &xbox_press, &[], (false, 0, 0)),
+        Some(Style::Xbox)
+    );
+    // Moving mouse >= 12 counts switches back to KeyCaps.
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_millis(48), true, false, &xbox_press, &[], (false, 15, 0)),
+        Some(Style::KeyCaps)
+    );
+    // Deflecting stick >= 0.40 on a PlayStation pad switches live to PlayStation symbols.
+    let ps_stick = [Some(PadState { left_x: 0.65, ..Default::default() }), None, None, None];
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_millis(64), true, true, &ps_stick, &[], (false, 0, 0)),
+        Some(Style::PlayStation)
+    );
+    // Pressing W on keyboard switches back to KeyCaps.
+    let w_key = [KeyState { scan_code: 0x11, code_point: u32::from(b'w'), virtual_key: b'W', dead_key: false }];
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_millis(80), true, true, &ps_stick, &w_key, (false, 0, 0)),
+        Some(Style::KeyCaps)
+    );
+}
+
 /// While the layer makes the title's pipelines the title gets pads at
 /// rest and no keys (`kn_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
@@ -658,6 +701,110 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+#[derive(Default)]
+struct InputPromptTracker {
+    current: Option<kn_game::prompts::Style>,
+    pad_buttons: [u32; PADS],
+    pad_dirs: [[i8; 6]; PADS],
+    prev_keys: [u64; 4],
+    motion: Option<(Instant, i32, i32)>,
+}
+
+impl InputPromptTracker {
+    fn observe(
+        &mut self,
+        now: Instant,
+        mnk_on: bool,
+        ps_pad: bool,
+        pads: &[Option<PadState>; PADS],
+        keys: &[KeyState],
+        (clicked, dx, dy): (bool, i32, i32),
+    ) -> Option<kn_game::prompts::Style> {
+        use kn_game::prompts::Style;
+        let mut active_pad = None;
+        for s in 0..PADS {
+            let Some(pad) = pads[s] else {
+                self.pad_buttons[s] = 0;
+                self.pad_dirs[s] = [0; 6];
+                continue;
+            };
+            let mut edge = (pad.buttons & !self.pad_buttons[s]) != 0;
+            self.pad_buttons[s] = pad.buttons;
+            for (dir, v) in self.pad_dirs[s].iter_mut().zip([
+                pad.left_trigger,
+                pad.right_trigger,
+                pad.left_x,
+                pad.left_y,
+                pad.right_x,
+                pad.right_y,
+            ]) {
+                let next = if v >= 0.40 {
+                    1
+                } else if v <= -0.40 {
+                    -1
+                } else if v * f32::from(*dir) <= 0.20 {
+                    0
+                } else {
+                    *dir
+                };
+                edge |= next != 0 && next != *dir;
+                *dir = next;
+            }
+            if edge && active_pad.is_none() {
+                active_pad = Some(if ps_pad {
+                    Style::PlayStation
+                } else {
+                    Style::Xbox
+                });
+            }
+        }
+        let mut cur_keys = [0u64; 4];
+        for k in keys {
+            cur_keys[(k.virtual_key >> 6) as usize] |= 1u64 << (k.virtual_key & 63);
+        }
+        let key_edge = (0..4).any(|i| (cur_keys[i] & !self.prev_keys[i]) != 0);
+        self.prev_keys = cur_keys;
+        if self
+            .motion
+            .is_some_and(|(t, _, _)| now.saturating_duration_since(t) >= Duration::from_millis(180))
+        {
+            self.motion = None;
+        }
+        let mouse_edge = if clicked {
+            self.motion = None;
+            true
+        } else if dx != 0 || dy != 0 {
+            let (t, x, y) = self.motion.unwrap_or((now, 0, 0));
+            let (x, y) = (x.saturating_add(dx), y.saturating_add(dy));
+            if x.unsigned_abs().max(y.unsigned_abs()) >= 12 {
+                self.motion = None;
+                true
+            } else {
+                self.motion = Some((t, x, y));
+                false
+            }
+        } else {
+            false
+        };
+        let next = match (self.current, active_pad, key_edge || mouse_edge) {
+            (_, Some(s), false) => {
+                self.motion = None;
+                s
+            }
+            (_, _, true) => Style::KeyCaps,
+            (None, _, _) if ps_pad && pads.iter().any(Option::is_some) => Style::PlayStation,
+            (None, _, _) if mnk_on => Style::KeyCaps,
+            (None, _, _) if pads.iter().any(Option::is_some) => Style::Xbox,
+            (None, _, _) => Style::KeyCaps,
+            (Some(prev), None, false) => prev,
+        };
+        (self.current != Some(next)).then(|| {
+            self.current = Some(next);
+            next
+        })
+    }
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
@@ -670,6 +817,7 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -702,6 +850,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            prompts: Mutex::new(InputPromptTracker::default()),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -796,6 +945,22 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads_now, keys) = held_at_menu(menu_input(*pads, perf_key(keys)));
+        {
+            let (c1, dx1, dy1) = mnk::take_prompt_mouse();
+            let (c2, dx2, dy2) = mouse::take_prompt_mouse();
+            let mouse_obs = (c1 || c2, dx1.saturating_add(dx2), dy1.saturating_add(dy2));
+            let mnk_on = mnk::enabled() || mouse::mnk_enabled();
+            if let Some(style) = lock(&self.prompts).observe(
+                Instant::now(),
+                mnk_on,
+                playstation_pad_present(),
+                &pads_now,
+                &keys,
+                mouse_obs,
+            ) {
+                let _ = kn_game::prompts::set_active_style(style);
+            }
+        }
         let events = self.state().poll(&self.devices, pads_now, keys);
         stats::polled();
         self.deliver(events);

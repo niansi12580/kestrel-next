@@ -142,29 +142,33 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   KN_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected,
-    //                              PC keyboard key-cap prompts if Mouse & Keyboard is active,
-    //                              else stock Xbox prompts
+    //   KN_PROMPTS=auto (default): live-switches between KB+M, Xbox, and PlayStation by last input
     //   KN_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   KN_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   KN_PROMPTS=xbox: keep stock Xbox prompts
     {
+        use kn_game::prompts::{Style, hook::Mode};
         let prompts_env = kn_core::env_var("PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(kn_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(kn_game::prompts::Style::KeyCaps),
-            _ if kn_hle::modules::gameinput::playstation_pad_present() => {
-                Some(kn_game::prompts::Style::PlayStation)
+        let auto_initial = || {
+            if kn_hle::modules::gameinput::playstation_pad_present() {
+                Style::PlayStation
+            } else if kn_hle::modules::gameinput::mnk::enabled()
+                || kn_hle::modules::gameinput::mouse::mnk_enabled()
+            {
+                Style::KeyCaps
+            } else {
+                Style::Xbox
             }
-            _ if kn_hle::modules::gameinput::mnk::enabled() => {
-                Some(kn_game::prompts::Style::KeyCaps)
-            }
-            _ => None,
         };
-        if let Some(style) = style {
-            if style == kn_game::prompts::Style::KeyCaps {
+        let mode = match env_lc.as_deref() {
+            Some("xbox") => None,
+            Some("playstation" | "ps" | "dualsense") => Some(Mode::Fixed(Style::PlayStation)),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Mode::Fixed(Style::KeyCaps)),
+            _ => Some(Mode::Dynamic(auto_initial())),
+        };
+        if let Some(mode) = mode {
+            if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps)) {
                 kn_game::prompts::use_printed_letters(
                     kn_hle::modules::gameinput::mnk::printed_letters(),
                 );
@@ -172,12 +176,14 @@ pub fn run(
                     kn_game::prompts::use_bound_keys(keys);
                 }
             }
-            let label = match style {
-                kn_game::prompts::Style::PlayStation => "PlayStation symbols",
-                kn_game::prompts::Style::KeyCaps => "Keyboard key caps",
+            let label = match mode {
+                Mode::Dynamic(_) => "auto (live)",
+                Mode::Fixed(Style::PlayStation) => "PlayStation symbols",
+                Mode::Fixed(Style::KeyCaps) => "Keyboard key caps",
+                Mode::Fixed(Style::Xbox) => "Xbox",
             };
             if let Some(b) = build {
-                match unsafe { kn_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { kn_game::prompts::hook::install(&image, b.key_prompts, mode) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -214,6 +220,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::weather_progression_unlock(&hash, image.base());

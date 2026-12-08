@@ -439,6 +439,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    // Whether any mapping or unmapping is of the pieces' buffers, which the copy queue writes.
+    let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -452,6 +454,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -472,6 +475,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -482,6 +486,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -496,6 +501,15 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
+    // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
+    // or unmaps theirs. D3D12's debug layer calls a mapping of a resource while another queue
+    // has writes to it in the air a race (message 1047; issue 698 saw 41 of them before a
+    // page fault on an RX 9070 XT): the graphics queue goes behind the copies sent so far
+    // first. The copy queue only waits for mappings signalled before this, so neither waits
+    // for the other. `KN_TILES_AFTER_COPIES=0` leaves it out.
+    if should_tiles_wait_for_copies(geometry_any, !unmaps.is_empty(), !maps.is_empty(), tiles_after_copies()) {
+        host.tiles_behind_copies();
+    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -509,6 +523,26 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+const fn should_tiles_wait_for_copies(
+    geometry_any: bool,
+    has_unmaps: bool,
+    has_maps: bool,
+    enabled: bool,
+) -> bool {
+    geometry_any && (has_unmaps || has_maps) && enabled
+}
+
+fn parse_tiles_after_copies(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim() == "0")
+}
+
+/// Whether the pieces' mappings go behind the copy queue's writes ([`send`]): on unless
+/// `KN_TILES_AFTER_COPIES=0`.
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_tiles_after_copies(kn_core::env_var("KN_TILES_AFTER_COPIES").ok().as_deref()))
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -581,5 +615,33 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_after_copies_defaults_on_and_disables_only_on_trimmed_zero() {
+        assert!(parse_tiles_after_copies(None));
+        assert!(parse_tiles_after_copies(Some("")));
+        assert!(parse_tiles_after_copies(Some("1")));
+        assert!(parse_tiles_after_copies(Some("true")));
+        assert!(!parse_tiles_after_copies(Some("0")));
+        assert!(!parse_tiles_after_copies(Some(" 0\n")));
+    }
+
+    #[test]
+    fn tiles_wait_for_copies_only_when_geometry_has_pending_ops_and_flag_enabled() {
+        assert!(should_tiles_wait_for_copies(true, false, true, true));
+        assert!(should_tiles_wait_for_copies(true, true, false, true));
+        assert!(should_tiles_wait_for_copies(true, true, true, true));
+        // Dead geometry buffer with zero mapped chunks emits no ops, so no wait is queued.
+        assert!(!should_tiles_wait_for_copies(true, false, false, true));
+        // Non-geometry classes (RT structures / positions) are not written by the copy queue.
+        assert!(!should_tiles_wait_for_copies(false, true, true, true));
+        // `KN_TILES_AFTER_COPIES=0` disables the wait.
+        assert!(!should_tiles_wait_for_copies(true, true, true, false));
     }
 }

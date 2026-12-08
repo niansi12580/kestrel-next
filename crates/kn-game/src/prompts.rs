@@ -7,11 +7,12 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. Prompts do not follow rebinding; in dynamic mode
+//! [`hook`] switches between styles live as the active input device changes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use kn_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -28,15 +29,29 @@ pub mod hook;
 mod playstation;
 
 /// What the icon movie's button pictures become.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Style {
+    /// Stock Xbox button pictures (no redraw needed).
+    #[default]
+    Xbox = 0,
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
-    KeyCaps,
+    KeyCaps = 1,
     /// A PlayStation pad's symbols, in the title's own button frames.
-    PlayStation,
+    PlayStation = 2,
 }
 
 impl Style {
+    /// Converts a raw `u8` discriminant into a [`Style`], defaulting to [`Self::Xbox`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::KeyCaps,
+            2 => Self::PlayStation,
+            _ => Self::Xbox,
+        }
+    }
+
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
         not(any(windows, test)),
@@ -48,10 +63,41 @@ impl Style {
         glyph: &dyn Fn(char) -> Option<Glyph>,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
+            Self::Xbox => Ok(movie.to_vec()),
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
+}
+
+static ACTIVE_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
+static DYNAMIC: AtomicBool = AtomicBool::new(false);
+
+/// Configures the initial prompt [`Style`] and whether [`set_active_style`] may switch it live.
+pub fn configure_style(initial: Style, dynamic: bool) {
+    DYNAMIC.store(dynamic, Ordering::Release);
+    ACTIVE_STYLE.store(initial as u8, Ordering::Release);
+}
+
+/// Returns the currently active prompt [`Style`].
+#[must_use]
+pub fn active_style() -> Style {
+    Style::from_u8(ACTIVE_STYLE.load(Ordering::Acquire))
+}
+
+/// Switches the active prompt [`Style`] when dynamic switching is enabled.
+/// Returns `true` if the active style changed.
+pub fn set_active_style(style: Style) -> bool {
+    if !DYNAMIC.load(Ordering::Acquire) {
+        return false;
+    }
+    let next = style as u8;
+    let changed = ACTIVE_STYLE.swap(next, Ordering::AcqRel) != next;
+    if changed {
+        #[cfg(windows)]
+        tracing::info!(?style, "prompts: switched active button style");
+    }
+    changed
 }
 
 /// An offset from an image's base to an 8-byte pointer.
@@ -1234,5 +1280,18 @@ mod tests {
             ],
         };
         assert_eq!(sprite_shape_frames(&partial_overlap_sprite), None);
+    }
+
+    #[test]
+    fn style_discriminants_round_trip_and_xbox_redraw_preserves_original_bytes() {
+        use super::Style;
+        assert_eq!(Style::default(), Style::Xbox);
+        assert_eq!(Style::from_u8(0), Style::Xbox);
+        assert_eq!(Style::from_u8(1), Style::KeyCaps);
+        assert_eq!(Style::from_u8(2), Style::PlayStation);
+        assert_eq!(Style::from_u8(99), Style::Xbox);
+
+        let original = icon_movie(&known_icons());
+        assert_eq!(Style::Xbox.redraw(&original, &square), Ok(original));
     }
 }

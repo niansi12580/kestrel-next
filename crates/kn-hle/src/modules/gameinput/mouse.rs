@@ -17,6 +17,7 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
 };
+use crate::mousehook::{self, VehicleSeat};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
@@ -47,6 +48,9 @@ pub fn mnk_enabled() -> bool {
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static PROMPT_DX: AtomicI32 = AtomicI32::new(0);
+static PROMPT_DY: AtomicI32 = AtomicI32::new(0);
+static PROMPT_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
@@ -69,6 +73,52 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// Drains mouse button rising edges and raw motion deltas since the last poll for live UI prompt switching.
+pub(super) fn take_prompt_mouse() -> (bool, i32, i32) {
+    let cur = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    let prev = PROMPT_PREV_BUTTONS.swap(cur, Ordering::Relaxed);
+    let clicked = (cur & !prev) != 0;
+    let dx = PROMPT_DX.swap(0, Ordering::Relaxed);
+    let dy = PROMPT_DY.swap(0, Ordering::Relaxed);
+    (clicked, dx, dy)
+}
+
+#[derive(Default)]
+struct FlightBinds {
+    throttle_up: Vec<u8>,
+    throttle_down: Vec<u8>,
+    yaw_left: Vec<u8>,
+    yaw_right: Vec<u8>,
+    pitch_down: Vec<u8>,
+    pitch_up: Vec<u8>,
+    roll_left: Vec<u8>,
+    roll_right: Vec<u8>,
+    fire: Vec<u8>,
+    gear: Vec<u8>,
+}
+
+impl FlightBinds {
+    fn claims(&self, vk: u8) -> bool {
+        if vk == 0 {
+            return false;
+        }
+        [
+            &self.throttle_up,
+            &self.throttle_down,
+            &self.yaw_left,
+            &self.yaw_right,
+            &self.pitch_down,
+            &self.pitch_up,
+            &self.roll_left,
+            &self.roll_right,
+            &self.fire,
+            &self.gear,
+        ]
+        .into_iter()
+        .any(|list| list.iter().any(|&b| same_vk(b, vk)))
+    }
+}
+
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
@@ -78,6 +128,16 @@ struct Bindings {
     move_down: u8,
     move_left: u8,
     move_right: u8,
+    keyboard_driving: bool,
+    handbrake_vk: u8,
+    /// Held while driving: horn (presses LS). None by default.
+    horn_vks: Vec<u8>,
+    /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
+    radio_vks: Vec<u8>,
+    /// Held while driving: headlights (presses X). None by default.
+    headlights_vks: Vec<u8>,
+    /// Pilot-seat aircraft bindings (`flight_*`). None by default.
+    flight: FlightBinds,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -146,6 +206,8 @@ fn parse_vk(name: &str) -> Option<u8> {
         "NUM7" | "NUMPAD7" => Some(0x67),
         "NUM8" | "NUMPAD8" => Some(0x68),
         "NUM9" | "NUMPAD9" => Some(0x69),
+        "NUM+" | "NUMPLUS" | "NUMPAD_ADD" | "ADD" => Some(0x6B),
+        "NUM-" | "NUMMINUS" | "NUMPAD_SUBTRACT" | "SUBTRACT" => Some(0x6D),
         "MINUS" | "-" => Some(0xBD),
         "EQUALS" | "PLUS" | "=" => Some(0xBB),
         "COMMA" | "," => Some(0xBC),
@@ -358,6 +420,42 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         default
     };
 
+    let opt_keys = |names: &[&str]| -> Vec<u8> {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("unbound")
+                {
+                    return Vec::new();
+                }
+                let parsed: Vec<u8> = trimmed
+                    .split(',')
+                    .filter_map(|part| parse_vk(part.trim()))
+                    .filter(|&vk| vk != 0)
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        Vec::new()
+    };
+
+    let keyboard_driving = custom
+        .get("keyboard_driving")
+        .map(|v| {
+            let t = v.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or_else(|| {
+            kn_core::env_var("KN_KEYBOARD_DRIVING")
+                .map_or(true, |v| {
+                    let t = v.trim();
+                    !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+                })
+        });
+
     Bindings {
         buttons,
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
@@ -366,6 +464,23 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_down: single_key(&["movedown", "move_down"], b'S'),
         move_left: single_key(&["moveleft", "move_left"], b'A'),
         move_right: single_key(&["moveright", "move_right"], b'D'),
+        keyboard_driving,
+        handbrake_vk: single_key(&["handbrake"], 0x20),
+        horn_vks: opt_keys(&["horn"]),
+        radio_vks: opt_keys(&["radio_wheel", "radio"]),
+        headlights_vks: opt_keys(&["headlights"]),
+        flight: FlightBinds {
+            throttle_up: opt_keys(&["flight_throttle_up"]),
+            throttle_down: opt_keys(&["flight_throttle_down"]),
+            yaw_left: opt_keys(&["flight_yaw_left"]),
+            yaw_right: opt_keys(&["flight_yaw_right"]),
+            pitch_down: opt_keys(&["flight_pitch_down"]),
+            pitch_up: opt_keys(&["flight_pitch_up"]),
+            roll_left: opt_keys(&["flight_roll_left"]),
+            roll_right: opt_keys(&["flight_roll_right"]),
+            fire: opt_keys(&["flight_fire"]),
+            gear: opt_keys(&["flight_gear"]),
+        },
     }
 }
 
@@ -591,6 +706,8 @@ pub fn handle_window_message(
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
+                        PROMPT_DX.fetch_add(m.lLastX, Ordering::Relaxed);
+                        PROMPT_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                     }
                 }
             }
@@ -680,19 +797,85 @@ fn is_shift_vk(vk: u8) -> bool {
     matches!(vk, 0x10 | 0xA0 | 0xA1)
 }
 
-fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, moving: bool) -> u32 {
+fn same_vk(a: u8, b: u8) -> bool {
+    a != 0
+        && (a == b
+            || matches!(
+                (a, b),
+                (0x10, 0xA0 | 0xA1)
+                    | (0xA0 | 0xA1, 0x10)
+                    | (0x11, 0xA2 | 0xA3)
+                    | (0xA2 | 0xA3, 0x11)
+                    | (0x12, 0xA4 | 0xA5)
+                    | (0xA4 | 0xA5, 0x12)
+            ))
+}
+
+fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
+    vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
+}
+
+fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
+    let len_sq = x * x + y * y;
+    if len_sq > 1.0 {
+        let inv = len_sq.sqrt().recip();
+        (x * inv, y * inv)
+    } else {
+        (x, y)
+    }
+}
+
+fn eval_buttons(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    flying: bool,
+    moving: bool,
+) -> u32 {
+    let driving_active = driving && cfg.keyboard_driving;
+    let driving_claimed = |vk: u8| -> bool {
+        driving_active
+            && (cfg.horn_vks.iter().any(|&v| same_vk(v, vk))
+                || cfg.radio_vks.iter().any(|&v| same_vk(v, vk))
+                || cfg.headlights_vks.iter().any(|&v| same_vk(v, vk))
+                || (cfg.handbrake_vk != 0 && same_vk(cfg.handbrake_vk, vk)))
+    };
+    let flight_claimed = |vk: u8| -> bool { flying && cfg.flight.claims(vk) };
+
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            bound_vk_held(keys, mb, vk) && !(bit == LEFT_STICK && is_shift_vk(vk) && !moving)
+            bound_vk_held(keys, mb, vk)
+                && !driving_claimed(vk)
+                && !flight_claimed(vk)
+                && !(driving_active && bit == LEFT_STICK && is_shift_vk(vk))
+                && !(!driving_active && bit == LEFT_STICK && is_shift_vk(vk) && !moving)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
+
+    if driving_active {
+        if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
+            buttons |= LEFT_STICK;
+        }
+        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+            buttons |= LEFT;
+        }
+        if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
+            buttons |= X;
+        }
+        if bound_vk_held(keys, mb, cfg.handbrake_vk) {
+            buttons |= A;
+        }
+    }
 
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(b, _)| b == vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
+            || driving_claimed(vk)
+            || flight_claimed(vk)
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -706,38 +889,138 @@ fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, moving: bool) -> u32
     buttons
 }
 
+/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
+/// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
+/// the landing gear). Move keys that are not flight keys still move the left
+/// stick; LMB / RMB stay RT / LT unless claimed by a flight binding.
+#[allow(clippy::too_many_arguments)]
+fn apply_flight_overrides(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+    left_x: &mut f32,
+    left_y: &mut f32,
+) {
+    let f = &cfg.flight;
+    if any_bound_vk_held(keys, mb, &f.throttle_up) {
+        *right_trigger = 1.0;
+    }
+    if any_bound_vk_held(keys, mb, &f.throttle_down) {
+        *left_trigger = 1.0;
+    }
+    if any_bound_vk_held(keys, mb, &f.yaw_left) {
+        *buttons |= X;
+    }
+    if any_bound_vk_held(keys, mb, &f.yaw_right) {
+        *buttons |= B;
+    }
+    if any_bound_vk_held(keys, mb, &f.fire) {
+        *buttons |= RIGHT_SHOULDER;
+    }
+    if any_bound_vk_held(keys, mb, &f.gear) {
+        *buttons |= LEFT_STICK;
+    }
+    let axis = |pos: &[u8], neg: &[u8]| -> Option<f32> {
+        let p = any_bound_vk_held(keys, mb, pos);
+        let n = any_bound_vk_held(keys, mb, neg);
+        (p || n).then(|| f32::from(u8::from(p)) - f32::from(u8::from(n)))
+    };
+    if let Some(roll) = axis(&f.roll_right, &f.roll_left) {
+        *left_x = roll;
+    }
+    if let Some(pitch) = axis(&f.pitch_down, &f.pitch_up) {
+        *left_y = pitch;
+    }
+    (*left_x, *left_y) = normalize_unit_circle(*left_x, *left_y);
+}
+
+/// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
+/// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
+/// mouse button frees the hard mouse button; in the pilot's seat, any key or
+/// mouse button claimed by `flight` (e.g. `flight_fire = Mouse1`) is suppressed
+/// here so it does not bleed into throttle/brake.
+fn trigger_for_seat(
+    keys: &[KeyState],
+    mb: u32,
+    vk: u8,
+    hard_bit: u32,
+    hard_vk: u8,
+    flying: bool,
+    flight: &FlightBinds,
+) -> f32 {
+    if !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
+        1.0
+    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
+/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
+/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
+/// do not spin the camera.
+fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
+    let axis = |vk: u8| -> f32 {
+        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+}
+
+#[cfg(test)]
 fn move_and_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f32) {
+    move_and_buttons_for_seat(cfg, keys, mb, false, false)
+}
+
+fn move_and_buttons_for_seat(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    flying: bool,
+) -> (u32, f32, f32) {
     let on = |vk: u8| -> f32 {
-        if vk != 0 && key_held(keys, vk) {
+        if vk != 0 && !(flying && cfg.flight.claims(vk)) && key_held(keys, vk) {
             1.0
         } else {
             0.0
         }
     };
     let left_x = on(cfg.move_right) - on(cfg.move_left);
-    let left_y = on(cfg.move_up) - on(cfg.move_down);
+    let left_y = if driving && cfg.keyboard_driving {
+        0.0
+    } else {
+        on(cfg.move_up) - on(cfg.move_down)
+    };
     let moving = left_x != 0.0 || left_y != 0.0;
-    let buttons = eval_buttons(cfg, keys, mb, moving);
+    let buttons = eval_buttons(cfg, keys, mb, driving, flying, moving);
     (buttons, left_x, left_y)
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `KN_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if vk != 0 && key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
+    let seat = mousehook::vehicle_seat();
+    let driving = seat == VehicleSeat::Driver;
+    let flying = seat != VehicleSeat::None
+        && seat != VehicleSeat::Driver
+        && seat != VehicleSeat::Passenger;
 
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
-    let (mut buttons, left_x, left_y) = move_and_buttons(cfg, keys, mb);
+    let (mut buttons, mut left_x, mut left_y) =
+        move_and_buttons_for_seat(cfg, keys, mb, driving, flying);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -746,17 +1029,34 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
-            1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
-            1.0
-        } else {
-            0.0
+    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
+    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
+    // is not itself bound to a mouse button and, in the pilot's seat, while no
+    // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
+    let mut left_trigger =
+        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+    let mut right_trigger =
+        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+
+    if driving && cfg.keyboard_driving {
+        if cfg.move_up != 0 && key_held(keys, cfg.move_up) {
+            right_trigger = 1.0;
         }
-    };
-    let left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+        if cfg.move_down != 0 && key_held(keys, cfg.move_down) {
+            left_trigger = 1.0;
+        }
+    } else if flying {
+        apply_flight_overrides(
+            cfg,
+            keys,
+            mb,
+            &mut buttons,
+            &mut left_trigger,
+            &mut right_trigger,
+            &mut left_x,
+            &mut left_y,
+        );
+    }
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -768,12 +1068,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         // Leave stick neutral
     }
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) if mouse isn't moving
-    if rx == 0.0 {
-        rx = on(b'L') - on(b'J');
-    }
-    if ry == 0.0 {
-        ry = on(b'I') - on(b'K');
+    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
+    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    if rx == 0.0 && ry == 0.0 {
+        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
     }
 
     PadState {
@@ -832,9 +1130,9 @@ mod tests {
 
     #[test]
     fn melee_adds_a_key_for_x_beside_action_and_jump_maps_to_a() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false);
-        let key_x = |b: &Bindings| eval_buttons(b, &[ks(b'X')], 0, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        let key_x = |b: &Bindings| eval_buttons(b, &[ks(b'X')], 0, false, false, false);
         // `jump = SPACE` maps to A, while `action = X` and `melee = Mouse4` map to X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -874,6 +1172,93 @@ mod tests {
         assert_eq!(move_and_buttons(&b, &[ks(0x20)], 0), (A, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(0x0D)], 0), (A, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(b'X')], 0), (X, 0.0, 0.0));
+    }
+
+    #[test]
+    fn vehicle_driving_maps_horn_radio_and_headlights_to_xbox_x() {
+        let mut b = build_bindings(&parse_ini_text("horn = G\nradio_wheel = Q\n"));
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
+        // On foot Q is cover (RB); driving, Q is replaced by radio_wheel (D-pad Left).
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+
+        b.headlights_vks = vec![b'H'];
+        // On foot H does nothing; driving, H is headlights (X).
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        // Space handbrake is A while driving.
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
+    }
+
+    #[test]
+    fn flight_claimed_mouse_trigger_and_ijkl_do_not_bleed_into_throttle_or_camera() {
+        let map = parse_ini_text(
+            "rt = X\n\
+             flight_throttle_up = W\n\
+             flight_pitch_down = I\n\
+             flight_pitch_up = K\n\
+             flight_roll_left = A, J\n\
+             flight_roll_right = D, L\n\
+             flight_yaw_left = X\n\
+             flight_fire = SPACE, MOUSE1\n",
+        );
+        let cfg = build_bindings(&map);
+
+        // On foot: LMB still drives RT via the hard fallback, and shoot_key (X) drives RT.
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight),
+            1.0
+        );
+        assert_eq!(
+            trigger_for_seat(
+                &[ks(b'X')],
+                0,
+                cfg.right_trigger_vk,
+                MB_LEFT,
+                0x01,
+                false,
+                &cfg.flight
+            ),
+            1.0
+        );
+
+        // Flying: LMB claimed by flight_fire and X claimed by flight_yaw_left do not bleed into RT,
+        // while unclaimed RMB still drives LT.
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight),
+            0.0
+        );
+        assert_eq!(
+            trigger_for_seat(
+                &[ks(b'X')],
+                0,
+                cfg.right_trigger_vk,
+                MB_LEFT,
+                0x01,
+                true,
+                &cfg.flight
+            ),
+            0.0
+        );
+        assert_eq!(
+            trigger_for_seat(
+                &[],
+                MB_RIGHT,
+                cfg.left_trigger_vk,
+                MB_RIGHT,
+                0x02,
+                true,
+                &cfg.flight
+            ),
+            1.0
+        );
+
+        // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
     }
 
     #[cfg(windows)]

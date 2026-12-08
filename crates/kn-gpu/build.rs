@@ -10,6 +10,7 @@ mod src_hash;
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=d3d12ma/seh_guard.c");
     println!("cargo:rerun-if-changed=src/shader_cache.rs");
     println!("cargo:rerun-if-changed=../kn-shader/src_hash.rs");
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -37,4 +38,8 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("kn_d3d12ma");
+    cc::Build::new()
+        .file("d3d12ma/seh_guard.c")
+        .warnings(false)
+        .compile("kn_seh_guard");
 }

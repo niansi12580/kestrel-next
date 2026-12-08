@@ -74,6 +74,34 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// An owned COM reference to a [`Fence`], keeping it alive while a queue holds
+/// a wait or signal (or a deferred late signal) against it even if the title
+/// releases its own reference first.
+#[derive(Debug)]
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    /// Retains an additional COM reference to `this` (a live [`Fence`]).
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = kn_tracy::zone_fine!("fence: completed value");
@@ -338,5 +366,24 @@ mod tests {
             CloseHandle(ev_already);
             CloseHandle(ev_later);
         }
+    }
+
+    #[test]
+    fn fence_ref_keeps_fence_alive_after_caller_releases_initial_reference() {
+        let mut raw: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 11, 0, &FENCE_IIDS[0], &mut raw), S_OK);
+        assert!(!raw.is_null());
+
+        let retained = FenceRef::retain(raw);
+        assert_eq!(retained.as_this(), raw);
+        assert_eq!(retained.addr(), raw as usize);
+
+        // Caller drops its own COM reference; `FenceRef` still owns 1 reference.
+        assert_eq!(release(raw), 1);
+        assert_eq!(value(retained.as_this()), 11);
+        set(retained.as_this(), 29);
+        assert_eq!(value(retained.as_this()), 29);
+
+        drop(retained);
     }
 }

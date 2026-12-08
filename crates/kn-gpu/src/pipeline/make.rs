@@ -140,6 +140,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -529,7 +530,7 @@ fn advance_bg_freeze(
 /// Called once per presented frame with that frame's draw count.
 pub(crate) fn note_frame_draws(frame_draws: u64) {
     let enabled = bg_pso_freeze_enabled();
-    let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+    let released = DRAWN_RELEASED.load(Ordering::Acquire);
     let was_frozen = BG_PSO_FROZEN.load(Ordering::Relaxed);
     let streak = BG_PSO_STREAK.load(Ordering::Relaxed) as u32;
     let (now_frozen, next_streak) =
@@ -564,20 +565,14 @@ static WORKER_THREADS: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
 /// priority again before its next pipeline.
 static WORKER_RAISED: [AtomicBool; 32] = [const { AtomicBool::new(false) }; 32];
 
+/// Whether each worker is currently compiling a speculative background
+/// (`of_rest`) pipeline at `THREAD_PRIORITY_LOWEST` after `DRAWN_RELEASED`.
+static WORKER_LOW: [AtomicBool; 32] = [const { AtomicBool::new(false) }; 32];
+
 /// Workers raised for a title thread that waited ([`raise_maker`]).
 static RAISED: AtomicU64 = AtomicU64::new(0);
 
-/// A draw or dispatch asks for `p`, not made yet: a worker that makes it at
-/// the lowest priority (one of the rest after a `drawn` hold, taken before
-/// anything asked) is raised to normal, the title thread's own, so the
-/// wait is not left to the time the title's threads leave over. What is
-/// asked for is never taken at the lowest priority ([`workers`]); this is
-/// for what was taken before the ask. The worker may have gone on to its
-/// next pipeline meanwhile, which then has the raise; it sets its own
-/// priority again before the one after ([`WORKER_RAISED`]).
-fn raise_maker(p: &Pending) {
-    let maker = p.maker.load(Ordering::Relaxed);
-    let Some(i) = maker.checked_sub(1) else { return };
+fn raise_worker(i: usize) {
     let Some(handle) = WORKER_THREADS.get(i).map(|h| h.load(Ordering::Relaxed)).filter(|&h| h != 0) else {
         return;
     };
@@ -589,14 +584,38 @@ fn raise_maker(p: &Pending) {
     // Marked after the raise: a worker that looked at its mark just before
     // keeps the raise for one pipeline more, never for good.
     if let Some(raised) = WORKER_RAISED.get(i) {
-        raised.store(true, Ordering::Relaxed);
+        raised.store(true, Ordering::Release);
     }
     if RAISED.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::debug!(
             worker = i,
-            "pipelines: a draw or dispatch asked for one a background worker was making, the worker raised \
-             (the first)"
+            "pipelines: a draw or dispatch asked for one while background workers were at lowest priority, \
+             worker raised (the first)"
         );
+    }
+}
+
+/// A draw or dispatch asks for `p`, not made yet: a worker that makes it at
+/// the lowest priority (one of the rest after a `drawn` hold, taken before
+/// anything asked) is raised to normal, the title thread's own, so the
+/// wait is not left to the time the title's threads leave over. When all
+/// active workers are busy and `p` is waiting in `REQUESTED`, any background
+/// worker currently running an `of_rest` job at `THREAD_PRIORITY_LOWEST` is
+/// also raised so it finishes promptly and drains `REQUESTED`.
+fn raise_maker(p: &Pending) {
+    if let Some(i) = p.maker.load(Ordering::Acquire).checked_sub(1) {
+        raise_worker(i);
+        return;
+    }
+    if DRAWN_RELEASED.load(Ordering::Acquire)
+        && p.queue_state.load(Ordering::Acquire) == REQUESTED
+        && BUSY.load(Ordering::Relaxed) >= WORKERS.load(Ordering::Relaxed)
+    {
+        for i in 0..WORKER_LOW.len() {
+            if WORKER_LOW[i].load(Ordering::Acquire) && !WORKER_RAISED[i].load(Ordering::Acquire) {
+                raise_worker(i);
+            }
+        }
     }
 }
 
@@ -666,21 +685,71 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         raise_maker(p);
-        if !p.lasting()
-            && !holding_input()
-            && let Some(budget) = pipeline_wait_budget()
-        {
-            wait_budgeted(p, frame, budget);
-        } else if waits_for_all() {
-            wait_for(p, frame);
+        let released = DRAWN_RELEASED.load(Ordering::Acquire);
+        let computes = p.computes();
+        let lasting = p.lasting();
+        let budget = if released && !computes && !lasting {
+            pipeline_wait_budget()
         } else {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+            None
+        };
+        let waits_all = budget.is_none() && waits_for_all();
+        match select_wait_policy(released, computes, lasting, budget, waits_all) {
+            WaitPolicy::Budgeted(budget) => wait_budgeted(p, frame, budget),
+            WaitPolicy::UntilMade => wait_for(p, frame),
+            WaitPolicy::FrameBudget => {
+                wait(p, frame);
+                if p.made.get().is_none() && lasting && p.asked.load(Ordering::Relaxed) == frame {
+                    wait_lasting(p, frame);
+                }
             }
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// How [`ready`] waits for a pipeline that is not made yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitPolicy {
+    /// Non-blocking shared per-frame timed wait (`KN_PIPELINE_WAIT_MS`,
+    /// default 8 ms) on worker completion; never compiles on the title thread.
+    Budgeted(Duration),
+    /// Synchronous wait until made (`wait_for`), feeding the title's watchdog.
+    UntilMade,
+    /// Bounded `WAIT_BUDGET` wait (+ `wait_lasting` for lasting draws /
+    /// dispatches) when the watchdog heartbeat is unknown (`HEARTBEAT == 0`).
+    FrameBudget,
+}
+
+/// Selects the wait policy for an unmade pipeline:
+/// - While `!drawn_released` (startup/menu hold), or for `computes` dispatches
+///   and `lasting` graphics draws, wait via `waits_for_all` (`UntilMade`,
+///   feeding the watchdog) so persistent render state is never corrupted.
+/// - Once `drawn_released` is true (active gameplay) and `wait_budget` is
+///   `Some(budget)` (default 8 ms), non-lasting graphics draws use
+///   `Budgeted(budget)` so warm `.blob` loads (~0.8 ms) complete on frame 1
+///   while cold driver compiles (~550 ms) finish asynchronously on background
+///   workers without stalling gameplay.
+/// - Setting `KN_PIPELINE_WAIT_MS=0` or `off` (`wait_budget == None`) waits
+///   synchronously for every draw.
+fn select_wait_policy(
+    drawn_released: bool,
+    computes: bool,
+    lasting: bool,
+    wait_budget: Option<Duration>,
+    waits_for_all: bool,
+) -> WaitPolicy {
+    if drawn_released
+        && !computes
+        && !lasting
+        && let Some(budget) = wait_budget
+    {
+        WaitPolicy::Budgeted(budget)
+    } else if waits_for_all {
+        WaitPolicy::UntilMade
+    } else {
+        WaitPolicy::FrameBudget
+    }
 }
 
 /// Default shared per-frame wait budget in active gameplay for non-lasting
@@ -750,7 +819,7 @@ fn waits_for_all() -> bool {
         let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
-            "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
+            "pipelines: startup hold, compute dispatches, and lasting draws wait until made (where the title's \
              watchdog is fed)"
         );
         on
@@ -1032,7 +1101,7 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 /// by its watchdog (a title thread that waits for one of the rest feeds it,
 /// [`IN_WAIT`]).
 fn queue_feeds() -> bool {
-    if DRAWN_RELEASED.load(Ordering::Relaxed) {
+    if DRAWN_RELEASED.load(Ordering::Acquire) {
         FIRST_WAITING.load(Ordering::Relaxed) != 0
     } else {
         WAITING.load(Ordering::Relaxed) != 0
@@ -1510,7 +1579,7 @@ fn progress() {
                             // Under the queue's lock, then every worker
                             // looks at its role again ([`next`]).
                             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            DRAWN_RELEASED.store(true, Ordering::Relaxed);
+                            DRAWN_RELEASED.store(true, Ordering::Release);
                             AVAILABLE.notify_all();
                         }
                         background = Some((Instant::now(), FINISHED.load(Ordering::Relaxed)));
@@ -1775,7 +1844,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         // After a `drawn` hold not every worker makes everything ([`role`]):
         // one woken that may not take this would leave it waiting.
-        if DRAWN_RELEASED.load(Ordering::Relaxed) {
+        if DRAWN_RELEASED.load(Ordering::Acquire) || priority == REQUESTED {
             AVAILABLE.notify_all();
         } else {
             AVAILABLE.notify_one();
@@ -1788,7 +1857,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+        let released = DRAWN_RELEASED.load(Ordering::Acquire);
         let role = role(index, workers, background_workers(), released);
         if role == Role::Leave {
             return None;
@@ -1817,7 +1886,8 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let env_val = kn_core::env_var("KN_PRELOAD_THREADS")
+    let env_val = kn_core::env_var("KN_PIPELINE_WORKERS")
+        .or_else(|_| kn_core::env_var("KN_PRELOAD_THREADS"))
         .or_else(|_| kn_core::env_var("KN_PRELOAD_CPU"))
         .ok();
     let default_workers = if crate::host::low_ram_host() {
@@ -1879,14 +1949,14 @@ fn workers() -> bool {
                             tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                             return;
                         };
-                        let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let released = DRAWN_RELEASED.load(Ordering::Acquire);
                         if released && !bg_pinned {
                             bg_pinned = true;
                             crate::host::background_thread();
                         }
                         let low = of_rest && released;
-                        let fg_boost = !of_rest && released && (i == 0 || BG_PSO_FROZEN.load(Ordering::Relaxed));
-                        if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
+                        let fg_boost = !of_rest && released;
+                        if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::AcqRel)) {
                             current_prio = None;
                         }
                         let wanted_prio = if fg_boost {
@@ -1904,13 +1974,21 @@ fn workers() -> bool {
                             }
                         }
                         if low {
-                            p.maker.store(i + 1, Ordering::Relaxed);
+                            if let Some(slot) = WORKER_LOW.get(i) {
+                                slot.store(true, Ordering::Release);
+                            }
+                            p.maker.store(i + 1, Ordering::Release);
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
-                        p.maker.store(0, Ordering::Relaxed);
+                        p.maker.store(0, Ordering::Release);
+                        if low
+                            && let Some(slot) = WORKER_LOW.get(i)
+                        {
+                            slot.store(false, Ordering::Release);
+                        }
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2334,5 +2412,109 @@ mod tests {
         assert_eq!((f, s), (true, 2));
         let (f, s) = advance_bg_freeze(f, s, true, true, 16);
         assert_eq!((f, s), (false, 0));
+    }
+
+    #[test]
+    fn wait_policy_waits_for_all_during_startup_hold_and_for_compute_or_lasting_draws() {
+        let budget = Some(Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS));
+
+        // Before DRAWN_RELEASED (startup/menu hold), even non-lasting graphics
+        // draws wait until made so initial scene/cache setup is never dropped.
+        assert_eq!(
+            select_wait_policy(false, false, false, budget, true),
+            WaitPolicy::UntilMade
+        );
+        assert_eq!(
+            select_wait_policy(false, false, false, budget, false),
+            WaitPolicy::FrameBudget
+        );
+
+        // Compute dispatches and lasting graphics draws (bake/persistent state)
+        // always wait until made even after DRAWN_RELEASED has fired.
+        assert_eq!(
+            select_wait_policy(true, true, true, budget, true),
+            WaitPolicy::UntilMade
+        );
+        assert_eq!(
+            select_wait_policy(true, false, true, budget, true),
+            WaitPolicy::UntilMade
+        );
+        assert_eq!(
+            select_wait_policy(true, true, true, budget, false),
+            WaitPolicy::FrameBudget
+        );
+        assert_eq!(
+            select_wait_policy(true, false, true, budget, false),
+            WaitPolicy::FrameBudget
+        );
+    }
+
+    #[test]
+    fn wait_policy_uses_8ms_budget_for_in_play_non_lasting_graphics_and_honors_zero_override() {
+        let budget = Some(Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS));
+
+        // Once DRAWN_RELEASED is true, non-lasting graphics draws use the 8 ms
+        // timed wait even when `waits_for_all` (`HEARTBEAT != 0`) is enabled.
+        assert_eq!(
+            select_wait_policy(true, false, false, budget, true),
+            WaitPolicy::Budgeted(Duration::from_millis(8))
+        );
+        assert_eq!(
+            select_wait_policy(true, false, false, budget, false),
+            WaitPolicy::Budgeted(Duration::from_millis(8))
+        );
+
+        // Setting KN_PIPELINE_WAIT_MS=0 or off (`wait_budget == None`) waits
+        // synchronously for every draw.
+        assert_eq!(
+            select_wait_policy(true, false, false, None, true),
+            WaitPolicy::UntilMade
+        );
+        assert_eq!(
+            select_wait_policy(true, false, false, None, false),
+            WaitPolicy::FrameBudget
+        );
+    }
+
+    #[test]
+    fn budgeted_wait_wakes_immediately_for_warm_blob_and_caps_multi_pso_cold_frame_stall() {
+        let budget = Duration::from_millis(DEFAULT_PLAY_WAIT_BUDGET_MS);
+
+        // Warm `.blob` load (~1 ms) finishes within the 8 ms budget on frame 1.
+        let warm = pending("vertex", "warm_blob");
+        let warm_worker = warm.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            let _ = warm_worker.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        });
+        let warm_spent = Mutex::new((u64::MAX, Duration::ZERO));
+        run_with_frame_budget(&warm_spent, budget, 42, |left| until_made(&warm, left));
+        handle.join().expect("warm worker join");
+        assert!(warm.made.get().is_some());
+
+        // Four cold non-lasting graphics PSOs in one gameplay frame share a
+        // single 8 ms frame budget instead of stalling for 4 x 550 ms = 2.2 s.
+        let cold = [
+            pending("vertex", "cold_0"),
+            pending("vertex", "cold_1"),
+            pending("vertex", "cold_2"),
+            pending("vertex", "cold_3"),
+        ];
+        let cold_spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let started = Instant::now();
+        for p in &cold {
+            run_with_frame_budget(&cold_spent, budget, 99, |left| until_made(p, left));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "4 cold PSOs in one frame must cap to shared 8 ms budget, took {elapsed:?}"
+        );
+        let recorded = cold_spent.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(recorded.0, 99);
+        assert_eq!(recorded.1, budget);
     }
 }
