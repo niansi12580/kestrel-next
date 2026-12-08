@@ -61,9 +61,21 @@ const LEGACY_RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
+const LOW_RAM_QUEUE_BYTES: u64 = 64 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+const LOW_RAM_SCRATCH_RETAIN_CAP: usize = 1 << 20;
+
+#[inline]
+fn active_queue_bytes() -> u64 {
+    if kn_gpu::low_ram_host() { LOW_RAM_QUEUE_BYTES } else { QUEUE_BYTES }
+}
+
+#[inline]
+fn active_scratch_retain_cap() -> usize {
+    if kn_gpu::low_ram_host() { LOW_RAM_SCRATCH_RETAIN_CAP } else { SCRATCH_RETAIN_CAP }
+}
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
@@ -190,6 +202,7 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            crate::modules::placement::background_thread();
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
@@ -260,17 +273,23 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
-    let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    let open = |name: &str, random_access: bool| {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
             .write(true)
             .create(true)
             .truncate(false)
             // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
+            .share_mode(FILE_SHARE_READ);
+        if random_access {
+            // Prevents Windows Cache Manager sequential read-ahead on random-offset
+            // 1-24 GB BCPack cache hits from evicting active title UMA pages on <=16 GB RAM PCs.
+            opts.custom_flags(FILE_FLAG_RANDOM_ACCESS);
+        }
+        opts.open(dir.join(name))
     };
-    let (data, index) = (open("data.bin")?, open("index.bin")?);
+    let (data, index) = (open("data.bin", true)?, open("index.bin", false)?);
     let id = identity();
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
@@ -589,11 +608,13 @@ impl Reader {
     }
 
     fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
         let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
         if !matches {
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
@@ -602,7 +623,7 @@ impl Reader {
     }
 
     fn return_scratch(&mut self, buf: Vec<u8>) {
-        if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > self.scratch.capacity() {
+        if buf.capacity() <= active_scratch_retain_cap() && buf.capacity() > self.scratch.capacity() {
             self.scratch = buf;
         }
     }
@@ -629,7 +650,7 @@ impl Stored {
 impl Drop for Stored {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.record);
-        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+        if buf.capacity() <= active_scratch_retain_cap() && !buf.is_empty() {
             let _ = READER.try_with(|cell| {
                 if let Ok(mut reader) = cell.try_borrow_mut() {
                     reader.return_scratch(buf);
@@ -740,7 +761,7 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        if PENDING.fetch_add(n, Relaxed) + n > active_queue_bytes() {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;

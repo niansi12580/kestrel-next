@@ -171,6 +171,36 @@ impl Staging {
             a.sent_in = a.sent_in.max(number);
         }
     }
+
+    /// Steady-state idle arena cap: `2` (`32 MiB`) on `<= 20 GiB` low-RAM hosts,
+    /// `4` (`64 MiB`) on higher-RAM hosts.
+    pub(crate) fn default_keep_arenas() -> usize {
+        if crate::host::low_ram_host() { 2 } else { 4 }
+    }
+
+    /// Pops excess idle tail arenas (`arenas.len() > keep_cap`) that are not
+    /// `current`, have `waiting == 0`, and whose last GPU submission (`sent_in`)
+    /// finished at least `IDLE_SUBMISSIONS` ago. Popping strictly from the tail
+    /// preserves every live `arena: Some(i)` index in `0..len`. Drop the
+    /// returned resources after releasing the caller's lock.
+    pub(crate) fn trim_idle(&mut self, finished: u64, keep_cap: usize) -> Vec<ID3D12Resource> {
+        const IDLE_SUBMISSIONS: u64 = 120;
+        let mut trimmed = Vec::new();
+        while self.arenas.len() > keep_cap {
+            let last_idx = self.arenas.len() - 1;
+            if self.current == Some(last_idx) {
+                break;
+            }
+            let a = &self.arenas[last_idx];
+            if a.waiting != 0 || finished < a.sent_in.saturating_add(IDLE_SUBMISSIONS) {
+                break;
+            }
+            if let Some(removed) = self.arenas.pop() {
+                trimmed.push(removed.buffer);
+            }
+        }
+        trimmed
+    }
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of

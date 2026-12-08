@@ -1605,16 +1605,24 @@ pub(crate) fn queued() -> bool {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let finished = crate::host::finished();
+    let keep = crate::staging::Staging::default_keep_arenas();
+    let (queued, buffer, trimmed) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let trimmed = feed.staging.trim_idle(finished, keep);
+        let Some(heap) = feed.heap.as_ref() else {
+            drop(feed);
+            drop(trimmed);
+            return None;
+        };
+        (queued, heap.shadow.buffer.clone(), trimmed)
     };
+    drop(trimmed);
     if queued.is_empty() {
         return None;
     }
@@ -1629,16 +1637,24 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let finished = crate::host::finished();
+    let keep = crate::staging::Staging::default_keep_arenas();
+    let (queued, buffer, trimmed) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let trimmed = feed.staging.trim_idle(finished, keep);
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            drop(trimmed);
+            return;
+        };
+        (queued, heap.shadow.buffer.clone(), trimmed)
     };
+    drop(trimmed);
     if queued.is_empty() {
         return;
     }

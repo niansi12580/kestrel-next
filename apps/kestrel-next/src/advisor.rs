@@ -25,20 +25,29 @@ pub fn check() {
         }
     }
 
-    // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
-    if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", kn_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+    // 2. SMBIOS Type 17 RAM speed vs rated speed + single-channel DIMM topology check
+    if let Some(smbios) = read_raw_smbios_table() {
+        let (populated, total_slots) = parse_smbios_populated_dimms(&smbios);
+        if populated == 1 && total_slots >= 2 {
+            tracing::info!(
+                populated_dimms = populated,
+                total_dimm_slots = total_slots,
+                "memory topology: single-channel (1/{total_slots} DIMM slots populated); single-channel cache & prefetch optimizations active"
+            );
+        }
+        if let Some((configured, rated)) = parse_smbios_ram_below_rated(&smbios) {
+            eprintln!("{}", kn_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        }
     }
 }
 
 #[cfg(not(windows))]
 pub fn check() {}
 
-/// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
-/// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
-/// meaningfully below its rated speed (e.g., 2133 vs 3200 MT/s).
+/// Reads raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header) via
+/// `GetSystemFirmwareTable('RSMB', 0)`.
 #[cfg(windows)]
-fn check_ram_below_rated() -> Option<(u16, u16)> {
+fn read_raw_smbios_table() -> Option<Vec<u8>> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
         fn GetSystemFirmwareTable(
@@ -57,8 +66,45 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
     if got < 16 || got > size {
         return None;
     }
-    // RawSMBIOSData header is 8 bytes; table data starts at offset 8.
-    parse_smbios_ram_below_rated(&buf[8..got as usize])
+    Some(buf[8..got as usize].to_vec())
+}
+
+/// Counts `(populated_dimms, total_dimm_slots)` across SMBIOS Type 17 entries.
+fn parse_smbios_populated_dimms(data: &[u8]) -> (usize, usize) {
+    let mut i = 0usize;
+    let mut populated = 0usize;
+    let mut total = 0usize;
+    while i + 4 <= data.len() {
+        let kind = data[i];
+        let len = data[i + 1] as usize;
+        if len < 4 || i + len > data.len() {
+            break;
+        }
+        if kind == 17 && len >= 0x10 {
+            let mem_size = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
+            if mem_size != 0xFFFF {
+                total += 1;
+                if mem_size != 0 {
+                    populated += 1;
+                }
+            }
+        }
+        let mut j = i + len;
+        let mut terminated = false;
+        while j + 1 < data.len() {
+            if data[j] == 0 && data[j + 1] == 0 {
+                j += 2;
+                terminated = true;
+                break;
+            }
+            j += 1;
+        }
+        if !terminated {
+            break;
+        }
+        i = j;
+    }
+    (populated, total)
 }
 
 /// Parses raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header)
@@ -114,7 +160,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{parse_smbios_populated_dimms, parse_smbios_ram_below_rated};
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -173,5 +219,18 @@ mod tests {
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+    }
+
+    #[test]
+    fn counts_single_channel_and_dual_channel_populated_dimm_slots() {
+        let mut single = Vec::new();
+        single.extend_from_slice(&type17(0, 0, 0, b"DIMM_A1\0"));
+        single.extend_from_slice(&type17(16384, 6000, 4800, b"DIMM_A2\0"));
+        single.extend_from_slice(&type17(0, 0, 0, b"DIMM_B1\0"));
+        single.extend_from_slice(&type17(0, 0, 0, b"DIMM_B2\0"));
+        assert_eq!(parse_smbios_populated_dimms(&single), (1, 4));
+
+        single.extend_from_slice(&type17(16384, 6000, 4800, b"DIMM_B2_ALT\0"));
+        assert_eq!(parse_smbios_populated_dimms(&single), (2, 5));
     }
 }

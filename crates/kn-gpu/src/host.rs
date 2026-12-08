@@ -2138,9 +2138,20 @@ pub fn on_every_report(report: fn()) {
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
+/// What each of the layer's background worker threads (pipeline compilation
+/// after the startup hold, DirectStorage store/decompression, background audio)
+/// calls to isolate itself onto background cores / CCD1 when available.
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Sets what each of the layer's background worker threads calls to isolate
+/// itself away from the title/frame CCD or physical-core partition.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -2152,6 +2163,99 @@ pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+}
+
+/// Binds the calling background worker thread to the host's background core /
+/// secondary CCD mask if `kn-hle` configured one.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
+        start();
+    }
+}
+
+/// Physical RAM ceiling (`20 GiB`) at or below which low-RAM / single-DIMM
+/// protections activate automatically (`16 GB` systems report `~15.1–15.9 GiB`).
+const LOW_RAM_THRESHOLD_BYTES: u64 = 20 << 30;
+
+/// Total visible physical host RAM in bytes (`GlobalMemoryStatusEx`), cached once.
+pub fn total_host_ram_bytes() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: POD Win32 struct initialized with `dwLength` before `GlobalMemoryStatusEx`.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: writes into `status`.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+    })
+}
+
+pub(crate) fn parse_low_ram_override(raw: Option<&str>, total_phys: Option<u64>) -> bool {
+    if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        match v.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => return true,
+            "0" | "off" | "false" | "no" => return false,
+            _ => {}
+        }
+    }
+    total_phys.is_some_and(|bytes| bytes <= LOW_RAM_THRESHOLD_BYTES)
+}
+
+/// Advises Windows' Memory Manager with a soft (non-hard) minimum working-set
+/// floor on `<= 20 GiB` systems so background standby file cache and idle apps
+/// are trimmed before active title UMA pages get swapped out to disk.
+fn apply_soft_working_set_floor(total_phys: u64) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    type SetWsExFn = unsafe extern "system" fn(*mut std::ffi::c_void, usize, usize, u32) -> i32;
+
+    let min_ws = ((total_phys * 2 / 5) as usize).clamp(4 << 30, 6 << 30);
+    let max_ws = ((total_phys * 4 / 5) as usize).clamp(10 << 30, 13 << 30);
+    if min_ws >= max_ws {
+        return;
+    }
+    // SAFETY: `kernel32.dll` is permanently loaded in every Win32 process;
+    // `Flags = 0` sets a soft advisory working-set quota requiring no privilege.
+    unsafe {
+        let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if k32.is_null() {
+            return;
+        }
+        let Some(proc) = GetProcAddress(k32, c"SetProcessWorkingSetSizeEx".as_ptr().cast()) else {
+            return;
+        };
+        let set_ws: SetWsExFn = std::mem::transmute(proc);
+        let ok = set_ws(GetCurrentProcess(), min_ws, max_ws, 0) != 0;
+        tracing::info!(
+            ok,
+            min_mb = min_ws >> 20,
+            max_mb = max_ws >> 20,
+            "low-RAM guard: applied soft working-set advisory floor to reduce pagefile thrashing"
+        );
+    }
+}
+
+/// Whether `<= 20 GiB` low-RAM / single-channel memory protections are active
+/// (`KN_LOW_RAM=1|0|auto`, auto-enabled on `<= 20 GiB` hosts such as `16 GB` PCs).
+pub fn low_ram_host() -> bool {
+    static LOW: OnceLock<bool> = OnceLock::new();
+    *LOW.get_or_init(|| {
+        let total = total_host_ram_bytes();
+        let raw = kn_core::env_var("KN_LOW_RAM").ok();
+        let on = parse_low_ram_override(raw.as_deref(), total);
+        if on {
+            let total_mb = total.map_or(0, |b| b >> 20);
+            tracing::info!(
+                total_ram_mb = total_mb,
+                "low-RAM guard active (<= 20 GiB host RAM or KN_LOW_RAM=1): skipping speculative background PSO bloat & trimming idle upload staging arenas"
+            );
+            if let Some(bytes) = total {
+                apply_soft_working_set_floor(bytes);
+            }
+        }
+        on
+    })
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and

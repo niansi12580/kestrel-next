@@ -1249,7 +1249,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    // On `<= 20 GiB` low-RAM hosts with a warm `drawn` hold, skip speculative
+    // queueing of the ~83,000 never-drawn pipeline permutations so `amdxc64`
+    // does not bloat commit by 2-3 GB; `ready()` queues on demand in <2 ms.
+    if !(hold_drawn() && crate::host::low_ram_host()) || p.first_lane() {
+        queue(&p);
+    }
     p
 }
 
@@ -1272,22 +1277,46 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 fn listed() {
     // What the hold is for, settled before anything is queued: a creation
     // queues in the first lane or behind it by it ([`start`]).
-    hold_drawn();
+    let drawn_hold = hold_drawn();
+    let drawn_only = drawn_hold && crate::host::low_ram_host();
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("kn-pipelines-listed".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("kn-pipelines-listed".into()).spawn(move || {
+        crate::host::background_thread();
         let began = Instant::now();
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let target_sets: HashSet<String> = if drawn_only {
+            HashSet::new()
+        } else {
+            list.iter()
+                .filter(|listed| with_variant.contains(&listed.key()))
+                .filter_map(|listed| Some(listed.graphics()?.target_set()))
+                .collect()
+        };
+        let dispatched = dispatched_list();
+        let [mut queued, mut variants, mut without_shader, mut skipped_low_ram] = [0u64; 4];
         for listed in &list {
+            let (want_base, want_quad) = if drawn_only {
+                let key = listed.key();
+                let is_compute = matches!(listed.shaders.as_slice(), [(stage, _)] if *stage == "compute");
+                let base_needed = if is_compute {
+                    dispatched.is_empty() || dispatched.contains(&key)
+                } else {
+                    drawn_before(&key)
+                };
+                let quad_needed = !is_compute
+                    && (with_variant.contains(&key) || drawn_before(&quad_key(&key)));
+                if !base_needed && !quad_needed {
+                    skipped_low_ram += 1;
+                    continue;
+                }
+                (base_needed, quad_needed)
+            } else {
+                (true, true)
+            };
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1298,10 +1327,16 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let variant = if drawn_only {
+                want_quad
+            } else {
+                graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()))
+            };
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
+            if want_base {
+                queue(&p);
+                queued += 1;
+            }
             if variant {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -1313,6 +1348,7 @@ fn listed() {
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
+            skipped_speculative_low_ram = skipped_low_ram,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -1784,15 +1820,20 @@ fn worker_count() -> usize {
     let env_val = kn_core::env_var("KN_PRELOAD_THREADS")
         .or_else(|_| kn_core::env_var("KN_PRELOAD_CPU"))
         .ok();
+    let default_workers = if crate::host::low_ram_host() {
+        (logical / 2).clamp(2, 8)
+    } else {
+        (logical * 3 / 4).clamp(2, 24)
+    };
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
+        None => default_workers,
     };
-    tracing::info!(workers, "host pipeline workers: started");
+    tracing::info!(workers, low_ram = crate::host::low_ram_host(), "host pipeline workers: started");
     workers
 }
 
@@ -1830,6 +1871,7 @@ fn workers() -> bool {
                     // to ABOVE_NORMAL to avoid normal-priority title threads starving on-demand
                     // blob loads; background workers run at LOWEST.
                     let mut current_prio = Some(THREAD_PRIORITY_BELOW_NORMAL);
+                    let mut bg_pinned = false;
                     loop {
                         let asked = Instant::now();
                         let Some((p, of_rest)) = next(i, workers) else {
@@ -1838,6 +1880,10 @@ fn workers() -> bool {
                             return;
                         };
                         let released = DRAWN_RELEASED.load(Ordering::Relaxed);
+                        if released && !bg_pinned {
+                            bg_pinned = true;
+                            crate::host::background_thread();
+                        }
                         let low = of_rest && released;
                         let fg_boost = !of_rest && released && (i == 0 || BG_PSO_FROZEN.load(Ordering::Relaxed));
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {

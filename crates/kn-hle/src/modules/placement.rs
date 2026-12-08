@@ -218,7 +218,8 @@ fn l3_caches() -> Vec<(u64, u64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selection {
     /// Heterogeneous CPU (hybrid efficiency classes or asymmetric 3D V-Cache):
-    /// bind to the faster / larger-L3 cores.
+    /// bind to the faster / larger-L3 cores, isolating background workers on
+    /// the remaining processors when present.
     Better { mask: u64 },
     /// `KN_CORES=ccd0` on a multi-L3 CPU (`>= 2` L3 cache domains): bind to
     /// the first L3 cache domain.
@@ -226,6 +227,20 @@ enum Selection {
         mask: u64,
         l3_domains: usize,
         l3_bytes: u64,
+    },
+    /// Symmetric Dual-CCD desktop CPU (`12`–`16` physical cores across `>= 2`
+    /// equal `>= 16 MiB` L3 CCDs, `6`–`8` cores per CCD, e.g. Ryzen 9 5900X /
+    /// 7900X / 9900X `6+6` or 5950X / 7950X / 9950X `8+8`) in [`Mode::Fast`]:
+    /// automatically pin title + `subrender` + GPU frame threads to `CCD0`
+    /// (`ccd0_mask`) to eliminate cross-CCD Infinity Fabric coherency traffic
+    /// and duplicate single-channel DRAM refills, while isolating background
+    /// PSO / DirectStorage / audio workers strictly onto `CCD1+` (`bg_mask`).
+    DualCcdSplit {
+        ccd0_mask: u64,
+        bg_mask: u64,
+        l3_domains: usize,
+        l3_bytes: u64,
+        ccd0_cores: usize,
     },
     /// Homogeneous many-core CPU (`>= 16` physical cores in group 0): bind
     /// title threads to the first [`CONSOLE_PROCESSORS`] (`14`) physical cores,
@@ -240,11 +255,18 @@ enum Selection {
         title_cores: usize,
         frame_cores: usize,
     },
-    /// Homogeneous CPU with `< 16` physical cores in `fast` mode: leave unbound.
+    /// Homogeneous single-CCD CPU with `< 16` physical cores in `fast` mode:
+    /// leave unbound.
     AllAlike { dual_ccd_hint: bool },
     /// `KN_CORES=ccd0` where the process mask already lies inside `CCD0`.
     AlreadyWithinCcd0,
 }
+
+/// Minimum L3 cache size per CCD (`16 MiB`) and physical core count on `CCD0`
+/// (`6` cores, e.g. `6+6` Ryzen 9 9900X) for automatic Dual-CCD split in `fast` mode.
+const DUAL_CCD_MIN_L3_BYTES: u64 = 16 << 20;
+const DUAL_CCD_MIN_CORES: usize = 6;
+const DUAL_CCD_MAX_TOTAL_CORES: usize = 16;
 
 /// Pure topology selection for `mode` (`Mode::Fast` or `Mode::Ccd0`), returning
 /// `(selection, ccd0_fell_back_to_fast)`.
@@ -308,6 +330,34 @@ fn select_affinity(
         .map(|mask| mask & allowed)
         .filter(|&mask| mask != 0)
         .collect();
+
+    // Symmetric Dual-CCD desktop CPUs (`12`–`16` cores across `>= 2` equal
+    // `>= 16 MiB` L3 CCDs, e.g. `6+6` Ryzen 9 9900X or `8+8` Ryzen 9 9950X):
+    // isolate title + frame threads on CCD0 and background workers on CCD1+.
+    if l3.len() >= 2
+        && l3[0].0 >= DUAL_CCD_MIN_L3_BYTES
+        && allowed_cores.len() <= DUAL_CCD_MAX_TOTAL_CORES
+    {
+        let ccd0_mask = l3[0].1 & fast & allowed;
+        let bg_mask = allowed & !ccd0_mask;
+        let ccd0_cores = allowed_cores
+            .iter()
+            .filter(|&&c| c & ccd0_mask != 0)
+            .count();
+        if ccd0_mask != 0 && bg_mask != 0 && ccd0_cores >= DUAL_CCD_MIN_CORES {
+            return Some((
+                Selection::DualCcdSplit {
+                    ccd0_mask,
+                    bg_mask,
+                    l3_domains: l3.len(),
+                    l3_bytes: l3[0].0,
+                    ccd0_cores,
+                },
+                ccd0_fallback,
+            ));
+        }
+    }
+
     if allowed_cores.len() >= MANY_CORE_HOMOGENEOUS_MIN {
         let title_mask = allowed_cores[..CONSOLE_PROCESSORS]
             .iter()
@@ -434,6 +484,7 @@ pub fn start() {
             );
         }
         kn_gpu::on_frame_thread(frame_thread);
+        kn_gpu::on_background_thread(background_thread);
         #[cfg(feature = "diagnostics")]
         if bound.is_some() {
             kn_gpu::on_report(report);
@@ -442,12 +493,11 @@ pub fn start() {
     let _ = bound;
 }
 
-/// The `(title_mask, frame_mask)` processor sets the title's threads and the
-/// layer's GPU frame/submission threads are bound to: in [`Mode::Fast`] or
-/// [`Mode::Ccd0`] the selected core subsets within the process's processors;
-/// otherwise none.
-fn bound_masks() -> Option<(usize, usize)> {
-    static BOUND: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+/// The `(title_mask, frame_mask, bg_mask)` processor sets the title's threads,
+/// the layer's GPU frame/submission threads, and isolated background workers
+/// are bound to (`bg_mask == 0` when no dedicated background core subset exists).
+fn bound_masks() -> Option<(usize, usize, usize)> {
+    static BOUND: OnceLock<Option<(usize, usize, usize)>> = OnceLock::new();
     *BOUND.get_or_init(|| match mode() {
         Mode::Fast | Mode::Ccd0 => chosen(mode()),
         Mode::Title | Mode::Free => None,
@@ -455,10 +505,10 @@ fn bound_masks() -> Option<(usize, usize)> {
 }
 
 fn bound_to() -> Option<usize> {
-    bound_masks().map(|(title_mask, _)| title_mask)
+    bound_masks().map(|(title_mask, _, _)| title_mask)
 }
 
-fn chosen(mode: Mode) -> Option<(usize, usize)> {
+fn chosen(mode: Mode) -> Option<(usize, usize, usize)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -484,33 +534,57 @@ fn chosen(mode: Mode) -> Option<(usize, usize)> {
     }
     match selection {
         Selection::Better { mask } => {
+            let bg_mask = (allowed as u64) & !mask;
             tracing::info!(
                 bound = listed(mask),
+                bg_reserved = listed(bg_mask),
                 free = listed(allowed as u64),
                 "thread placement: the title's threads and the layer's frame threads are bound to the host's better \
-                 cores as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, \
-                 the host libraries' threads) runs on all of the process's processors"
+                 cores as each starts; background workers run on the remaining processors"
             );
-            Some((mask as usize, mask as usize))
+            Some((mask as usize, mask as usize, bg_mask as usize))
         }
         Selection::Ccd0 {
             mask,
             l3_domains,
             l3_bytes,
         } => {
+            let bg_mask = (allowed as u64) & !mask;
             tracing::info!(
                 ccd0 = listed(mask),
+                bg_reserved = listed(bg_mask),
                 free = listed(allowed as u64),
                 l3_domains,
                 l3_mb = l3_bytes >> 20,
                 "thread placement: KN_CORES=ccd0: binding title and GPU frame threads to the first L3 cache domain \
-                 ({} MB, processors {}) to eliminate cross-CCD Infinity Fabric latency; background threads may run on \
-                 all process processors ({})",
+                 ({} MB, processors {}) to eliminate cross-CCD Infinity Fabric latency; background workers isolated on ({})",
                 l3_bytes >> 20,
                 listed(mask),
-                listed(allowed as u64),
+                listed(if bg_mask != 0 { bg_mask } else { allowed as u64 }),
             );
-            Some((mask as usize, mask as usize))
+            Some((mask as usize, mask as usize, bg_mask as usize))
+        }
+        Selection::DualCcdSplit {
+            ccd0_mask,
+            bg_mask,
+            l3_domains,
+            l3_bytes,
+            ccd0_cores,
+        } => {
+            tracing::info!(
+                ccd0 = listed(ccd0_mask),
+                ccd1_bg = listed(bg_mask),
+                ccd0_cores,
+                l3_domains,
+                l3_mb = l3_bytes >> 20,
+                "thread placement: Dual-CCD CPU detected ({l3_domains} x {} MB L3): auto-isolating title, subrender & \
+                 GPU frame threads on CCD0 ({ccd0_cores} cores, processors {}) for zero cross-CCD Infinity Fabric \
+                 coherency traffic, and isolating background PSO/DirectStorage/XMA workers onto CCD1+ (processors {})",
+                l3_bytes >> 20,
+                listed(ccd0_mask),
+                listed(bg_mask),
+            );
+            Some((ccd0_mask as usize, ccd0_mask as usize, bg_mask as usize))
         }
         Selection::HomogeneousManyCore {
             title_mask,
@@ -536,7 +610,7 @@ fn chosen(mode: Mode) -> Option<(usize, usize)> {
                 listed(frame_mask),
                 listed(bg_mask),
             );
-            Some((title_mask as usize, frame_mask as usize))
+            Some((title_mask as usize, frame_mask as usize, bg_mask as usize))
         }
         Selection::AllAlike { dual_ccd_hint } => {
             if dual_ccd_hint {
@@ -567,20 +641,27 @@ fn chosen(mode: Mode) -> Option<(usize, usize)> {
 /// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
-    Title,
-    Layer,
+    Title = 0,
+    Layer = 1,
+    Background = 3,
 }
 
 /// Threads bound so far: the title's, the layer's frame threads; and binds
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_masks`]'s title or frame processors, if any.
+/// Binds `thread` to [`bound_masks`]'s title, frame, or background processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some((title_mask, frame_mask)) = bound_masks() else { return };
+    let Some((title_mask, frame_mask, bg_mask)) = bound_masks() else { return };
     let mask = match side {
         Side::Title => title_mask,
         Side::Layer => frame_mask,
+        Side::Background => {
+            if bg_mask == 0 {
+                return;
+            }
+            bg_mask
+        }
     };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
@@ -592,7 +673,9 @@ fn bind(thread: *mut c_void, side: Side) {
         }
         return;
     }
-    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+    if (side as usize) < 2 {
+        BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+    }
 }
 
 fn current_thread() -> *mut c_void {
@@ -603,6 +686,13 @@ fn current_thread() -> *mut c_void {
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
     bind(current_thread(), Side::Title);
+}
+
+/// Isolates a background worker thread (post-hold PSO compilers, DirectStorage
+/// store/decompression, XMA2 audio decoder) onto the dedicated background cores
+/// or secondary CCD (`CCD1`) when available.
+pub fn background_thread() {
+    bind(current_thread(), Side::Background);
 }
 
 /// [`title_thread`] + Win32 thread priority boost for a thread of the layer's
@@ -880,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn ryzen_9_9900x_12c_24t_dual_ccd_fast_and_ccd0() {
+    fn ryzen_9_9900x_12c_24t_and_9950x_16c_32t_dual_ccd_auto_split() {
         let cores = smt_cores(12, 0, 0);
         let allowed = (1u64 << 24) - 1;
         let ccd0 = 0x0000_0fff;
@@ -889,7 +979,16 @@ mod tests {
         let caches = vec![(32 << 20, ccd1), (32 << 20, ccd0)];
 
         let (fast_sel, _) = select_affinity(Mode::Fast, &cores, &caches, allowed).unwrap();
-        assert_eq!(fast_sel, Selection::AllAlike { dual_ccd_hint: true });
+        assert_eq!(
+            fast_sel,
+            Selection::DualCcdSplit {
+                ccd0_mask: ccd0,
+                bg_mask: ccd1,
+                l3_domains: 2,
+                l3_bytes: 32 << 20,
+                ccd0_cores: 6,
+            }
+        );
 
         let (ccd0_sel, fallback) = select_affinity(Mode::Ccd0, &cores, &caches, allowed).unwrap();
         assert!(!fallback);
@@ -901,6 +1000,30 @@ mod tests {
                 l3_bytes: 32 << 20,
             }
         );
+
+        // 16C/32T Dual-CCD Ryzen 9 (8+8, 2 x 32 MB L3) also auto-splits CCD0 vs CCD1.
+        let r9_16c = smt_cores(16, 0, 0);
+        let r9_allowed = (1u64 << 32) - 1;
+        let r9_caches = vec![(32 << 20, 0x0000_ffff), (32 << 20, 0xffff_0000)];
+        let (r9_sel, _) = select_affinity(Mode::Fast, &r9_16c, &r9_caches, r9_allowed).unwrap();
+        assert_eq!(
+            r9_sel,
+            Selection::DualCcdSplit {
+                ccd0_mask: 0x0000_ffff,
+                bg_mask: 0xffff_0000,
+                l3_domains: 2,
+                l3_bytes: 32 << 20,
+                ccd0_cores: 8,
+            }
+        );
+
+        // Single-CCD 8C/16T (32 MB L3) stays AllAlike unbound across its unified L3.
+        let single_8c = smt_cores(8, 0, 0);
+        let single_allowed = (1u64 << 16) - 1;
+        let single_caches = vec![(32 << 20, single_allowed)];
+        let (single_sel, _) =
+            select_affinity(Mode::Fast, &single_8c, &single_caches, single_allowed).unwrap();
+        assert_eq!(single_sel, Selection::AllAlike { dual_ccd_hint: false });
     }
 
     #[test]

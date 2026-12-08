@@ -1388,16 +1388,30 @@ unsafe fn try_fast_table_fill_gfx(block: u64, layout: u64, table: u64, null_cbv_
         let tp = table as *mut u8;
 
         // 1. SRVs: dirty u16 at `bp - 0xC580 + slot*2`, view* at `bp - 0x12740 + slot*8`, desc at `[view + 0x18]`.
+        // Two-stage prefetch (`i + 4` slot view pointer, `i + 2` target `[view + 0x18]` cache line)
+        // pipelines both pointer-chasing hops across Zen 5 / single-channel DDR5 MSHRs.
         let srv_dirty = bp.sub(0xC580).cast::<u16>();
         let srv_views = bp.sub(0x1_2740).cast::<usize>();
         for i in 0..srv_n {
             #[cfg(target_arch = "x86_64")]
-            if i + 2 < srv_n {
-                let look = (words.add(i + 2).read_unaligned() & 0x7FF) as usize;
-                std::arch::x86_64::_mm_prefetch(
-                    srv_views.add(look).cast::<i8>(),
-                    std::arch::x86_64::_MM_HINT_T0,
-                );
+            {
+                if i + 4 < srv_n {
+                    let look4 = (words.add(i + 4).read_unaligned() & 0x7FF) as usize;
+                    std::arch::x86_64::_mm_prefetch(
+                        srv_views.add(look4).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if i + 2 < srv_n {
+                    let look2 = (words.add(i + 2).read_unaligned() & 0x7FF) as usize;
+                    let v2 = srv_views.add(look2).read_unaligned();
+                    if v2 >= 0x1_0000 {
+                        std::arch::x86_64::_mm_prefetch(
+                            (v2 + 0x18) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
             }
             let w = words.add(i).read_unaligned();
             let slot = (w & 0x7FF) as usize;
@@ -1418,12 +1432,24 @@ unsafe fn try_fast_table_fill_gfx(block: u64, layout: u64, table: u64, null_cbv_
         let uav_views = bp.sub(0xEDC0).cast::<usize>();
         for i in 0..uav_n {
             #[cfg(target_arch = "x86_64")]
-            if i + 2 < uav_n {
-                let look = (uav_words.add(i + 2).read_unaligned() & 0x7FF) as usize;
-                std::arch::x86_64::_mm_prefetch(
-                    uav_views.add(look).cast::<i8>(),
-                    std::arch::x86_64::_MM_HINT_T0,
-                );
+            {
+                if i + 4 < uav_n {
+                    let look4 = (uav_words.add(i + 4).read_unaligned() & 0x7FF) as usize;
+                    std::arch::x86_64::_mm_prefetch(
+                        uav_views.add(look4).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if i + 2 < uav_n {
+                    let look2 = (uav_words.add(i + 2).read_unaligned() & 0x7FF) as usize;
+                    let v2 = uav_views.add(look2).read_unaligned();
+                    if v2 >= 0x1_0000 {
+                        std::arch::x86_64::_mm_prefetch(
+                            (v2 + 0x18) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
             }
             let w = uav_words.add(i).read_unaligned();
             let slot = (w & 0x7FF) as usize;
@@ -1441,6 +1467,17 @@ unsafe fn try_fast_table_fill_gfx(block: u64, layout: u64, table: u64, null_cbv_
         let cbv_dirty = bp.sub(0xB6C0).cast::<u16>();
         let cbv_objs = bp.sub(0xD240).cast::<usize>();
         for i in 0..cbv_n {
+            #[cfg(target_arch = "x86_64")]
+            if i + 2 < cbv_n {
+                let look2 = (cbv_words.add(i + 2).read_unaligned() & 0x7FF) as usize;
+                let o2 = cbv_objs.add(look2).read_unaligned();
+                if o2 >= 0x1_0000 {
+                    std::arch::x86_64::_mm_prefetch(
+                        (o2 + 0x38) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
             let w = cbv_words.add(i).read_unaligned();
             let slot = (w & 0x7FF) as usize;
             if cbv_dirty.add(slot).read_unaligned() != 0 {
