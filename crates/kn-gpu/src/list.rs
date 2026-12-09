@@ -93,16 +93,59 @@ struct Allocator {
     kind: u32,
 }
 
-/// Ultra-low-overhead exclusive cell for per-CommandList state and uploads.
-/// D3D12 command lists are recorded by a single thread at a time; this avoids
-/// Win32 `SRWLOCK` / `std::sync::Mutex` overhead across 100,000+ calls/frame
-/// while preserving full memory safety via an L1-cached `AtomicBool` guard.
+const CELL_UNLOCKED: u8 = 0;
+const CELL_LOCKED: u8 = 1;
+const CELL_CONTENDED: u8 = 2;
+
+#[cfg(windows)]
+#[inline]
+fn wait_cell_contended(state: &std::sync::atomic::AtomicU8) {
+    let expected = CELL_CONTENDED;
+    // SAFETY: `state` and `expected` are valid 1-byte addresses for the duration of the call;
+    // `WaitOnAddress` atomically compares `*state == expected` before parking in the kernel.
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::WaitOnAddress(
+            state.as_ptr().cast(),
+            (&raw const expected).cast(),
+            std::mem::size_of::<u8>(),
+            windows_sys::Win32::System::Threading::INFINITE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn wait_cell_contended(_state: &std::sync::atomic::AtomicU8) {
+    std::thread::yield_now();
+}
+
+#[cfg(windows)]
+#[inline]
+fn wake_cell_waiter(state: &std::sync::atomic::AtomicU8) {
+    // SAFETY: `state` is a valid address; wakes one thread parked in `WaitOnAddress` if any.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressSingle(state.as_ptr().cast());
+    }
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn wake_cell_waiter(_state: &std::sync::atomic::AtomicU8) {}
+
+/// Priority-inversion-safe 3-state (`UNLOCKED` / `LOCKED` / `CONTENDED`) exclusive cell
+/// for per-CommandList state and uploads.
+///
+/// Uncontended acquisition and release take a single L1-cached atomic operation with
+/// zero kernel transitions across 100,000+ D3D12 recording calls/frame. Under rare
+/// cross-thread contention, `lock_contended` uses bounded read-only TTAS exponential
+/// backoff followed by Win32 `WaitOnAddress` kernel parking so `THREAD_PRIORITY_HIGHEST`
+/// recording workers immediately yield the CPU core to any preempted lower-priority holder.
 struct ExclusiveCell<T> {
-    busy: std::sync::atomic::AtomicBool,
+    state: std::sync::atomic::AtomicU8,
     value: std::cell::UnsafeCell<T>,
 }
 
-// SAFETY: Exclusive access is serialized by `busy` with Acquire/Release ordering.
+// SAFETY: Exclusive access is serialized by `state` with Acquire/Release ordering.
 unsafe impl<T: Send> Send for ExclusiveCell<T> {}
 unsafe impl<T: Send> Sync for ExclusiveCell<T> {}
 
@@ -119,7 +162,7 @@ struct ExclusiveGuard<'a, T> {
 impl<T> ExclusiveCell<T> {
     const fn new(value: T) -> Self {
         Self {
-            busy: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::atomic::AtomicU8::new(CELL_UNLOCKED),
             value: std::cell::UnsafeCell::new(value),
         }
     }
@@ -127,12 +170,50 @@ impl<T> ExclusiveCell<T> {
     #[inline(always)]
     fn lock(&self) -> ExclusiveGuard<'_, T> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
-        if self.busy.swap(true, Acquire) {
-            while self.busy.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
-                std::hint::spin_loop();
-            }
+        if self
+            .state
+            .compare_exchange(CELL_UNLOCKED, CELL_LOCKED, Acquire, Relaxed)
+            .is_err()
+        {
+            self.lock_contended();
         }
         ExclusiveGuard { cell: self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_contended(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+
+        // Phase 1: Bounded read-only TTAS spin with exponential PAUSE backoff (1..=16, 31 pauses)
+        // while no waiter has escalated to `CELL_CONTENDED` (avoids cache-line RMW storms).
+        let mut backoff = 1u32;
+        loop {
+            let mut cur = self.state.load(Relaxed);
+            if cur == CELL_UNLOCKED {
+                if self
+                    .state
+                    .compare_exchange_weak(CELL_UNLOCKED, CELL_LOCKED, Acquire, Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                cur = self.state.load(Relaxed);
+            }
+            if cur == CELL_CONTENDED || backoff > 16 {
+                break;
+            }
+            for _ in 0..backoff {
+                std::hint::spin_loop();
+            }
+            backoff <<= 1;
+        }
+
+        // Phase 2: 3-state futex escalation (`CELL_CONTENDED`) + kernel `WaitOnAddress` parking.
+        // Preserving `CELL_CONTENDED` upon contended acquisition ensures chained waiters are woken.
+        while self.state.swap(CELL_CONTENDED, Acquire) != CELL_UNLOCKED {
+            wait_cell_contended(&self.state);
+        }
     }
 }
 
@@ -140,7 +221,7 @@ impl<T> std::ops::Deref for ExclusiveGuard<'_, T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
-        // SAFETY: `busy` is exclusively held by this guard.
+        // SAFETY: `state` is exclusively held (`CELL_LOCKED` or `CELL_CONTENDED`) by this guard.
         unsafe { &*self.cell.value.get() }
     }
 }
@@ -148,7 +229,7 @@ impl<T> std::ops::Deref for ExclusiveGuard<'_, T> {
 impl<T> std::ops::DerefMut for ExclusiveGuard<'_, T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `busy` is exclusively held by this guard.
+        // SAFETY: `state` is exclusively held (`CELL_LOCKED` or `CELL_CONTENDED`) by this guard.
         unsafe { &mut *self.cell.value.get() }
     }
 }
@@ -156,7 +237,14 @@ impl<T> std::ops::DerefMut for ExclusiveGuard<'_, T> {
 impl<T> Drop for ExclusiveGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.cell.busy.store(false, std::sync::atomic::Ordering::Release);
+        if self
+            .cell
+            .state
+            .swap(CELL_UNLOCKED, std::sync::atomic::Ordering::Release)
+            == CELL_CONTENDED
+        {
+            wake_cell_waiter(&self.cell.state);
+        }
     }
 }
 
@@ -3033,5 +3121,105 @@ mod copy_bracket_tests {
             assert!(!holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
         }
+    }
+}
+
+#[cfg(test)]
+mod exclusive_cell_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::ExclusiveCell;
+
+    #[test]
+    fn multi_threaded_contention_preserves_exact_mutual_exclusion_and_wakes_all_waiters() {
+        let cell = Arc::new(ExclusiveCell::new(0u64));
+        let threads = 8usize;
+        let iters = 4_000u64;
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let c = Arc::clone(&cell);
+                s.spawn(move || {
+                    for i in 0..iters {
+                        let mut guard = c.lock();
+                        let next = *guard + 1;
+                        if i & 63 == 0 {
+                            std::thread::yield_now();
+                        }
+                        *guard = next;
+                    }
+                });
+            }
+        });
+
+        assert_eq!(*cell.lock(), (threads as u64) * iters);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn high_priority_waiter_pinned_to_same_core_parks_without_priority_inversion_starvation() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_LOWEST,
+        };
+
+        let cell = Arc::new(ExclusiveCell::new(0u32));
+        let held = Arc::new(AtomicBool::new(false));
+        let waiter_entered = Arc::new(AtomicBool::new(false));
+
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            let c_low = Arc::clone(&cell);
+            let held_low = Arc::clone(&held);
+            let entered_low = Arc::clone(&waiter_entered);
+            s.spawn(move || {
+                // SAFETY: valid pseudo-handle for current test worker thread.
+                unsafe {
+                    SetThreadAffinityMask(GetCurrentThread(), 1);
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                let mut guard = c_low.lock();
+                held_low.store(true, Ordering::Release);
+                // Spin briefly until the higher-priority thread runs and attempts `lock()`.
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while !entered_low.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                // Do non-trivial user-mode work while holding the lock at LOWEST priority:
+                // if the HIGHEST-priority waiter busy-spun on core 0 instead of parking in
+                // `WaitOnAddress`, this thread would be starved for ~3-4 seconds by Windows.
+                let mut acc = 0u32;
+                for i in 0..50_000u32 {
+                    acc = acc.wrapping_add(std::hint::black_box(i));
+                }
+                *guard = acc.max(1);
+            });
+
+            while !held.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+
+            let c_high = Arc::clone(&cell);
+            let entered_high = Arc::clone(&waiter_entered);
+            s.spawn(move || {
+                // SAFETY: valid pseudo-handle for current test worker thread.
+                unsafe {
+                    SetThreadAffinityMask(GetCurrentThread(), 1);
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
+                entered_high.store(true, Ordering::Release);
+                let mut guard = c_high.lock();
+                assert!(*guard >= 1);
+                *guard += 1;
+            });
+        });
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "priority-inversion stall detected: single-core HIGHEST vs LOWEST handoff took {elapsed:?}"
+        );
     }
 }

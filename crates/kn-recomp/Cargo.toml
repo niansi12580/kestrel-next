@@ -1,6 +1,6 @@
 [package]
 name = "kn-recomp"
-description = "Surgical pure-CPU and SIMD Rust recompilation of hot Xbox title functions (alloc, lod, lookup, spatial, sync, clear_slots)."
+description = "Prologue-verified native Rust + AVX2/AVX-512 hot-function detours for Xbox Series titles (alloc, lod, lookup, spatial, sync, clear_slots)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

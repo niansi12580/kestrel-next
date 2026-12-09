@@ -3866,12 +3866,16 @@ const BUFOBJ_MAX_SPANS: usize = 32;
 static BUFOBJ_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn try_reserve_mirror_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            let next = cur.checked_add(bytes)?;
-            (next <= budget).then_some(next)
-        })
-        .is_ok()
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes).filter(|&n| n <= budget) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 fn try_reserve_bufobj_mirror_bytes(bytes: u64) -> bool {

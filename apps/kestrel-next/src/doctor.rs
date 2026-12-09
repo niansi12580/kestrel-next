@@ -2496,7 +2496,7 @@ fn build_block_system(facts: &Facts, lang: Lang) -> ReportBlock {
         lines: vec![cpu_main, topo_line],
     });
 
-    // 3. x86-64-v3 & AVX-512 Recompiler ISA
+    // 3. x86-64-v3 & AVX-512 Hot-Detour ISA
     let (isa_status, isa_line) = if !facts.cpu.missing_v3.is_empty() {
         let miss = facts.cpu.missing_v3.join(", ");
         let msg = match lang {
@@ -3527,7 +3527,7 @@ fn build_block_game(facts: &Facts, lang: Lang) -> ReportBlock {
             };
             items.push(ReportItem {
                 key: "title image",
-                label: tr(lang, "镜像与重编译", "映像檔與重編譯", "title image").to_owned(),
+                label: tr(lang, "镜像与热点钩子", "映像檔與熱點掛鉤", "title image").to_owned(),
                 status: img_status,
                 lines: vec![img_line],
             });

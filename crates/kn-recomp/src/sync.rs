@@ -1,4 +1,4 @@
-//! Clean-room Rust surgical recompilation of hot core concurrency and lock-free
+//! Clean-room native Rust hot-function detours for hot core concurrency and lock-free
 //! synchronization primitives:
 //!
 //! - `CriticalSectionLock` (`+0x4b40`, 201 B — #2 hottest self across the

@@ -1,4 +1,4 @@
-//! Clean-room Rust surgical recompilation of the title engine's lock-free
+//! Clean-room native Rust hot-function detours for the title engine's lock-free
 //! LCM-aligned double-ended bump allocator and relative alignment helpers:
 //!
 //! - `AllocLcmBump` (`+0x31e30`, 684 B — #5 hottest self across the entire

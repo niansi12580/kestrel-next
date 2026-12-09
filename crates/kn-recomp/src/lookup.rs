@@ -1,4 +1,4 @@
-//! Clean-room Rust surgical recompilation of hot compact lookup functions:
+//! Clean-room native Rust SIMD hot-function detours for hot compact lookup functions:
 //!
 //! - `LookupShaderParamSet` (`+0x1d7580`, 94 B — #18 hottest self across both
 //!   render and worker threads): inlines the 2-level call chain

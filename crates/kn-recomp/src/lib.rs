@@ -1,5 +1,5 @@
-//! Standalone pure-CPU and SIMD surgical hot-function recompilation layer for
-//! Kestrel-Next.
+//! Standalone pure-CPU and SIMD hot-function detour layer for
+//! Kestrel-Next (18 prologue-verified native Rust + AVX2/AVX-512 replacements).
 //!
 //! Replaces 18 zero-overlap hot CPU/SIMD functions in native Rust with zero
 //! conflicts against `kestrel-next`'s `heapfeed`, `pieces`, `material_bind`,
@@ -132,7 +132,7 @@ pub fn detect_simd_tier() -> SimdTier {
     SimdTier::Scalar
 }
 
-/// Per-subsystem surgical recompilation configuration controlled by
+/// Per-subsystem native hot-function detour configuration controlled by
 /// `KN_RECOMP` (default `"1"` enabled) and `KN_RECOMP_*` overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -144,7 +144,7 @@ pub struct Config {
     pub lookup: bool,
     /// SIMD SoA radius & segment culling kernels (`spatial`, 2 functions).
     pub spatial: bool,
-    /// TTAS critical section, Vyukov MPMC queues, & streaming bitmarks (`sync`, 5 functions).
+    /// TTAS critical section, node spinlock, Vyukov MPMC queues, & streaming bitmarks (`sync`, 8 functions).
     pub sync: bool,
     /// SIMD bound descriptor slot clearer (`clear_slots`, 1 function).
     pub clear: bool,
@@ -157,7 +157,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// All 6 zero-overlap subsystems enabled (15 functions total).
+    /// All 6 zero-overlap subsystems enabled (18 functions total).
     pub const fn all() -> Self {
         Self {
             alloc: true,
@@ -292,11 +292,11 @@ pub struct Applied {
     pub lookup_replaced: usize,
     /// SIMD SoA spatial culling kernels replaced (out of 2).
     pub spatial_replaced: usize,
-    /// Core lock, Vyukov MPMC, & streaming-bit functions replaced (out of 5).
+    /// Core lock, node spinlock, Vyukov MPMC, & streaming-bit functions replaced (out of 8).
     pub sync_replaced: usize,
     /// Bound descriptor slot clearer replaced (out of 1).
     pub clear_replaced: usize,
-    /// Total enabled targets considered (up to 15).
+    /// Total enabled targets considered (up to 18).
     pub total_enabled: usize,
     /// Host SIMD execution tier (`AVX-512`, `AVX2+FMA`, or `Scalar`).
     pub simd_tier: SimdTier,
@@ -1264,10 +1264,30 @@ mod tests {
         };
 
         let all = collect_enabled_targets(Config::all());
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 18);
         for t in &all {
             let slice = rva_bytes(t.offset, t.prologue.len());
             assert_eq!(slice, t.prologue, "{} prologue mismatch at {:#x}", t.name, t.offset);
+        }
+    }
+
+    #[test]
+    fn config_all_enables_18_unique_non_overlapping_targets() {
+        let mut all = collect_enabled_targets(Config::all());
+        assert_eq!(all.len(), 18);
+        all.sort_by_key(|t| t.offset);
+        for pair in all.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            assert!(!a.prologue.is_empty(), "{} has empty prologue", a.name);
+            assert!(
+                a.offset + a.prologue.len().max(14) <= b.offset,
+                "overlapping detour targets: {} ({:#x}) and {} ({:#x})",
+                a.name,
+                a.offset,
+                b.name,
+                b.offset
+            );
         }
     }
 }

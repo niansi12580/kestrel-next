@@ -1,4 +1,4 @@
-//! Clean-room Rust surgical recompilation of `ClearBoundDescriptorSlots`
+//! Clean-room native Rust SIMD hot-function detour for `ClearBoundDescriptorSlots`
 //! (`+0x4da9ec0`, 129 B — 908 self on render threads):
 //!
 //! Scans the contiguous 18 KiB pointer array `0xdb40..0x12180` (2,248 pointers)

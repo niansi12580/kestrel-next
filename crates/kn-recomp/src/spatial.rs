@@ -1,4 +1,4 @@
-//! Clean-room Rust surgical recompilation of hot spatial culling kernels:
+//! Clean-room native Rust SIMD hot-function detours for hot spatial culling kernels:
 //!
 //! - `SpatialRadiusCullAvx2` (`+0x54c03e0`, 71 insns — #18 hottest self across
 //!   the entire title binary): SoA 3D radius cull emitting indices and squared

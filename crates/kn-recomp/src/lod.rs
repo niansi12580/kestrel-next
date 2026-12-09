@@ -1,4 +1,4 @@
-//! Clean-room Rust surgical recompilation of the title engine's hot LOD scale &
+//! Clean-room native Rust hot-function detours for the title engine's hot LOD scale &
 //! multiplier lookup functions:
 //!
 //! - `ComputeLodScale` (`+0x5070530`, 104 B — #15 hottest self across the

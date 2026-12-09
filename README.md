@@ -24,7 +24,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 <br><br>
 <sub><b>WORKS TODAY</b></sub><br>
-<img alt="Uncapped 60 to 120+ FPS" src="https://img.shields.io/badge/frame%20rate-uncapped%2060--120%2B%20fps-2EA043?style=flat-square">
+<img alt="30 to 58 FPS 4K native, 65 to 90+ FPS with Frame Generation, uncapped clock" src="https://img.shields.io/badge/frame%20rate-30--58%20fps%204K%20native%20%C2%B7%2065--90%2B%20w%2F%20FG%20(uncapped)-2EA043?style=flat-square">
 <img alt="5.1 to 6.6 GB RAM" src="https://img.shields.io/badge/memory-5.1--6.6%20GB%20RAM%20(16%20GB%20PC%20ready)-0969DA?style=flat-square">
 <img alt="AMD FSR 4.1.2 and 3.1.6 with Frame Generation" src="https://img.shields.io/badge/AMD%20FSR%204.1.2%20%2B%203.1.6-upscaling%20%C2%B7%202%C3%97%20FG%20%C2%B7%20Anti--Lag%202-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="DLSS 4.5 Super Resolution, DLAA and Frame Generation" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%202%C3%97--4%C3%97%20FG%20%C2%B7%20Reflex-76B900?style=flat-square&logo=nvidia&logoColor=white">
@@ -33,6 +33,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 <img alt="DirectStorage 4x parallel SSD" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Rebindable keyboard and mouse with key prompts" src="https://img.shields.io/badge/keyboard%20%26%20mouse-1%3A1%20aim%20%C2%B7%20map%20drag%20%C2%B7%20key%20prompts-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=flat-square&logo=xbox&logoColor=white">
+<img alt="DualSense, DualSense Edge and DualShock 4 native HID over USB and Bluetooth" src="https://img.shields.io/badge/DualSense%20%C2%B7%20DualShock%204-USB%20%26%20BT%20%C2%B7%20adaptive%20triggers%20%C2%B7%20PS%20prompts-003791?style=flat-square&logo=playstation&logoColor=white">
 <img alt="In-game mouse settings menu and HUD" src="https://img.shields.io/badge/in--game%20overlay-F9%20stats%20%C2%B7%20F10%20mouse%20menu-D97706?style=flat-square">
 <img alt="Hardware doctor check" src="https://img.shields.io/badge/PC%20doctor-one--click%20check-2EA043?style=flat-square">
 <img alt="OpenXR 1.1 Stereoscopic 6DoF PCVR" src="https://img.shields.io/badge/OpenXR%201.1%20PCVR-6DoF%20hands%20%C2%B7%20controller%20aim-0284C7?style=flat-square">

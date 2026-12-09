@@ -361,7 +361,7 @@ mod windows_gdi {
         let ss_h = height_px.saturating_mul(2).max(2);
         let font_px = (((ss_h as f32) * 0.84).round() as i32).max(8);
 
-        let mut out_w = 0u32;
+        let out_w: u32;
         let mut alpha = Vec::new();
 
         // SAFETY: DC, font, and DIB section are owned by this call and released before returning.
