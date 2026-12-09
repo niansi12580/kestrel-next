@@ -2221,6 +2221,27 @@ macro_rules! once {
     }};
 }
 
+/// Whether the words of the list before, and the places of their entries,
+/// are sized as a whole build sizes them for a table of `count` slots (a
+/// word and a place for each slot, one of each for an empty table). A build
+/// from the list before reads and writes both by an entry's index, so a
+/// list whose sizes are others is built whole, as one short of records is.
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
+}
+
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
+/// vertex span for a huge draw.
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    match last.checked_mul(stride) {
+        Some(len) => len <= size,
+        None => false,
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -5607,10 +5628,28 @@ impl State {
             built.bytes.clear();
             let (count, shape_id) = tablefill::entries_with_shape(described, &mut built.entries)?;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let same_shape = (shape_id != 0 && built.shape_id == shape_id)
+            let same_shape = (shape_id != 0 && built.shape_id == shape_id && built.entries.len() == built.before.len())
                 || (built.entries.len() == built.before.len()
                     && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0));
-            let from_before = from_before && count == built.count && same_shape;
+            if from_before
+                && same_shape
+                && (built.records.len() != built.entries.len()
+                    || !sized_for(count, built.words.len(), built.at.len()))
+            {
+                once!(
+                    entries = built.entries.len(),
+                    records = built.records.len(),
+                    words = built.words.len(),
+                    at = built.at.len(),
+                    count,
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
+                );
+            }
+            let from_before = from_before
+                && count == built.count
+                && same_shape
+                && built.records.len() == built.entries.len()
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6557,7 +6596,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -6810,9 +6849,28 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // The ray-traced indirect lighting is clamped all the same
+            // (`crate::indirect::GUARDED`): one bad record of it runs for
+            // seconds. If its clamp cannot be recorded, as made.
+            let guarded = (kind == DISPATCH && parts.is_none())
+                .then(|| p.stages.first())
+                .flatten()
+                .is_some_and(|stage| crate::indirect::guarded(stage.shader.hash.as_str()))
+                .then(|| {
+                    crate::indirect::bound_guarded(
+                        list,
+                        (&args.buffer, offset),
+                        stride,
+                        max,
+                        counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                    )
+                })
+                .flatten();
+            let unclamped = parts.is_none() && guarded.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if guarded.is_some() {
+                guarded
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -7764,5 +7822,25 @@ mod host_input_views_tests {
         assert_eq!(state.host_heaps, [0x1111, 0x2222]);
         assert_eq!(state.host_roots, [0, 0]);
         assert_eq!(state.host_pipeline, 0);
+    }
+
+    #[test]
+    fn words_or_places_of_another_size_do_not_carry() {
+        use super::sized_for;
+        assert!(sized_for(7, 7, 7));
+        assert!(sized_for(0, 1, 1));
+        assert!(!sized_for(7, 6, 6));
+        assert!(!sized_for(7, 8, 8));
+        assert!(!sized_for(7, 7, 6));
+        assert!(!sized_for(0, 0, 0));
+    }
+
+    #[test]
+    fn rectangles_vertices_fit_refuses_wrapping_range() {
+        use super::vertices_fit;
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64);
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(vertices_fit(100, 300, 16, 6400));
     }
 }

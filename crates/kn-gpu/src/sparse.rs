@@ -459,10 +459,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
-    // Whether any mapping or unmapping is of the pieces' buffers, which the copy queue writes.
-    let mut geometry_any = false;
+    // Whether a chunk of the pieces' buffers is among those mapped or unmapped.
+    let mut geometry_maps = false;
+    let mut geometry_unmaps = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -475,8 +474,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
-            geometry_any |= e.class == Class::Geometry;
+            geometry_maps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -497,7 +495,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
-            geometry_any |= e.class == Class::Geometry;
+            geometry_unmaps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -508,7 +506,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
-            geometry_any |= e.class == Class::Geometry;
+            geometry_unmaps |= e.class == Class::Geometry && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -523,6 +521,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
+    let geometry_any = should_signal_geometry_tiles(geometry_maps, geometry_unmaps);
     // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
     // or unmaps theirs. D3D12's debug layer calls a mapping of a resource while another queue
     // has writes to it in the air a race (message 1047; issue 698 saw 41 of them before a
@@ -538,13 +537,17 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if geometry_any {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+const fn should_signal_geometry_tiles(geometry_maps: bool, geometry_unmaps: bool) -> bool {
+    geometry_maps || geometry_unmaps
 }
 
 const fn should_tiles_wait_for_copies(
@@ -665,6 +668,14 @@ mod tests {
         assert!(!should_tiles_wait_for_copies(false, true, true, true));
         // `KN_TILES_AFTER_COPIES=0` disables the wait.
         assert!(!should_tiles_wait_for_copies(true, true, true, false));
+    }
+
+    #[test]
+    fn geometry_only_unmap_signals_tile_fence() {
+        assert!(should_signal_geometry_tiles(true, false));
+        assert!(should_signal_geometry_tiles(false, true));
+        assert!(should_signal_geometry_tiles(true, true));
+        assert!(!should_signal_geometry_tiles(false, false));
     }
 
     #[test]
