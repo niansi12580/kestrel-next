@@ -2028,11 +2028,20 @@ fn presents_ahead_line() {
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
+/// 5-second accumulator of [`CARD_CLOCK_US`] so `KN_CARD_TIMES=1` (`-ProfileGpu`)
+/// prints the GPU dual-queue clock ledger at `INFO` alongside `cardzones::report()`.
+static CARD_CLOCK_5S: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
+    let raw: [u64; 6] = std::array::from_fn(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed));
+    for (acc, &v) in CARD_CLOCK_5S.iter().zip(&raw) {
+        acc.fetch_add(v, Ordering::Relaxed);
+    }
     let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        raw.map(|v| v as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -14748,9 +14757,24 @@ impl Meter {
             );
             let line_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             crate::listfast::line(line_frames);
+            crate::barriers::coalesce_line(line_frames);
             crate::draw::table_cache_line_ended();
             crate::threadcpu::report(line_frames);
             crate::list::record_priority_line();
+            let cc5: [f64; 6] = std::array::from_fn(|i| {
+                CARD_CLOCK_5S[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / line_frames.max(1.0)
+            });
+            if crate::cardzones::times() {
+                let [idle, behind, stood, both, graphics, compute] = cc5;
+                let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+                tracing::info!(
+                    "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
+                     {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
+                     had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
+                     something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
+                     the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms"
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

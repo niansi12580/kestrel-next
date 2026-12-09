@@ -41,8 +41,11 @@ param(
     [string]$FsrFgVersion = '',
     [string]$MouseSens = '',
     [switch]$ProfileCpu,
+    [switch]$ProfileGpu,
     [ValidateSet('', '0', '1')]
     [string]$FastList = '',
+    [ValidateSet('', '0', '1')]
+    [string]$BarrierCoalesce = '',
     [string]$LogFilter = 'info'
 )
 
@@ -336,7 +339,11 @@ if ($ProfileCpu) {
     $envVars['KN_THREAD_CPU']    = '1'
     $envVars['KN_THREAD_SAMPLE'] = '1'
 }
-if ($FastList -ne '')                    { $envVars['KN_FAST_LIST']        = $FastList }
+if ($ProfileGpu) {
+    $envVars['KN_CARD_TIMES'] = '1'
+}
+if ($FastList -ne '')                    { $envVars['KN_FAST_LIST']            = $FastList }
+if ($BarrierCoalesce -ne '')             { $envVars['KN_OPT_BARRIER_COALESCE'] = $BarrierCoalesce }
 
 foreach ($k in $envVars.Keys) {
     Set-Item -LiteralPath ("Env:" + $k) -Value $envVars[$k]
@@ -374,9 +381,11 @@ $quotedArgs = ($cliArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' 
 
 $vrTag   = if ($Vr) { ', VR=ON' } else { '' }
 $profTag = if ($ProfileCpu) { ', PROFILE_CPU=ON' } else { '' }
+$gpuTag  = if ($ProfileGpu) { ', PROFILE_GPU=ON' } else { '' }
 $listTag = if ($FastList -ne '') { ", FAST_LIST=$FastList" } else { '' }
+$barTag  = if ($BarrierCoalesce -ne '') { ", BARRIER_COALESCE=$BarrierCoalesce" } else { '' }
 Write-Host ''
-Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue$vrTag$profTag$listTag)..." -ForegroundColor Cyan
+Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue$vrTag$profTag$gpuTag$listTag$barTag)..." -ForegroundColor Cyan
 Write-Host "  Hotkeys: F10 = Settings (Mouse/Keys) | F9 = Perf HUD | V / F7 = Camera & Cockpit | F8 = Veh Cam Center | F6 = Mouse Lock | [ / ] = Sens | Alt+Enter = Borderless"
 if ($Vr) {
     Write-Host "  VR Keys: F11 = Recenter Headset View | Ctrl+F11 = Toggle Immersive 6DoF / 3D Cinema Screen | F10 = Live VR Settings" -ForegroundColor Green

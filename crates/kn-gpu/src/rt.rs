@@ -306,6 +306,37 @@ fn parse_rt_env(raw: &str) -> Option<bool> {
     }
 }
 
+/// Whether static bottom-level prebuilt structures rehydrated into the layer's
+/// `Slab` force `PREFER_FAST_TRACE` (`0x4`) so per-frame `RayQuery` traversal
+/// visits higher-quality SAH BVH nodes (`KN_RT_FAST_TRACE_STATIC`, default `true`).
+fn fast_trace_static_rehydrate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = kn_core::env_var("KN_RT_FAST_TRACE_STATIC")
+            .ok()
+            .and_then(|raw| parse_rt_env(&raw))
+            .unwrap_or(true);
+        tracing::info!(
+            on,
+            "perf: static rehydrated DXR BLAS PREFER_FAST_TRACE upgrade (KN_RT_FAST_TRACE_STATIC)"
+        );
+        on
+    })
+}
+
+/// Upgrades a static bottom-level rehydrated BLAS's build flags for optimal
+/// per-frame ray traversal (`PREFER_FAST_TRACE`, clearing `PERFORM_UPDATE`,
+/// `PREFER_FAST_BUILD`, and unused `ALLOW_UPDATE` on immutable `Slab` meshes).
+#[inline]
+fn upgrade_rehydrate_build_flags(flags: u32, top: bool, fast_trace: bool) -> u32 {
+    let base = flags & !0x20; // Always clear PERFORM_UPDATE on a full rehydrate build
+    if !top && fast_trace {
+        (base & !(0x01 | 0x08)) | 0x04
+    } else {
+        base
+    }
+}
+
 /// Whether idempotent `RehydrateRaytracingAccelerationStructureBatched2X`
 /// calls targeting an already-built, live, unchanged prebuilt BLAS are skipped
 /// in O(1) (`KN_RT_REHYDRATE_DEDUP`, default on; `=0`/`off` forces full rebuild).
@@ -3070,7 +3101,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             rebuilt_in_batch.insert(dest);
         }
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = upgrade_rehydrate_build_flags(
+                job.flags,
+                job.top,
+                fast_trace_static_rehydrate_enabled(),
+            );
             if let Some(incoming) = parsed_incoming {
                 job.rehydrate_recipe = Some(build_rehydrate_recipe(incoming));
             }
@@ -6506,5 +6541,18 @@ mod rehydrate_dedup_tests {
             }
             assert!(code.is_some(), "{name} produced no bytecode");
         }
+    }
+
+    #[test]
+    fn upgrade_rehydrate_build_flags_sets_prefer_fast_trace_on_static_blas_only() {
+        use super::upgrade_rehydrate_build_flags;
+        // Static bottom-level rehydrate (`top = false`) clears PERFORM_UPDATE (0x20),
+        // PREFER_FAST_BUILD (0x08), and ALLOW_UPDATE (0x01), and sets PREFER_FAST_TRACE (0x04),
+        // preserving ALLOW_COMPACTION (0x02) / MINIMIZE_MEMORY (0x10).
+        assert_eq!(upgrade_rehydrate_build_flags(0x00, false, true), 0x04);
+        assert_eq!(upgrade_rehydrate_build_flags(0x20 | 0x08 | 0x01 | 0x02, false, true), 0x04 | 0x02);
+        // Top-level or disabled knob only clears PERFORM_UPDATE (0x20).
+        assert_eq!(upgrade_rehydrate_build_flags(0x20 | 0x08 | 0x01, true, true), 0x08 | 0x01);
+        assert_eq!(upgrade_rehydrate_build_flags(0x20 | 0x08, false, false), 0x08);
     }
 }

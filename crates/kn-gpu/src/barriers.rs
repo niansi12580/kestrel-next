@@ -135,6 +135,100 @@ const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x
 const ACCESS_IMAGE: u32 =
     0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
 
+/// Read-only `D3D12_BARRIER_ACCESS` bits (excludes `ACCESS_COMMON == 0`,
+/// `ACCESS_NO_ACCESS`, and all write accesses: `RENDER_TARGET`,
+/// `UNORDERED_ACCESS`, `DEPTH_STENCIL_WRITE`, `STREAM_OUTPUT`, `COPY_DEST`,
+/// `RESOLVE_DEST`, `RTAS_WRITE`).
+const PURE_READ_ACCESSES: u32 =
+    0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
+
+#[inline]
+pub(crate) fn is_pure_read_access(access: u32) -> bool {
+    access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && (access & !PURE_READ_ACCESSES) == 0
+}
+
+/// Whether lossless `BarrierX` & legacy buffer barrier elision + global
+/// barrier coalescing is enabled (`KN_OPT_BARRIER_COALESCE`, default `true`).
+pub(crate) fn barrier_coalesce_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match kn_core::env_var("KN_OPT_BARRIER_COALESCE") {
+            Ok(raw) => {
+                let s = raw.trim();
+                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+            }
+            Err(_) => true,
+        };
+        tracing::info!(
+            on,
+            "perf: lossless BarrierX RAR elision & global barrier coalescing (KN_OPT_BARRIER_COALESCE)"
+        );
+        on
+    })
+}
+
+/// Global counters for `KN_OPT_BARRIER_COALESCE`:
+/// `[0]` raw buffer/twin global entries, `[1]` emitted global barriers,
+/// `[2]` RAR buffer entries elided, `[3]` split-begin buffer entries elided,
+/// `[4]` duplicate/dominated/same-sync globals coalesced, `[5]` empty `Barrier()` COM calls skipped.
+static COALESCE_STATS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[derive(Clone, Copy, Default)]
+struct TlsCoalesceStats {
+    ticks: u8,
+    counts: [u64; 6],
+}
+
+thread_local! {
+    static TLS_COALESCE: std::cell::Cell<TlsCoalesceStats> =
+        const { std::cell::Cell::new(TlsCoalesceStats { ticks: 0, counts: [0; 6] }) };
+}
+
+#[inline]
+pub(crate) fn note_coalesce_stats(delta: [u64; 6]) {
+    TLS_COALESCE.with(|cell| {
+        let mut s = cell.get();
+        for (dst, d) in s.counts.iter_mut().zip(delta) {
+            *dst += d;
+        }
+        s.ticks = s.ticks.wrapping_add(1);
+        if (s.ticks & 63) == 0 {
+            for (atom, &val) in COALESCE_STATS.iter().zip(&s.counts) {
+                if val != 0 {
+                    atom.fetch_add(val, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            s.counts = [0; 6];
+        }
+        cell.set(s);
+    });
+}
+
+/// Logs per-frame global barrier reduction every 5-second report window.
+pub(crate) fn coalesce_line(frames: f64) {
+    if !barrier_coalesce_enabled() || frames <= 0.0 {
+        return;
+    }
+    let vals: [u64; 6] =
+        std::array::from_fn(|i| COALESCE_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [raw, emitted, rar, split_begin, merged, empty_skipped] = vals;
+    if raw == 0 && empty_skipped == 0 {
+        return;
+    }
+    let saved = raw.saturating_sub(emitted);
+    let pct = if raw > 0 { saved as f64 * 100.0 / raw as f64 } else { 0.0 };
+    tracing::info!(
+        "barriers (KN_OPT_BARRIER_COALESCE) per frame: {:.1} -> {:.1} global barriers (-{pct:.0}% stalls: {:.1} RAR elided, {:.1} split-begin elided, {:.1} merged/deduped, {:.1} empty Barrier calls skipped)",
+        raw as f64 / frames,
+        emitted as f64 / frames,
+        rar as f64 / frames,
+        split_begin as f64 / frames,
+        merged as f64 / frames,
+        empty_skipped as f64 / frames,
+    );
+}
+
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
 /// queue's): COMMON (SHADER_RESOURCE, COPY_DEST, COPY_SOURCE,
@@ -500,6 +594,56 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// Whether `self` strictly covers all execution sync stages and memory
+    /// accesses of `other` so `other` can be dropped without losing any
+    /// ordering or cache flush/invalidation.
+    fn dominates(&self, other: &Self) -> bool {
+        if (self.sync[0] | self.sync[1] | other.sync[0] | other.sync[1]) & SYNC_SPLIT != 0 {
+            return self == other;
+        }
+        let sync_covers = |sa: u32, sb: u32| (sa & SYNC_ALL) != 0 || (sb & !sa) == 0;
+        let access_covers = |aa: u32, ab: u32| {
+            aa == ACCESS_COMMON
+                || (ab != ACCESS_COMMON && ab != ACCESS_NO_ACCESS && (ab & !aa) == 0)
+        };
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
+    /// Combines two non-split global barriers that share the exact same
+    /// `[SyncBefore, SyncAfter]` pair whenever D3D12 accepts their unioned
+    /// access pair without widening to `ACCESS_COMMON`.
+    fn try_merge_same_sync(&self, other: &Self) -> Option<Self> {
+        if self.sync != other.sync || (self.sync[0] | self.sync[1]) & SYNC_SPLIT != 0 {
+            return None;
+        }
+        if self.dominates(other) {
+            return Some(*self);
+        }
+        if other.dominates(self) {
+            return Some(*other);
+        }
+        if self.access[0] == ACCESS_COMMON
+            || other.access[0] == ACCESS_COMMON
+            || self.access[0] == ACCESS_NO_ACCESS
+            || other.access[0] == ACCESS_NO_ACCESS
+            || self.access[1] == ACCESS_NO_ACCESS
+            || other.access[1] == ACCESS_NO_ACCESS
+        {
+            return None;
+        }
+        let before = self.access[0] | other.access[0];
+        let after = if self.access[1] == ACCESS_COMMON || other.access[1] == ACCESS_COMMON {
+            ACCESS_COMMON
+        } else {
+            self.access[1] | other.access[1]
+        };
+        let merged = Self { sync: self.sync, access: [before, after] };
+        merged.global_takes().then_some(merged)
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -619,6 +763,9 @@ pub(crate) struct Read {
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
+    /// Lossless `KN_OPT_BARRIER_COALESCE` counters for this call:
+    /// `[raw, rar_elided, split_begin_elided, merged_away]`.
+    coalesce_counts: [u32; 4],
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
@@ -658,6 +805,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
+    read.coalesce_counts = [0; 4];
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -705,7 +853,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take(g);
+                        read.take_buffer(g);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -841,6 +989,84 @@ impl Read {
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
+    }
+
+    /// Deduplicates, merges same-sync entries, and prunes dominated global
+    /// barriers inside `self.kept` (`KN_OPT_BARRIER_COALESCE`).
+    fn coalesce(&mut self) {
+        if !barrier_coalesce_enabled() || self.kept.len() <= 1 {
+            return;
+        }
+        let before_len = self.kept.len();
+        let mut out: Vec<Global> = Vec::with_capacity(before_len);
+        'next: for cand in self.kept.drain(..) {
+            for existing in &mut out {
+                if existing.dominates(&cand) {
+                    continue 'next;
+                }
+                if cand.dominates(existing) {
+                    *existing = cand;
+                    continue 'next;
+                }
+                if let Some(merged) = existing.try_merge_same_sync(&cand) {
+                    *existing = merged;
+                    continue 'next;
+                }
+            }
+            out.push(cand);
+        }
+        // Second pass in case an in-place upgrade in `out` now dominates a later entry.
+        if out.len() > 1 {
+            let mut compact: Vec<Global> = Vec::with_capacity(out.len());
+            'pass2: for cand in out {
+                for existing in &mut compact {
+                    if existing.dominates(&cand) {
+                        continue 'pass2;
+                    }
+                    if cand.dominates(existing) {
+                        *existing = cand;
+                        continue 'pass2;
+                    }
+                }
+                compact.push(cand);
+            }
+            out = compact;
+        }
+        self.coalesce_counts[3] += (before_len - out.len()) as u32;
+        self.kept = out;
+    }
+
+    /// A buffer barrier entry from `GROUP_BUFFER`: when `KN_OPT_BARRIER_COALESCE`
+    /// is enabled, elides pure Read-After-Read (`RAR`) buffer records (zero write
+    /// access before or after) and split-barrier `Begin` halves (`SyncAfter == SPLIT`,
+    /// whose matching `End` half synchronizes at the deadline).
+    fn take_buffer(&mut self, g: Global) {
+        self.coalesce_counts[0] += 1;
+        if barrier_coalesce_enabled() {
+            // Split buffer barrier Begin half (`SyncAfter == SYNC_SPLIT`, `SyncBefore` valid):
+            // the matching End half (`SyncBefore == SYNC_SPLIT`) emits `FULL` at the actual
+            // synchronization deadline, so stalling early on Begin doubles GPU pipeline flushes.
+            if g.sync[1] == SYNC_SPLIT
+                && g.sync[0] != SYNC_NONE
+                && (g.sync[0] & !SYNC_IMAGE) == 0
+                && !g.orders_indirect()
+            {
+                self.coalesce_counts[2] += 1;
+                return;
+            }
+            // Pure Read -> Read buffer record: no write caches to flush and no WAR/RAW/WAW hazard.
+            if g.known()
+                && g.sync[0] != SYNC_NONE
+                && g.sync[1] != SYNC_NONE
+                && !g.orders_indirect()
+                && is_pure_read_access(g.access[0])
+                && is_pure_read_access(g.access[1])
+            {
+                self.coalesce_counts[1] += 1;
+                return;
+            }
+        }
+        self.take(g);
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1116,8 +1342,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
+        let had_raw_globals = read.coalesce_counts[0] > 0;
         read.widen();
         read.host_access();
+        read.coalesce();
+        let empty_skipped = u64::from(
+            had_raw_globals && read.kept.is_empty() && read.textures.is_empty(),
+        );
+        note_coalesce_stats([
+            u64::from(read.coalesce_counts[0]),
+            read.kept.len() as u64,
+            u64::from(read.coalesce_counts[1]),
+            u64::from(read.coalesce_counts[2]),
+            u64::from(read.coalesce_counts[3]),
+            empty_skipped,
+        ]);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1752,5 +1991,88 @@ mod tests {
 
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn lossless_barrier_coalesce_elides_rar_merges_same_sync_and_preserves_indirect_and_writes() {
+        // 1. Pure Read -> Read buffer barriers (neither ACCESS_COMMON nor write bits) are elided,
+        //    except when ordering ExecuteIndirect (preserved for indirect clamp widening).
+        assert!(is_pure_read_access(0x80)); // SHADER_RESOURCE
+        assert!(is_pure_read_access(0x1 | 0x2 | 0x4 | 0x80 | 0x800)); // VB|CB|IB|SRV|COPY_SRC
+        assert!(!is_pure_read_access(ACCESS_COMMON)); // 0 = any access (includes writes!)
+        assert!(!is_pure_read_access(ACCESS_NO_ACCESS));
+        assert!(!is_pure_read_access(ACCESS_UNORDERED_ACCESS));
+        assert!(!is_pure_read_access(ACCESS_COPY_DEST));
+        assert!(!is_pure_read_access(0x8000)); // RTAS_WRITE
+
+        let records = [
+            // RAR #1: Compute SRV -> Pixel SRV + CBV (must be elided)
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, 0x10],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | 0x2],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Split-begin buffer barrier (must be elided because split-end synchronizes)
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x1004,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Write -> Read #1: Compute UAV -> Compute SRV
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x2000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Write -> Read #2 (duplicate of #1 on another buffer -> must coalesce into 1)
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x3000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Write -> Read #3 (same sync [COMPUTE, COMPUTE], adds CONSTANT_BUFFER 0x2 -> merges into #1)
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, 0x2],
+                resource: 0x4000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Indirect argument barrier (even if pure read, orders_indirect must NEVER be elided!)
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT],
+                resource: 0x5000,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        let grp = Group {
+            kind: GROUP_BUFFER,
+            count: records.len() as u32,
+            records: records.as_ptr().cast(),
+        };
+        let mut r = Read::default();
+        read(1, (&raw const grp).cast(), &mut r);
+        assert_eq!(r.coalesce_counts[0], 6, "6 raw buffer entries");
+        assert_eq!(r.coalesce_counts[1], 1, "1 RAR buffer entry elided");
+        assert_eq!(r.coalesce_counts[2], 1, "1 split-begin buffer entry elided");
+        assert!(r.orders_indirect, "ExecuteIndirect ordering flag must be preserved");
+        r.widen();
+        r.host_access();
+        r.coalesce();
+        // Remaining 4 entries collapse into 2 globals:
+        //   (a) merged [COMPUTE, COMPUTE] UAV -> SRV|CBV
+        //   (b) widened [COMPUTE, EXECUTE_INDIRECT|COMPUTE] SRV -> INDIRECT|SRV
+        assert_eq!(r.kept.len(), 2, "expected 2 coalesced globals, got {:?}", r.kept);
+        assert_eq!(r.coalesce_counts[3], 2, "2 duplicate/same-sync globals merged away");
     }
 }

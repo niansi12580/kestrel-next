@@ -1271,6 +1271,42 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Pure read-only legacy `D3D12_RESOURCE_STATES` bits (`VERTEX_AND_CONSTANT`,
+/// `INDEX`, `DEPTH_READ`, `NON_PIXEL_SHADER_RESOURCE`, `PIXEL_SHADER_RESOURCE`,
+/// `INDIRECT_ARGUMENT`, `COPY_SOURCE`, `RESOLVE_SOURCE`, `SHADING_RATE_SOURCE`).
+/// Excludes `COMMON (0)` and all write states (`UNORDERED_ACCESS`, `COPY_DEST`,
+/// `STREAM_OUT`, `RENDER_TARGET`, `DEPTH_WRITE`, `RAYTRACING_ACCELERATION_STRUCTURE`).
+const LEGACY_PURE_READ_STATES: u32 =
+    0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x100_0000;
+
+/// Whether a legacy `ResourceBarrier` entry targeting a title buffer requires a
+/// fallback global `UAV_BARRIER`. When `coalesce` (`KN_OPT_BARRIER_COALESCE`) is
+/// true, skips `BEGIN_ONLY` split halves (matching texture handling) and pure
+/// non-zero Read -> Read buffer transitions.
+#[inline]
+fn legacy_buffer_barrier_needs_uav(b: &Barrier, coalesce: bool) -> bool {
+    if b.kind == 1 {
+        return false;
+    }
+    if !coalesce {
+        return true;
+    }
+    match b.kind {
+        2 => true,
+        0 => {
+            const BEGIN_ONLY: u32 = 1;
+            if b.flags & BEGIN_ONLY != 0 {
+                return false;
+            }
+            let before = (b.second >> 32) as u32;
+            let after = b.last as u32;
+            let pure_read = |s: u32| s != 0 && (s & !LEGACY_PURE_READ_STATES) == 0;
+            !(pure_read(before) && pure_read(after))
+        }
+        _ => true,
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _rec = crate::recstat::guard();
@@ -1284,10 +1320,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
+        let coalesce = crate::barriers::barrier_coalesce_enabled();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            legacy_buffer_barrier_needs_uav(b, coalesce)
+                && !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
@@ -3242,5 +3281,26 @@ mod exclusive_cell_tests {
             elapsed < Duration::from_millis(500),
             "priority-inversion stall detected: single-core HIGHEST vs LOWEST handoff took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn legacy_buffer_barrier_elides_split_begin_and_pure_rar_only() {
+        use super::{Barrier, legacy_buffer_barrier_needs_uav};
+        let mk_trans = |flags: u32, before: u32, after: u32| Barrier {
+            kind: 0,
+            flags,
+            first: 0x1000usize as *const _,
+            second: u64::from(before) << 32,
+            last: u64::from(after),
+        };
+        // Split BEGIN_ONLY (flags = 1) elided when coalescing is active.
+        assert!(!legacy_buffer_barrier_needs_uav(&mk_trans(1, 0x8, 0x40), true));
+        assert!(legacy_buffer_barrier_needs_uav(&mk_trans(2, 0x8, 0x40), true)); // END_ONLY kept
+        // Pure Read -> Read (NON_PIXEL_SRV 0x40 -> PIXEL_SRV|CBV 0x81) elided.
+        assert!(!legacy_buffer_barrier_needs_uav(&mk_trans(0, 0x40, 0x81), true));
+        // UAV (0x8) or COMMON (0) transitions MUST emit UAV_BARRIER.
+        assert!(legacy_buffer_barrier_needs_uav(&mk_trans(0, 0x8, 0x40), true));
+        assert!(legacy_buffer_barrier_needs_uav(&mk_trans(0, 0x40, 0x8), true));
+        assert!(legacy_buffer_barrier_needs_uav(&mk_trans(0, 0, 0x40), true));
     }
 }

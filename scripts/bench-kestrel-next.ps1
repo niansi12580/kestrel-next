@@ -27,7 +27,10 @@ param(
     [string]$Console = '',
     [ValidateSet('', '0', '1')]
     [string]$FastList = '',
+    [ValidateSet('', '0', '1')]
+    [string]$BarrierCoalesce = '',
     [switch]$NoProfileCpu,
+    [switch]$ProfileGpu,
 
     [string]$OutMarkdown = '',
     [switch]$SaveReport,
@@ -146,6 +149,7 @@ $Script:RxPacing = 'times between presents over (?<p_frames>\d+) frames:\s+short
 $Script:RxFps = '(?<fps>\d+(?:\.\d+)?)\s+fps,\s+(?<ms>\d+(?:\.\d+)?)\s+ms/frame\s+\((?:(?<rec>\d+(?:\.\d+)?)\s+ms\s+recording(?:\s*[\[\(](?<calls>\d+(?:\.\d+)?)(?<calls_unit>[kKmM])?(?:\s*calls)?[^\]\)]*[\]\)])?\s*[;,]\s*)?(?<prep>\d+(?:\.\d+)?)\s+ms\s+preparing:\s+copies\s+(?<copy_ms>\d+(?:\.\d+)?)\s+ms\s+(?<copy_mb>\d+(?:\.\d+)?)\s+MB;\s+(?<gpu>\d+(?:\.\d+)?)\s+ms\s+on\s+the\s+GPU(?:;\s+(?<pres_wait>\d+(?:\.\d+)?)\s+ms\s+presenting)?(?:;\s+(?<back_ms>\d+(?:\.\d+)?)\s+ms\s+copying\s+back\s+(?<back_mb>\d+(?:\.\d+)?)\s+MB)?[^\)]*\),\s+(?<draws>\d+(?:\.\d+)?)\s+draws/frame(?:;\s+dropped\s+per\s+frame:\s+(?<dropped>\d+(?:\.\d+)?)\s+without\s+a\s+host\s+pipeline\s+\((?<making>\d+)\s+being\s+made\))?'
 
 $Script:RxSubmitZonesPresent = 'submit path per frame[^:]*:.*?\bthe title''s present\s+(?<sz_pres>\d+(?:\.\d+)?)\s+ms'
+$Script:RxBarriersCoalesce   = 'barriers \(KN_OPT_BARRIER_COALESCE\) per frame:\s+(?<b_raw>\d+(?:\.\d+)?)\s+->\s+(?<b_emit>\d+(?:\.\d+)?)\s+global barriers\s+\(-(?<b_pct>\d+(?:\.\d+)?)% stalls:\s+(?<b_rar>\d+(?:\.\d+)?)\s+RAR elided,\s+(?<b_sb>\d+(?:\.\d+)?)\s+split-begin elided,\s+(?<b_mrg>\d+(?:\.\d+)?)\s+merged/deduped,\s+(?<b_emp>\d+(?:\.\d+)?)\s+empty Barrier calls skipped\)'
 $Script:RxBinders = 'threads that bind draws:\s+(?<binders>\d+),\s+(?<bind_pct>\d+(?:\.\d+)?)%\s+together(?:\s+\((?<bind_sched_ms>\d+(?:\.\d+)?)\s+ms/frame\s+scheduled\s+CPU\))?'
 
 $Script:RxSplitDrawBinders = 'draw-binders(?:\s*\((?<db_meta>[^\)]*)\))?:\s*title\s+(?<db_title>\d+(?:\.\d+)?)%\s*\|\s*kestrel[-_]next(?:\.exe)?\s+(?<db_kn>\d+(?:\.\d+)?)%\s*\|\s*d3d(?:12)?\+(?:drv|driver)\s+(?<db_d3d>\d+(?:\.\d+)?)%\s*\|\s*os\s+(?<db_os>\d+(?:\.\d+)?)%'
@@ -277,6 +281,10 @@ function Step-ParserLine {
             BinderThreads    = $null
             BinderCpuPct     = $null
             BinderSchedMs    = $null
+            HasBarriers      = $false
+            BarriersRaw      = $null
+            BarriersEmit     = $null
+            BarriersEmptySk  = $null
             HasDrawSplit    = $false
             DbTitlePct      = 0.0
             DbKnPct         = 0.0
@@ -302,6 +310,14 @@ function Step-ParserLine {
             $State.LastInterval.PresentWaitMs    = $szPres
             $State.LastInterval.NonPresentWallMs = [Math]::Max(0.0, $State.LastInterval.Ms - $szPres)
             $State.LastInterval.EngineWallMs     = [Math]::Max(0.0, $State.LastInterval.Ms - $szPres - $State.LastInterval.PrepMs - $State.LastInterval.GpuMs - $State.LastInterval.BackMs)
+            return $null
+        }
+
+        if ($line -match $Script:RxBarriersCoalesce) {
+            $State.LastInterval.HasBarriers     = $true
+            $State.LastInterval.BarriersRaw     = ConvertTo-DoubleInvariant $Matches['b_raw']
+            $State.LastInterval.BarriersEmit    = ConvertTo-DoubleInvariant $Matches['b_emit']
+            $State.LastInterval.BarriersEmptySk = ConvertTo-DoubleInvariant $Matches['b_emp']
             return $null
         }
 
@@ -520,6 +536,12 @@ function Build-BenchmarkSummary {
     $schedItems    = @($binderItems | Where-Object { $null -ne $_.BinderSchedMs })
     $avgBindSched  = if ($schedItems.Count -gt 0) { Get-Average ([double[]]@($schedItems | ForEach-Object { [double]$_.BinderSchedMs })) } else { $null }
 
+    $barItems      = @($selected | Where-Object { $_.HasBarriers -and $null -ne $_.BarriersEmit })
+    $hasBarriers   = ($barItems.Count -gt 0)
+    $avgBarRaw     = if ($hasBarriers) { Get-Average ([double[]]@($barItems | ForEach-Object { [double]$_.BarriersRaw })) } else { $null }
+    $avgBarEmit    = if ($hasBarriers) { Get-Average ([double[]]@($barItems | ForEach-Object { [double]$_.BarriersEmit })) } else { $null }
+    $avgBarEmptySk = if ($hasBarriers) { Get-Average ([double[]]@($barItems | ForEach-Object { [double]$_.BarriersEmptySk })) } else { $null }
+
     $dbItems = @($selected | Where-Object { $_.HasDrawSplit })
     $hasDb   = ($dbItems.Count -gt 0)
     $dbSplit = if ($hasDb) {
@@ -592,6 +614,10 @@ function Build-BenchmarkSummary {
         AvgBinderThreads    = $avgBinderN
         AvgBinderCpuPct     = $avgBinderPc
         AvgBinderSchedMs    = $avgBindSched
+        HasBarriers         = $hasBarriers
+        AvgBarriersRaw      = $avgBarRaw
+        AvgBarriersEmit     = $avgBarEmit
+        AvgBarriersEmptySk  = $avgBarEmptySk
         DrawBinderSplit     = $dbSplit
         OtherBusySplit      = $obSplit
         AvgProcessRamMb     = if ($State.ProcessRamMb.Count -gt 0) { Get-Average ([double[]]$State.ProcessRamMb.ToArray()) } else { $null }
@@ -682,6 +708,12 @@ function Format-SingleReport {
             (Fmt-Num $S.AvgRecMs '0.00' ' ms/f'), $callsTag, (Fmt-Num $perT '0.00' ' ms')))
     } else {
         $lines.Add("    8-Thread Recording Sum     : n/a (classic pre-v0.13 log format)")
+    }
+    if ($S.HasBarriers -and $null -ne $S.AvgBarriersRaw -and $null -ne $S.AvgBarriersEmit) {
+        $bPct = if ($S.AvgBarriersRaw -gt 0) { (($S.AvgBarriersRaw - $S.AvgBarriersEmit) / $S.AvgBarriersRaw) * 100.0 } else { 0.0 }
+        $lines.Add(("    Global Barriers / Frame    : {0} -> {1} (-{2} stalls, {3} empty Barrier calls skipped)" -f `
+            (Fmt-Num $S.AvgBarriersRaw '0.0'), (Fmt-Num $S.AvgBarriersEmit '0.0'), `
+            (Fmt-Num $bPct '0' '%'), (Fmt-Num $S.AvgBarriersEmptySk '0.0')))
     }
     if ($S.HasPresentWait -and $null -ne $S.AvgPresentWaitMs -and $S.AvgFrameMs -gt 0) {
         $gpuShare = (($S.AvgPresentWaitMs + $S.AvgGpuMs) / $S.AvgFrameMs) * 100.0
@@ -825,6 +857,9 @@ function Format-DeltaTable {
             Add-DeltaRow -Metric 'Recording Calls/f'  -BVal $Base.AvgCallsK         -CVal $Cand.AvgCallsK         -Fmt '0.0'  -Unit 'k'   -Polarity 'Context'
         }
     }
+    if ($Base.HasBarriers -or $Cand.HasBarriers) {
+        Add-DeltaRow -Metric 'Global Barriers Emitted/f' -BVal $Base.AvgBarriersEmit -CVal $Cand.AvgBarriersEmit -Fmt '0.0' -Unit '' -Polarity 'LowerBetter'
+    }
     Add-DeltaRow -Metric 'Preparing CPU (ms/f)'       -BVal $Base.AvgPrepMs         -CVal $Cand.AvgPrepMs         -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
     Add-DeltaRow -Metric 'Copy Upload (ms/f)'         -BVal $Base.AvgCopyMs         -CVal $Cand.AvgCopyMs         -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
     Add-DeltaRow -Metric 'Submit Fence Wait (ms/f)'   -BVal $Base.AvgGpuMs          -CVal $Cand.AvgGpuMs          -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
@@ -919,6 +954,10 @@ function Build-MarkdownReport {
     if ($Primary.HasRec) {
         $cTag = if ($null -ne $Primary.AvgCallsK) { " ($($Primary.AvgCallsK.ToString('0.0', $Inv))k calls/f, ~$(Fmt-Num ($Primary.AvgRecMs / 8.0) '0.00' ' ms')/thread @ 8T)" } else { '' }
         $md.Add("| 8-Thread Recording Sum (ms/f) | $(Fmt-Num $Primary.AvgRecMs '0.00' ' ms')$cTag |")
+    }
+    if ($Primary.HasBarriers -and $null -ne $Primary.AvgBarriersRaw -and $null -ne $Primary.AvgBarriersEmit) {
+        $bPct = if ($Primary.AvgBarriersRaw -gt 0) { (($Primary.AvgBarriersRaw - $Primary.AvgBarriersEmit) / $Primary.AvgBarriersRaw) * 100.0 } else { 0.0 }
+        $md.Add("| Global Barriers / Frame | $(Fmt-Num $Primary.AvgBarriersRaw '0.0') -> $(Fmt-Num $Primary.AvgBarriersEmit '0.0') (-$(Fmt-Num $bPct '0' '%') stalls, $(Fmt-Num $Primary.AvgBarriersEmptySk '0.0') empty Barrier calls skipped) |")
     }
     $md.Add("| Preparing Submit Wall (ms/f) | $(Fmt-Num $Primary.AvgPrepMs '0.00' ' ms') |")
     $md.Add("| Copy Uploads (ms/f) | $(Fmt-Num $Primary.AvgCopyMs '0.00' ' ms') ($(Fmt-Num $Primary.AvgCopyMb '0.00' ' MB/f')) |")
@@ -1056,6 +1095,9 @@ if ($runningProcs.Count -gt 0 -and -not $ForceNewLaunch) {
     if (-not $NoProfileCpu) {
         $launchArgs.Add('-ProfileCpu')
     }
+    if ($ProfileGpu) {
+        $launchArgs.Add('-ProfileGpu')
+    }
     if ($GameDir) {
         $launchArgs.Add('-GameDir')
         $launchArgs.Add(('"' + $GameDir + '"'))
@@ -1067,6 +1109,10 @@ if ($runningProcs.Count -gt 0 -and -not $ForceNewLaunch) {
     if ($FastList -ne '') {
         $launchArgs.Add('-FastList')
         $launchArgs.Add($FastList)
+    }
+    if ($BarrierCoalesce -ne '') {
+        $launchArgs.Add('-BarrierCoalesce')
+        $launchArgs.Add($BarrierCoalesce)
     }
 
     $launchStart = Get-Date
