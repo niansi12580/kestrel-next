@@ -158,9 +158,9 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.default.titles_own" => Some("游戏默认"),
             "menu.unit.seconds" => Some("秒"),
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限帧率"),
-            "menu.choice.fsr_4" => Some("FSR 4 (画质优先)"),
-            "menu.choice.fsr_3_1" => Some("FSR 3.1 (高帧率模式)"),
-            "menu.default.fsr_version" => Some("自动：支持显卡优先 FSR 4.1.2，否则 3.1.6"),
+            "menu.choice.fsr_4" => Some("FSR 4.1.2 (画质优先)"),
+            "menu.choice.fsr_3_1" => Some("FSR 3.1.6 (高帧率模式)"),
+            "menu.default.fsr_version" => Some("自动 (优先 4.1.2)"),
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
             "menu.choice.vr_hud_panel" => Some("悬浮面板"),
@@ -508,9 +508,9 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.default.titles_own" => Some("遊戲預設"),
             "menu.unit.seconds" => Some("秒"),
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限幀率"),
-            "menu.choice.fsr_4" => Some("FSR 4 (畫質優先)"),
-            "menu.choice.fsr_3_1" => Some("FSR 3.1 (高幀率模式)"),
-            "menu.default.fsr_version" => Some("自動：支援顯示卡優先 FSR 4.1.2，否則 3.1.6"),
+            "menu.choice.fsr_4" => Some("FSR 4.1.2 (畫質優先)"),
+            "menu.choice.fsr_3_1" => Some("FSR 3.1.6 (高幀率模式)"),
+            "menu.default.fsr_version" => Some("自動 (優先 4.1.2)"),
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
             "menu.choice.vr_hud_panel" => Some("懸浮面板"),
@@ -681,9 +681,9 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.default.titles_own" => Some("the title's own"),
             "menu.unit.seconds" => Some("s"),
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("Uncapped"),
-            "menu.choice.fsr_4" => Some("FSR 4 (Quality)"),
-            "menu.choice.fsr_3_1" => Some("FSR 3.1 (High-FPS Mode)"),
-            "menu.default.fsr_version" => Some("Auto: FSR 4.1.2 on supported GPUs, else 3.1.6"),
+            "menu.choice.fsr_4" => Some("FSR 4.1.2 (Quality)"),
+            "menu.choice.fsr_3_1" => Some("FSR 3.1.6 (High-FPS Mode)"),
+            "menu.default.fsr_version" => Some("Auto (prefer 4.1.2)"),
             "menu.choice.vr_immersive" => Some("Immersive 6DoF"),
             "menu.choice.vr_screen" => Some("3D Cinema Screen"),
             "menu.choice.vr_hud_panel" => Some("Floating Panel"),
@@ -1036,8 +1036,8 @@ mod tests {
 
         assert_eq!(lookup_in(zh, "setting.fsr_version.label"), Some("FSR 版本"));
         assert_eq!(lookup_in(en, "setting.fsr_version.label"), Some("FSR Version"));
-        assert_eq!(lookup_in(zh, "menu.choice.fsr_4"), Some("FSR 4 (画质优先)"));
-        assert_eq!(lookup_in(zh, "menu.choice.fsr_3_1"), Some("FSR 3.1 (高帧率模式)"));
+        assert_eq!(lookup_in(zh, "menu.choice.fsr_4"), Some("FSR 4.1.2 (画质优先)"));
+        assert_eq!(lookup_in(zh, "menu.choice.fsr_3_1"), Some("FSR 3.1.6 (高帧率模式)"));
         assert!(
             lookup_in(zh, "setting.fsr_version.about")
                 .is_some_and(|s| s.contains("FSR 4.1.2") && s.contains("3.1"))

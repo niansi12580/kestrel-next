@@ -2052,6 +2052,12 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Wall-clock microseconds spent blocked inside `IDXGISwapChain::Present`
+/// (or frame-generation presentation handoff) since the last frame-rate tick.
+/// With async late submission (`late()`), GPU flip-queue backpressure lands
+/// here rather than in `Host::submit`'s fence wait (`SUBMISSION_US[1]`).
+static PRESENT_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
@@ -14470,10 +14476,12 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
+        // Of a frame, ms preparing submissions, ms waiting for GPU fences in submit,
+        // and ms blocked inside SwapChain::Present (DXGI flip-queue GPU backpressure).
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let present_ms = PRESENT_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
         let (rec_ms, rec_calls_k) = crate::recstat::take_frame_stats(frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
@@ -14733,7 +14741,7 @@ impl Meter {
             );
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({rec_ms:.1} ms recording [{rec_calls_k:.1}k calls]; {cpu:.1} ms preparing: \
-                 copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), \
+                 copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms on the GPU; {present_ms:.1} ms presenting; {back_ms:.1} ms copying back {back_mb:.1} MB), \
                  {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host pipeline ({making} being made), \
                  {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
@@ -16077,12 +16085,14 @@ impl Host {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("VR: Kestrel-Next's frame generation is off while VR output is on"));
         }
-        if !crate::vr::active()
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
-        {
-            crate::rt::on_present();
-            p.meter.frame(p.hwnd);
-            return Some(false);
+        if !crate::vr::active() {
+            let fg_called = std::time::Instant::now();
+            if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+                PRESENT_WAIT_US.fetch_add(fg_called.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::rt::on_present();
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -16237,8 +16247,10 @@ impl Host {
                 crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
+                let elapsed = called.elapsed();
+                PRESENT_WAIT_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, elapsed);
                 }
             }
             crate::rt::on_present();

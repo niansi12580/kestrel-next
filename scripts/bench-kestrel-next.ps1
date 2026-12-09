@@ -143,9 +143,10 @@ $Script:RxFastList  = '(?:KN_FAST_LIST|fast[-_ ]list)(?:=|[^\r\n]*?\b(?:on|enabl
 
 $Script:RxPacing = 'times between presents over (?<p_frames>\d+) frames:\s+shortest (?<p_min>\d+(?:\.\d+)?) ms,\s+median (?<p_med>\d+(?:\.\d+)?),\s+95th percentile (?<p_95>\d+(?:\.\d+)?),\s+99th (?<p_99>\d+(?:\.\d+)?),\s+longest (?<p_max>\d+(?:\.\d+)?)'
 
-$Script:RxFps = '(?<fps>\d+(?:\.\d+)?)\s+fps,\s+(?<ms>\d+(?:\.\d+)?)\s+ms/frame\s+\((?:(?<rec>\d+(?:\.\d+)?)\s+ms\s+recording(?:\s*[\[\(](?<calls>\d+(?:\.\d+)?)(?<calls_unit>[kKmM])?(?:\s*calls)?[^\]\)]*[\]\)])?\s*[;,]\s*)?(?<prep>\d+(?:\.\d+)?)\s+ms\s+preparing:\s+copies\s+(?<copy_ms>\d+(?:\.\d+)?)\s+ms\s+(?<copy_mb>\d+(?:\.\d+)?)\s+MB;\s+(?<gpu>\d+(?:\.\d+)?)\s+ms\s+on\s+the\s+GPU(?:;\s+(?<back_ms>\d+(?:\.\d+)?)\s+ms\s+copying\s+back\s+(?<back_mb>\d+(?:\.\d+)?)\s+MB)?[^\)]*\),\s+(?<draws>\d+(?:\.\d+)?)\s+draws/frame(?:;\s+dropped\s+per\s+frame:\s+(?<dropped>\d+(?:\.\d+)?)\s+without\s+a\s+host\s+pipeline\s+\((?<making>\d+)\s+being\s+made\))?'
+$Script:RxFps = '(?<fps>\d+(?:\.\d+)?)\s+fps,\s+(?<ms>\d+(?:\.\d+)?)\s+ms/frame\s+\((?:(?<rec>\d+(?:\.\d+)?)\s+ms\s+recording(?:\s*[\[\(](?<calls>\d+(?:\.\d+)?)(?<calls_unit>[kKmM])?(?:\s*calls)?[^\]\)]*[\]\)])?\s*[;,]\s*)?(?<prep>\d+(?:\.\d+)?)\s+ms\s+preparing:\s+copies\s+(?<copy_ms>\d+(?:\.\d+)?)\s+ms\s+(?<copy_mb>\d+(?:\.\d+)?)\s+MB;\s+(?<gpu>\d+(?:\.\d+)?)\s+ms\s+on\s+the\s+GPU(?:;\s+(?<pres_wait>\d+(?:\.\d+)?)\s+ms\s+presenting)?(?:;\s+(?<back_ms>\d+(?:\.\d+)?)\s+ms\s+copying\s+back\s+(?<back_mb>\d+(?:\.\d+)?)\s+MB)?[^\)]*\),\s+(?<draws>\d+(?:\.\d+)?)\s+draws/frame(?:;\s+dropped\s+per\s+frame:\s+(?<dropped>\d+(?:\.\d+)?)\s+without\s+a\s+host\s+pipeline\s+\((?<making>\d+)\s+being\s+made\))?'
 
-$Script:RxBinders = 'threads that bind draws:\s+(?<binders>\d+),\s+(?<bind_pct>\d+(?:\.\d+)?)%\s+together'
+$Script:RxSubmitZonesPresent = 'submit path per frame[^:]*:.*?\bthe title''s present\s+(?<sz_pres>\d+(?:\.\d+)?)\s+ms'
+$Script:RxBinders = 'threads that bind draws:\s+(?<binders>\d+),\s+(?<bind_pct>\d+(?:\.\d+)?)%\s+together(?:\s+\((?<bind_sched_ms>\d+(?:\.\d+)?)\s+ms/frame\s+scheduled\s+CPU\))?'
 
 $Script:RxSplitDrawBinders = 'draw-binders(?:\s*\((?<db_meta>[^\)]*)\))?:\s*title\s+(?<db_title>\d+(?:\.\d+)?)%\s*\|\s*kestrel[-_]next(?:\.exe)?\s+(?<db_kn>\d+(?:\.\d+)?)%\s*\|\s*d3d(?:12)?\+(?:drv|driver)\s+(?<db_d3d>\d+(?:\.\d+)?)%\s*\|\s*os\s+(?<db_os>\d+(?:\.\d+)?)%'
 $Script:RxSplitOtherBusy   = 'other-busy(?:\s*\((?<ob_meta>[^\)]*)\))?:\s*title\s+(?<ob_title>\d+(?:\.\d+)?)%\s*\|\s*kestrel[-_]next(?:\.exe)?\s+(?<ob_kn>\d+(?:\.\d+)?)%\s*\|\s*d3d(?:12)?\+(?:drv|driver)\s+(?<ob_d3d>\d+(?:\.\d+)?)%\s*\|\s*os\s+(?<ob_os>\d+(?:\.\d+)?)%'
@@ -239,36 +240,43 @@ function Step-ParserLine {
         $copyMs  = ConvertTo-DoubleInvariant $Matches['copy_ms']
         $copyMb  = ConvertTo-DoubleInvariant $Matches['copy_mb']
         $gpuMs   = ConvertTo-DoubleInvariant $Matches['gpu']
+        $hasPres = -not [string]::IsNullOrEmpty($Matches['pres_wait'])
+        $presMs  = if ($hasPres) { ConvertTo-DoubleInvariant $Matches['pres_wait'] } else { $null }
         $backMs  = ConvertTo-DoubleInvariant $Matches['back_ms']
         $backMb  = ConvertTo-DoubleInvariant $Matches['back_mb']
         $draws   = ConvertTo-DoubleInvariant $Matches['draws']
         $dropped = ConvertTo-DoubleInvariant $Matches['dropped']
 
-        $recVal = if ($hasRec) { [double]$recMs } else { 0.0 }
-        $unaccountedMs   = [Math]::Max(0.0, $ms - $recVal - $prepMs - $gpuMs - $backMs)
+        $presVal         = if ($hasPres) { [double]$presMs } else { 0.0 }
+        $nonPresentWall  = [Math]::Max(0.0, $ms - $presVal)
         $nonSubmitWallMs = [Math]::Max(0.0, $ms - $prepMs - $gpuMs - $backMs)
+        $engineWallMs    = [Math]::Max(0.0, $ms - $presVal - $prepMs - $gpuMs - $backMs)
 
         $iv = [pscustomobject]@{
-            Index           = $State.Intervals.Count
-            Timestamp       = $ts
-            Fps             = $fps
-            Ms              = $ms
-            HasRec          = $hasRec
-            RecMs           = $recMs
-            CallsK          = $callsK
-            PrepMs          = $prepMs
-            CopyMs          = $copyMs
-            CopyMb          = $copyMb
-            GpuMs           = $gpuMs
-            BackMs          = $backMs
-            BackMb          = $backMb
-            UnaccountedMs   = $unaccountedMs
-            NonSubmitWallMs = $nonSubmitWallMs
-            Draws           = $draws
-            Dropped         = $dropped
-            Pacing          = $State.PendingPacing
-            BinderThreads   = $null
-            BinderCpuPct    = $null
+            Index            = $State.Intervals.Count
+            Timestamp        = $ts
+            Fps              = $fps
+            Ms               = $ms
+            HasRec           = $hasRec
+            RecMs            = $recMs
+            CallsK           = $callsK
+            PrepMs           = $prepMs
+            CopyMs           = $copyMs
+            CopyMb           = $copyMb
+            GpuMs            = $gpuMs
+            HasPresentWait   = $hasPres
+            PresentWaitMs    = $presMs
+            BackMs           = $backMs
+            BackMb           = $backMb
+            NonPresentWallMs = $nonPresentWall
+            EngineWallMs     = $engineWallMs
+            NonSubmitWallMs  = $nonSubmitWallMs
+            Draws            = $draws
+            Dropped          = $dropped
+            Pacing           = $State.PendingPacing
+            BinderThreads    = $null
+            BinderCpuPct     = $null
+            BinderSchedMs    = $null
             HasDrawSplit    = $false
             DbTitlePct      = 0.0
             DbKnPct         = 0.0
@@ -288,9 +296,21 @@ function Step-ParserLine {
     }
 
     if ($null -ne $State.LastInterval) {
+        if (-not $State.LastInterval.HasPresentWait -and $line -match $Script:RxSubmitZonesPresent) {
+            $szPres = ConvertTo-DoubleInvariant $Matches['sz_pres']
+            $State.LastInterval.HasPresentWait   = $true
+            $State.LastInterval.PresentWaitMs    = $szPres
+            $State.LastInterval.NonPresentWallMs = [Math]::Max(0.0, $State.LastInterval.Ms - $szPres)
+            $State.LastInterval.EngineWallMs     = [Math]::Max(0.0, $State.LastInterval.Ms - $szPres - $State.LastInterval.PrepMs - $State.LastInterval.GpuMs - $State.LastInterval.BackMs)
+            return $null
+        }
+
         if ($line -match $Script:RxBinders) {
             $State.LastInterval.BinderThreads = [int](ConvertTo-DoubleInvariant $Matches['binders'])
             $State.LastInterval.BinderCpuPct  = ConvertTo-DoubleInvariant $Matches['bind_pct']
+            if (-not [string]::IsNullOrEmpty($Matches['bind_sched_ms'])) {
+                $State.LastInterval.BinderSchedMs = ConvertTo-DoubleInvariant $Matches['bind_sched_ms']
+            }
             return $null
         }
 
@@ -339,11 +359,11 @@ function Step-ParserLine {
                 if ($part -match '^(?<m>.+?)\s+(?<p>\d+(?:\.\d+)?)%$') {
                     $mName = $Matches['m'].Trim().ToLowerInvariant()
                     $pVal  = ConvertTo-DoubleInvariant $Matches['p']
-                    if ($mName -match 'no host module|title') {
+                    if ($mName -match 'no host module|title|^kn-image-') {
                         $tPct += $pVal
                     } elseif ($mName -match 'kestrel-next|the layer') {
                         $knPct += $pVal
-                    } elseif ($mName -match 'd3d12|dxgi|amdxc|atidxx|nvwgf|nvldd|igd|vkd3d') {
+                    } elseif ($mName -match 'd3d12|dxgi|amdxc|atidxx|nvwgf|nvldd|igd|vkd3d|amd_fidelityfx|ffx|nvngx') {
                         $d3dPct += $pVal
                     } else {
                         $osPct += $pVal
@@ -471,10 +491,15 @@ function Build-BenchmarkSummary {
     [double[]]$copyMbA  = @($selected | ForEach-Object { [double]$_.CopyMb })
     [double[]]$gpuArr   = @($selected | ForEach-Object { [double]$_.GpuMs })
     [double[]]$backArr  = @($selected | ForEach-Object { [double]$_.BackMs })
-    [double[]]$unaccArr = @($selected | ForEach-Object { [double]$_.UnaccountedMs })
+    [double[]]$engArr   = @($selected | ForEach-Object { [double]$_.EngineWallMs })
+    [double[]]$npwArr   = @($selected | ForEach-Object { [double]$_.NonPresentWallMs })
     [double[]]$nswArr   = @($selected | ForEach-Object { [double]$_.NonSubmitWallMs })
     [double[]]$drawsArr = @($selected | ForEach-Object { [double]$_.Draws })
     [double[]]$drawsSrt = @($drawsArr | Sort-Object)
+
+    $presItems  = @($selected | Where-Object { $_.HasPresentWait -and $null -ne $_.PresentWaitMs })
+    $hasPres    = ($presItems.Count -gt 0)
+    $avgPresMs  = if ($hasPres) { Get-Average ([double[]]@($presItems | ForEach-Object { [double]$_.PresentWaitMs })) } else { $null }
 
     $recItems   = @($selected | Where-Object { $_.HasRec -and $null -ne $_.RecMs })
     $hasRec     = ($recItems.Count -gt 0)
@@ -488,10 +513,12 @@ function Build-BenchmarkSummary {
     $avgP99Ms    = if ($hasPacing) { Get-Average ([double[]]@($pacingItems | ForEach-Object { [double]$_.Pacing.P99Ms })) } else { $null }
     $totalFrames = if ($hasPacing) { ($pacingItems | ForEach-Object { $_.Pacing.Frames } | Measure-Object -Sum).Sum } else { 0 }
 
-    $binderItems = @($selected | Where-Object { $null -ne $_.BinderCpuPct })
-    $hasBinders  = ($binderItems.Count -gt 0)
-    $avgBinderN  = if ($hasBinders) { Get-Average ([double[]]@($binderItems | ForEach-Object { [double]$_.BinderThreads })) } else { $null }
-    $avgBinderPc = if ($hasBinders) { Get-Average ([double[]]@($binderItems | ForEach-Object { [double]$_.BinderCpuPct })) } else { $null }
+    $binderItems   = @($selected | Where-Object { $null -ne $_.BinderCpuPct })
+    $hasBinders    = ($binderItems.Count -gt 0)
+    $avgBinderN    = if ($hasBinders) { Get-Average ([double[]]@($binderItems | ForEach-Object { [double]$_.BinderThreads })) } else { $null }
+    $avgBinderPc   = if ($hasBinders) { Get-Average ([double[]]@($binderItems | ForEach-Object { [double]$_.BinderCpuPct })) } else { $null }
+    $schedItems    = @($binderItems | Where-Object { $null -ne $_.BinderSchedMs })
+    $avgBindSched  = if ($schedItems.Count -gt 0) { Get-Average ([double[]]@($schedItems | ForEach-Object { [double]$_.BinderSchedMs })) } else { $null }
 
     $dbItems = @($selected | Where-Object { $_.HasDrawSplit })
     $hasDb   = ($dbItems.Count -gt 0)
@@ -555,12 +582,16 @@ function Build-BenchmarkSummary {
         AvgCopyMs           = Get-Average $copyArr
         AvgCopyMb           = Get-Average $copyMbA
         AvgGpuMs            = Get-Average $gpuArr
+        HasPresentWait      = $hasPres
+        AvgPresentWaitMs    = $avgPresMs
         AvgBackMs           = Get-Average $backArr
-        AvgUnaccountedMs    = Get-Average $unaccArr
+        AvgNonPresentWallMs = if ($hasPres) { Get-Average $npwArr } else { $null }
+        AvgEngineWallMs     = if ($hasPres) { Get-Average $engArr } else { $null }
         AvgNonSubmitWallMs  = Get-Average $nswArr
         HasBinders          = $hasBinders
         AvgBinderThreads    = $avgBinderN
         AvgBinderCpuPct     = $avgBinderPc
+        AvgBinderSchedMs    = $avgBindSched
         DrawBinderSplit     = $dbSplit
         OtherBusySplit      = $obSplit
         AvgProcessRamMb     = if ($State.ProcessRamMb.Count -gt 0) { Get-Average ([double[]]$State.ProcessRamMb.ToArray()) } else { $null }
@@ -624,27 +655,52 @@ function Format-SingleReport {
     }
 
     $lines.Add("--------------------------------------------------------------------------------")
-    $lines.Add("  FRAME CPU / GPU LEDGER (per frame)")
-    if ($S.HasRec) {
-        $callsTag = if ($null -ne $S.AvgCallsK) { " [{0}k calls/frame]" -f ($S.AvgCallsK.ToString('0.0', $Inv)) } else { '' }
-        $lines.Add(("    Recording CPU (v0.13+)     : {0}{1}" -f (Fmt-Num $S.AvgRecMs '0.00' ' ms/f'), $callsTag))
-    } else {
-        $lines.Add("    Recording CPU (v0.13+)     : n/a (classic pre-v0.13 log format)")
+    $lines.Add("  FRAME WALL-CLOCK & PARALLEL CPU LEDGER (per frame)")
+    if ($S.HasPresentWait -and $null -ne $S.AvgPresentWaitMs) {
+        $presShare = if ($S.AvgFrameMs -gt 0) { ($S.AvgPresentWaitMs / $S.AvgFrameMs) * 100.0 } else { 0.0 }
+        $lines.Add(("    Present Flip-Queue Wait    : {0} ({1} of frame — GPU backpressure)" -f `
+            (Fmt-Num $S.AvgPresentWaitMs '0.00' ' ms/f'), (Fmt-Num $presShare '0.0' '%')))
+        $lines.Add(("    CPU Wall Outside Present   : {0} (~{1} CPU ceiling)" -f `
+            (Fmt-Num $S.AvgNonPresentWallMs '0.00' ' ms/f'), `
+            (Fmt-Num $(if ($S.AvgNonPresentWallMs -gt 0.1) { 1000.0 / $S.AvgNonPresentWallMs } else { 0.0 }) '0' ' fps')))
     }
-    $lines.Add(("    Preparing Submit CPU       : {0}" -f (Fmt-Num $S.AvgPrepMs '0.00' ' ms/f')))
+    $lines.Add(("    Preparing Submit Wall      : {0}" -f (Fmt-Num $S.AvgPrepMs '0.00' ' ms/f')))
     $lines.Add(("      └─ Copy Uploads          : {0} ({1})" -f (Fmt-Num $S.AvgCopyMs '0.00' ' ms/f'), (Fmt-Num $S.AvgCopyMb '0.00' ' MB/f')))
-    $lines.Add(("    GPU Wait                   : {0}" -f (Fmt-Num $S.AvgGpuMs '0.00' ' ms/f')))
+    $lines.Add(("    Submit Fence Wait (GPU)    : {0}" -f (Fmt-Num $S.AvgGpuMs '0.00' ' ms/f')))
     if ($S.AvgBackMs -gt 0.001) {
         $lines.Add(("    GPU Readback               : {0}" -f (Fmt-Num $S.AvgBackMs '0.00' ' ms/f')))
     }
-    $lines.Add(("    Unaccounted Title / Other  : {0}" -f (Fmt-Num $S.AvgUnaccountedMs '0.00' ' ms/f')))
+    if ($S.HasPresentWait -and $null -ne $S.AvgEngineWallMs) {
+        $lines.Add(("    Engine / Parallel Overlap  : {0}" -f (Fmt-Num $S.AvgEngineWallMs '0.00' ' ms/f')))
+    } else {
+        $lines.Add(("    Non-Submit Wall (Title+Pr) : {0}" -f (Fmt-Num $S.AvgNonSubmitWallMs '0.00' ' ms/f')))
+    }
+    if ($S.HasRec) {
+        $callsTag = if ($null -ne $S.AvgCallsK) { " [{0}k calls/f]" -f ($S.AvgCallsK.ToString('0.0', $Inv)) } else { '' }
+        $perT = $S.AvgRecMs / 8.0
+        $lines.Add(("    8-Thread Recording Sum     : {0}{1} (~{2}/thread @ 8T)" -f `
+            (Fmt-Num $S.AvgRecMs '0.00' ' ms/f'), $callsTag, (Fmt-Num $perT '0.00' ' ms')))
+    } else {
+        $lines.Add("    8-Thread Recording Sum     : n/a (classic pre-v0.13 log format)")
+    }
+    if ($S.HasPresentWait -and $null -ne $S.AvgPresentWaitMs -and $S.AvgFrameMs -gt 0) {
+        $gpuShare = (($S.AvgPresentWaitMs + $S.AvgGpuMs) / $S.AvgFrameMs) * 100.0
+        $diag = if ($gpuShare -ge 45.0) {
+            "GPU-BOUND ({0}% waiting on GPU flip/fences; CPU finishes in {1})" -f `
+                ($gpuShare.ToString('0.0', $Inv)), (Fmt-Num $S.AvgNonPresentWallMs '0.00' ' ms/f')
+        } else {
+            "CPU / ENGINE-BOUND (GPU wait only {0}% of frame)" -f ($gpuShare.ToString('0.0', $Inv))
+        }
+        $lines.Add(("    Bottleneck Diagnosis       : {0}" -f $diag))
+    }
 
     if ($S.HasBinders -or $null -ne $S.DrawBinderSplit -or $null -ne $S.OtherBusySplit) {
         $lines.Add("--------------------------------------------------------------------------------")
         $lines.Add("  SAMPLED MODULE CPU SPLIT (KN_THREAD_CPU / KN_THREAD_SAMPLE)")
         if ($S.HasBinders) {
-            $lines.Add(("    Threads Binding Draws      : {0} threads ({1} combined core CPU)" -f `
-                (Fmt-Num $S.AvgBinderThreads '0.0'), (Fmt-Num $S.AvgBinderCpuPct '0.0' '%')))
+            $schedTag = if ($null -ne $S.AvgBinderSchedMs) { ", {0} scheduled CPU" -f (Fmt-Num $S.AvgBinderSchedMs '0.00' ' ms/f') } else { '' }
+            $lines.Add(("    Threads Binding Draws      : {0} threads ({1} combined core CPU{2})" -f `
+                (Fmt-Num $S.AvgBinderThreads '0.0'), (Fmt-Num $S.AvgBinderCpuPct '0.0' '%'), $schedTag))
         }
         if ($null -ne $S.DrawBinderSplit) {
             $db = $S.DrawBinderSplit
@@ -759,20 +815,20 @@ function Format-DeltaTable {
         Add-DeltaRow -Metric 'Present p95 (ms)'       -BVal $Base.AvgPresentP95Ms   -CVal $Cand.AvgPresentP95Ms   -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
         Add-DeltaRow -Metric 'Present p99 (ms)'       -BVal $Base.AvgPresentP99Ms   -CVal $Cand.AvgPresentP99Ms   -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
     }
+    if ($Base.HasPresentWait -or $Cand.HasPresentWait) {
+        Add-DeltaRow -Metric 'Present GPU Wait (ms/f)'  -BVal $Base.AvgPresentWaitMs    -CVal $Cand.AvgPresentWaitMs    -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
+        Add-DeltaRow -Metric 'CPU Wall Ex-Present (ms)' -BVal $Base.AvgNonPresentWallMs -CVal $Cand.AvgNonPresentWallMs -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
+    }
     if ($Base.HasRec -or $Cand.HasRec) {
-        Add-DeltaRow -Metric 'Recording CPU (ms/f)'   -BVal $Base.AvgRecMs          -CVal $Cand.AvgRecMs          -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
+        Add-DeltaRow -Metric '8T Recording Sum (ms/f)'  -BVal $Base.AvgRecMs          -CVal $Cand.AvgRecMs          -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
         if ($null -ne $Base.AvgCallsK -or $null -ne $Cand.AvgCallsK) {
             Add-DeltaRow -Metric 'Recording Calls/f'  -BVal $Base.AvgCallsK         -CVal $Cand.AvgCallsK         -Fmt '0.0'  -Unit 'k'   -Polarity 'Context'
         }
     }
     Add-DeltaRow -Metric 'Preparing CPU (ms/f)'       -BVal $Base.AvgPrepMs         -CVal $Cand.AvgPrepMs         -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
     Add-DeltaRow -Metric 'Copy Upload (ms/f)'         -BVal $Base.AvgCopyMs         -CVal $Cand.AvgCopyMs         -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
-    Add-DeltaRow -Metric 'GPU Wait (ms/f)'            -BVal $Base.AvgGpuMs          -CVal $Cand.AvgGpuMs          -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
-    if ($Base.HasRec -eq $Cand.HasRec) {
-        Add-DeltaRow -Metric 'Unaccounted Title (ms/f)' -BVal $Base.AvgUnaccountedMs -CVal $Cand.AvgUnaccountedMs -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
-    } else {
-        Add-DeltaRow -Metric 'Non-Submit Wall (ms/f)'   -BVal $Base.AvgNonSubmitWallMs -CVal $Cand.AvgNonSubmitWallMs -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
-    }
+    Add-DeltaRow -Metric 'Submit Fence Wait (ms/f)'   -BVal $Base.AvgGpuMs          -CVal $Cand.AvgGpuMs          -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
+    Add-DeltaRow -Metric 'Non-Submit Wall (ms/f)'     -BVal $Base.AvgNonSubmitWallMs -CVal $Cand.AvgNonSubmitWallMs -Fmt '0.00' -Unit ' ms' -Polarity 'LowerBetter'
 
     if ($Base.HasBinders -or $Cand.HasBinders) {
         Add-DeltaRow -Metric 'Draw-Binder CPU Sum'    -BVal $Base.AvgBinderCpuPct   -CVal $Cand.AvgBinderCpuPct   -Fmt '0.0'  -Unit '%'   -Polarity 'PercentagePoints'
@@ -855,14 +911,23 @@ function Build-MarkdownReport {
     if ($Primary.HasPacing) {
         $md.Add("| Present p95 / p99 | $(Fmt-Num $Primary.AvgPresentP95Ms '0.00' ' ms') / $(Fmt-Num $Primary.AvgPresentP99Ms '0.00' ' ms') |")
     }
-    if ($Primary.HasRec) {
-        $cTag = if ($null -ne $Primary.AvgCallsK) { " ($($Primary.AvgCallsK.ToString('0.0', $Inv))k calls/f)" } else { '' }
-        $md.Add("| Recording CPU (ms/f) | $(Fmt-Num $Primary.AvgRecMs '0.00' ' ms')$cTag |")
+    if ($Primary.HasPresentWait -and $null -ne $Primary.AvgPresentWaitMs) {
+        $presShare = if ($Primary.AvgFrameMs -gt 0) { ($Primary.AvgPresentWaitMs / $Primary.AvgFrameMs) * 100.0 } else { 0.0 }
+        $md.Add("| Present Flip-Queue Wait (ms/f) | $(Fmt-Num $Primary.AvgPresentWaitMs '0.00' ' ms') ($(Fmt-Num $presShare '0.0' '%') of frame) |")
+        $md.Add("| CPU Wall Outside Present (ms/f) | $(Fmt-Num $Primary.AvgNonPresentWallMs '0.00' ' ms') |")
     }
-    $md.Add("| Preparing CPU (ms/f) | $(Fmt-Num $Primary.AvgPrepMs '0.00' ' ms') |")
+    if ($Primary.HasRec) {
+        $cTag = if ($null -ne $Primary.AvgCallsK) { " ($($Primary.AvgCallsK.ToString('0.0', $Inv))k calls/f, ~$(Fmt-Num ($Primary.AvgRecMs / 8.0) '0.00' ' ms')/thread @ 8T)" } else { '' }
+        $md.Add("| 8-Thread Recording Sum (ms/f) | $(Fmt-Num $Primary.AvgRecMs '0.00' ' ms')$cTag |")
+    }
+    $md.Add("| Preparing Submit Wall (ms/f) | $(Fmt-Num $Primary.AvgPrepMs '0.00' ' ms') |")
     $md.Add("| Copy Uploads (ms/f) | $(Fmt-Num $Primary.AvgCopyMs '0.00' ' ms') ($(Fmt-Num $Primary.AvgCopyMb '0.00' ' MB/f')) |")
-    $md.Add("| GPU Wait (ms/f) | $(Fmt-Num $Primary.AvgGpuMs '0.00' ' ms') |")
-    $md.Add("| Unaccounted Title / Other (ms/f) | $(Fmt-Num $Primary.AvgUnaccountedMs '0.00' ' ms') |")
+    $md.Add("| Submit Fence Wait (ms/f) | $(Fmt-Num $Primary.AvgGpuMs '0.00' ' ms') |")
+    if ($Primary.HasPresentWait -and $null -ne $Primary.AvgEngineWallMs) {
+        $md.Add("| Engine / Parallel Overlap (ms/f) | $(Fmt-Num $Primary.AvgEngineWallMs '0.00' ' ms') |")
+    } else {
+        $md.Add("| Non-Submit Wall (ms/f) | $(Fmt-Num $Primary.AvgNonSubmitWallMs '0.00' ' ms') |")
+    }
     if ($null -ne $Primary.DrawBinderSplit) {
         $db = $Primary.DrawBinderSplit
         $md.Add("| Draw-Binders IP Split | title $(Fmt-Num $db.TitlePct '0.0' '%') \| kestrel-next $(Fmt-Num $db.KnPct '0.0' '%') \| d3d12+drv $(Fmt-Num $db.D3dPct '0.0' '%') \| os $(Fmt-Num $db.OsPct '0.0' '%') |")

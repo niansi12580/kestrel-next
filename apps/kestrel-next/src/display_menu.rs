@@ -50,6 +50,7 @@ struct DisplayEntry {
 const DISPLAY_ENTRIES: &[DisplayEntry] = &[
     DisplayEntry { key: "upscaler", kind: WidgetKind::Stepper },
     DisplayEntry { key: "upscaler_mode", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "fsr_version", kind: WidgetKind::Stepper },
     DisplayEntry { key: "frame_generation", kind: WidgetKind::Stepper },
     DisplayEntry { key: "frame_generator", kind: WidgetKind::Stepper },
     DisplayEntry { key: "reflex", kind: WidgetKind::Stepper },

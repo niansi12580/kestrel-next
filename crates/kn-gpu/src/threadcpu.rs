@@ -36,6 +36,20 @@ unsafe extern "system" {
     fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
     fn Thread32First(hSnapshot: HANDLE, lpte: *mut ThreadEntry32) -> i32;
     fn Thread32Next(hSnapshot: HANDLE, lpte: *mut ThreadEntry32) -> i32;
+    fn QueryThreadCycleTime(ThreadHandle: HANDLE, CycleTime: *mut u64) -> i32;
+}
+
+#[inline(always)]
+fn rdtsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_rdtsc` is an unprivileged user-mode read of the invariant TSC.
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
 }
 
 /// What a thread was seen doing, shown beside its name in the report.
@@ -190,7 +204,9 @@ pub(crate) fn on() -> bool {
 
 struct Seen {
     at: Instant,
-    /// By thread id: its processor time so far (100 ns units) and its name.
+    tsc: u64,
+    /// By thread id: its accumulated hardware CPU cycles (`QueryThreadCycleTime`,
+    /// immune to Windows' 15.625 ms `GetThreadTimes` clock-tick blind spot) and name.
     threads: HashMap<u32, (u64, String)>,
     /// The machine's idle, kernel (idle in it) and user time so far.
     machine: (u64, u64, u64),
@@ -254,14 +270,23 @@ fn threads(known: &HashMap<u32, (u64, String)>) -> HashMap<u32, (u64, String)> {
                 let id = entry.th32_thread_id;
                 let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
                 if !thread.is_null() {
-                    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-                    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-                    if GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
+                    let mut cycles = 0u64;
+                    if QueryThreadCycleTime(thread, &mut cycles) != 0 {
                         let name = match known.get(&id) {
                             Some((_, name)) if !name.is_empty() => name.clone(),
                             _ => name_of(thread),
                         };
-                        all.insert(id, (units(kernel) + units(user), name));
+                        all.insert(id, (cycles, name));
+                    } else {
+                        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+                        if GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
+                            let name = match known.get(&id) {
+                                Some((_, name)) if !name.is_empty() => name.clone(),
+                                _ => name_of(thread),
+                            };
+                            all.insert(id, (units(kernel) + units(user), name));
+                        }
                     }
                     CloseHandle(thread);
                 }
@@ -294,19 +319,22 @@ pub(crate) fn report(frames: f64) {
     let empty = HashMap::new();
     let now = threads(known.unwrap_or(&empty));
     let machine = machine_times();
+    let now_tsc = rdtsc();
     let at = Instant::now();
-    let Some(before) = seen.replace(Seen { at, threads: now, machine }) else {
+    let Some(before) = seen.replace(Seen { at, tsc: now_tsc, threads: now, machine }) else {
         return;
     };
     let now = &seen.as_ref().expect("just put").threads;
     let wall = at.duration_since(before.at).as_secs_f64();
-    if wall <= 0.0 {
+    let wall_tsc = now_tsc.saturating_sub(before.tsc);
+    if wall <= 0.0 || wall_tsc == 0 {
         return;
     }
     // SAFETY: a plain query.
     let processors = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1);
-    // Percent of one processor over the wall time.
-    let pct = |units: u64| units as f64 / 1e7 / wall * 100.0;
+    // Exact percent of one logical processor over the wall window: both
+    // `QueryThreadCycleTime` and `_rdtsc()` count invariant hardware TSC cycles.
+    let pct = |cycles: u64| cycles as f64 * 100.0 / wall_tsc as f64;
     let mut ran: Vec<(u32, u64, &str)> = now
         .iter()
         .map(|(&id, (t, name))| (id, t.saturating_sub(before.threads.get(&id).map_or(0, |b| b.0)), name.as_str()))
@@ -370,9 +398,17 @@ pub(crate) fn report(frames: f64) {
             (binders, bound) = (binders + 1, bound + t);
         }
     }
-    tracing::info!("  threads that bind draws: {binders}, {:.0}% together", pct(bound));
+    let bind_ms = if frames > 0.0 {
+        (bound as f64 / wall_tsc as f64) * wall * 1000.0 / frames
+    } else {
+        0.0
+    };
+    tracing::info!(
+        "  threads that bind draws: {binders}, {:.0}% together ({bind_ms:.1} ms/frame scheduled CPU)",
+        pct(bound)
+    );
     if sample_on() {
-        let busiest = select_sample_targets(&ran, &roles, wall);
+        let busiest = select_sample_targets(&ran, &roles, wall_tsc);
         sample_report(&busiest, now, &roles);
     }
     let mode = background_mode();
@@ -402,36 +438,41 @@ pub(crate) fn report(frames: f64) {
 // samples that were elsewhere (a host call, a wait), to be looked up in the
 // build's symbols.
 
-/// Selects up to 8 busiest non-background, non-sampler threads (`pct >= 2.0`),
-/// guaranteeing `[binds draws]` recording threads are represented alongside
+/// Selects up to 8 busiest non-background, non-sampler threads (`pct >= 1.5`
+/// for general threads, `pct >= 0.2` for `[binds draws]` workers), guaranteeing
+/// up to 3 `[binds draws]` recording threads are represented alongside
 /// main/simulation threads whenever active.
 fn select_sample_targets(
     ran: &[(u32, u64, &str)],
     roles: &HashMap<u32, u8>,
-    wall: f64,
+    wall_tsc: u64,
 ) -> Vec<u32> {
-    if wall <= 0.0 {
+    if wall_tsc == 0 {
         return Vec::new();
     }
-    let pct = |units: u64| units as f64 / 1e7 / wall * 100.0;
+    let pct = |cycles: u64| cycles as f64 * 100.0 / wall_tsc as f64;
+    let is_binder = |id: u32| roles.get(&id).is_some_and(|b| b & Role::Record as u8 != 0);
     let eligible: Vec<u32> = ran
         .iter()
-        .filter(|r| !r.2.starts_with(BACKGROUND) && r.2 != SAMPLER_THREAD && pct(r.1) >= 2.0)
+        .filter(|r| {
+            !r.2.starts_with(BACKGROUND)
+                && r.2 != SAMPLER_THREAD
+                && pct(r.1) >= if is_binder(r.0) { 0.2 } else { 1.5 }
+        })
         .map(|r| r.0)
         .collect();
     if eligible.len() <= 8 {
         return eligible;
     }
-    let is_binder = |id: u32| roles.get(&id).is_some_and(|b| b & Role::Record as u8 != 0);
     let mut out: Vec<u32> = eligible.iter().copied().take(8).collect();
     let binder_count = out.iter().filter(|&&id| is_binder(id)).count();
-    if binder_count < 2 {
+    if binder_count < 3 {
         let extra_binders: Vec<u32> = eligible
             .iter()
             .copied()
             .skip(8)
             .filter(|&id| is_binder(id))
-            .take(2 - binder_count)
+            .take(3 - binder_count)
             .collect();
         for b in extra_binders {
             if let Some(pos) = out.iter().rposition(|&id| !is_binder(id)) {
@@ -452,9 +493,15 @@ enum SampleBucket {
     OsOther = 3,
 }
 
+/// Xbox title images prepared and loaded by `kn-loader` (`kn-image-<16hex>.dll`).
+fn is_title_module(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("kn-image-")
+}
+
 fn is_d3d12_or_driver_module(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const PATTERNS: [&str; 11] = [
+    const PATTERNS: [&str; 13] = [
         "d3d12",
         "dxgi",
         "amdxc",
@@ -466,6 +513,8 @@ fn is_d3d12_or_driver_module(name: &str) -> bool {
         "igd12",
         "sl.",
         "ffx",
+        "amd_fidelityfx",
+        "nvngx",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
 }
@@ -477,7 +526,9 @@ fn classify_rip(own: (u64, u64), modules: &[(u64, u64, String)], rip: u64) -> Sa
     let Some((_, _, name)) = module_of(modules, rip) else {
         return SampleBucket::Title;
     };
-    if is_d3d12_or_driver_module(name) {
+    if is_title_module(name) {
+        SampleBucket::Title
+    } else if is_d3d12_or_driver_module(name) {
         SampleBucket::D3d12Drv
     } else {
         SampleBucket::OsOther
@@ -826,14 +877,17 @@ mod tests {
             (0x7ffa_1170_0000, 0x7ffa_1180_0000, "nvd3dumx.dll".to_owned()),
             (0x7ffa_1190_0000, 0x7ffa_11a0_0000, "igd12umd64.dll".to_owned()),
             (0x7ffa_11b0_0000, 0x7ffa_11c0_0000, "sl.interposer.dll".to_owned()),
-            (0x7ffa_11d0_0000, 0x7ffa_11e0_0000, "amd_fidelityfx_ffx_dx12.dll".to_owned()),
+            (0x7ffa_11d0_0000, 0x7ffa_11e0_0000, "amd_fidelityfx_upscaler_dx12.dll".to_owned()),
+            (0x7ffa_11e0_0000, 0x7ffa_11f0_0000, "nvngx_dlss.dll".to_owned()),
             (0x7ffa_2000_0000, 0x7ffa_2020_0000, "ntdll.dll".to_owned()),
             (0x7ffa_2030_0000, 0x7ffa_2050_0000, "KERNELBASE.dll".to_owned()),
             (0x7ffa_2060_0000, 0x7ffa_2070_0000, "win32u.dll".to_owned()),
+            (0x7fff_2aff_0000, 0x7fff_3100_0000, "kn-image-b99f876b74d4a77f.dll".to_owned()),
         ];
 
-        // Mapped Xbox title image address outside all host modules.
+        // Mapped Xbox title image address (both unmapped and `kn-image-*.dll` host modules).
         assert_eq!(classify_rip(own, &mods, 0x0001_4012_3456), SampleBucket::Title);
+        assert_eq!(classify_rip(own, &mods, 0x7fff_2b12_3456), SampleBucket::Title);
 
         // Layer executable range `[own_base, own_end)`.
         assert_eq!(classify_rip(own, &mods, 0x7ff6_0000_0000), SampleBucket::KestrelNext);
@@ -853,6 +907,7 @@ mod tests {
             0x7ffa_1190_0200,
             0x7ffa_11b0_0200,
             0x7ffa_11d0_0200,
+            0x7ffa_11e0_0200,
         ] {
             assert_eq!(classify_rip(own, &mods, rip), SampleBucket::D3d12Drv, "rip {rip:#x}");
         }
@@ -865,8 +920,8 @@ mod tests {
 
     #[test]
     fn select_sample_targets_filters_idle_and_includes_binders_up_to_8() {
-        // 1.0s wall => 1e7 units = 100% of one core, 200_000 units = 2.0%.
-        let wall = 1.0;
+        // 10_000_000 cycles = 100% of one core => 150_000 = 1.5%, 20_000 = 0.2%.
+        let wall_tsc = 10_000_000u64;
         let ran = vec![
             (10, 9_000_000, "D3D Background Thread 0"),
             (11, 8_500_000, SAMPLER_THREAD),
@@ -879,24 +934,41 @@ mod tests {
             (7, 4_000_000, "Worker5"),
             (8, 3_800_000, "Worker6"),
             (9, 3_600_000, "Worker7"),
-            (20, 2_500_000, "subrender0"),
-            (21, 2_400_000, "subrender1"),
-            (30, 150_000, "IdleThread"), // 1.5% < 2.0%
+            (20, 60_000, "subrender0"), // 0.6% >= 0.2% binder floor
+            (21, 50_000, "subrender1"), // 0.5% >= 0.2% binder floor
+            (30, 100_000, "IdleThread"), // 1.0% < 1.5% general floor
         ];
         let mut roles = HashMap::new();
         roles.insert(20, Role::Record as u8);
         roles.insert(21, Role::Record as u8);
 
-        let targets = select_sample_targets(&ran, &roles, wall);
+        let targets = select_sample_targets(&ran, &roles, wall_tsc);
         assert_eq!(targets.len(), 8);
         assert!(!targets.contains(&10), "D3D background threads must be excluded");
         assert!(!targets.contains(&11), "sampler thread must be excluded");
-        assert!(!targets.contains(&30), "threads below 2.0% must be excluded");
+        assert!(!targets.contains(&30), "non-binder threads below 1.5% must be excluded");
         assert!(targets.contains(&1), "main thread must be retained");
         assert!(
             targets.contains(&20) && targets.contains(&21),
-            "draw-binding subrender threads must be included even when >8 other threads are busy: {targets:?}"
+            "draw-binding subrender threads must be included even at sub-percent bursts: {targets:?}"
         );
         let _ = BACKGROUND;
+    }
+
+    #[test]
+    fn query_thread_cycle_time_advances_on_short_sub_tick_burst() {
+        // SAFETY: plain query of current thread id.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let before = threads(&HashMap::new())[&me].0;
+        let mut acc = 0u64;
+        for i in 1..50_000u64 {
+            acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(i));
+        }
+        std::hint::black_box(acc);
+        let after = threads(&HashMap::new())[&me].0;
+        assert!(
+            after > before,
+            "QueryThreadCycleTime must advance across a <1ms burst without waiting for a 15.6ms OS tick ({before} -> {after})"
+        );
     }
 }
