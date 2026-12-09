@@ -1372,6 +1372,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub population: Option<Population>,
     /// From SASKOMANDO (GPL-3.0, 3c3ed03):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (about 330
@@ -2167,6 +2168,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_pos: 0x427_e850,
         pitch_offset: 0x427_f050,
     }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning density multiplier in xmm0).
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning scenario density multiplier in xmm0).
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning road vehicle density multiplier in xmm0).
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning parked vehicle density multiplier in xmm0).
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     weather_unlock: &[
@@ -2291,6 +2324,22 @@ pub struct FirstPerson {
     pub pitch_offset: usize,
 }
 
+/// Population density getter functions in the title executable (`kn_hle::population`),
+/// scaled on return to adjust ambient pedestrian crowds and road/parked traffic live.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// `CPedPopulation` desired active ped count fraction (`0..=1.0` returned in `xmm0`).
+    pub ped_desired_scale: Function,
+    /// `CPedPopulation` ambient/zone ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_density: Function,
+    /// `CPedPopulation` scenario cluster ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_scenario_density: Function,
+    /// `CVehiclePopulation` road vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_density: Function,
+    /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_parked_density: Function,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2370,6 +2419,30 @@ mod tests {
             assert_eq!(fp.cycle_call.target(), fp.cycle_view_mode);
             assert_eq!(fp.enforce_call.bytes[0], 0xE8);
             assert_eq!(fp.enforce_call.target(), fp.enforce_restrictions);
+        }
+    }
+
+    #[test]
+    fn population_hooks_have_valid_prologues_and_rip_relative_displacements() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.population)
+            .expect("1.0.2.1 population hooks");
+        assert_eq!(p.ped_desired_scale.rva, 0x4_0580);
+        assert_eq!(p.ped_density.rva, 0x4ED_4F00);
+        assert_eq!(p.ped_scenario_density.rva, 0xE_9F40);
+        assert_eq!(p.vehicle_density.rva, 0x513_F300);
+        assert_eq!(p.vehicle_parked_density.rva, 0x4F5_66A0);
+        for f in [
+            p.ped_desired_scale,
+            p.ped_density,
+            p.ped_scenario_density,
+            p.vehicle_density,
+            p.vehicle_parked_density,
+        ] {
+            assert!(f.entry.len() >= 5, "detour needs at least 5-byte prologue");
+            for &off in f.rip_relative {
+                assert!(off + 4 <= f.entry.len(), "rip_relative displacement fits in entry");
+            }
         }
     }
 }

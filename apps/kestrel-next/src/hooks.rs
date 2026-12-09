@@ -531,13 +531,37 @@ mod ui_pool_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES
+            .checked_mul(1 << 16)
+            .expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`kn_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -2616,6 +2640,153 @@ mod fp_port;
 /// vehicle camera attachment, and pause-menu first-person settings.
 pub fn first_person(blake3_hex: &str, base: usize) {
     fp_port::install(blake3_hex, base);
+}
+
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+fn install_population_group(
+    specs: &[(&str, &kn_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &kn_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> bool {
+    let mut placed = 0usize;
+    for &(name, f, hook, slot) in specs {
+        if place(name, f, hook, slot) {
+            placed += 1;
+        }
+    }
+    placed == specs.len()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live.
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = kn_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        kn_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let mut place =
+        |name: &str, f: &kn_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+            // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
+            match unsafe { kn_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+                Ok(()) => {
+                    tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                    false
+                }
+            }
+        };
+    let crowd_specs = [
+        (
+            "ped desired scale",
+            &p.ped_desired_scale,
+            ped_desired_scale_hook as *const () as usize,
+            &ORIG_PED_DESIRED_SCALE,
+        ),
+        (
+            "ped density",
+            &p.ped_density,
+            ped_density_hook as *const () as usize,
+            &ORIG_PED_DENSITY,
+        ),
+        (
+            "ped scenario density",
+            &p.ped_scenario_density,
+            ped_scenario_density_hook as *const () as usize,
+            &ORIG_PED_SCENARIO_DENSITY,
+        ),
+    ];
+    let traffic_specs = [
+        (
+            "vehicle density",
+            &p.vehicle_density,
+            vehicle_density_hook as *const () as usize,
+            &ORIG_VEHICLE_DENSITY,
+        ),
+        (
+            "vehicle parked density",
+            &p.vehicle_parked_density,
+            vehicle_parked_density_hook as *const () as usize,
+            &ORIG_VEHICLE_PARKED_DENSITY,
+        ),
+    ];
+    let crowd_ok = install_population_group(&crowd_specs, &mut place);
+    let traffic_ok = install_population_group(&traffic_specs, &mut place);
+    if !crowd_ok {
+        tracing::warn!("hook: crowd population hooks incomplete; crowd_density stays locked at 1.0");
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete; traffic_density stays locked at 1.0"
+        );
+    }
+    kn_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    kn_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+#[cfg(test)]
+mod population_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use kn_game::hooks::Function;
+
+    use super::install_population_group;
+
+    #[test]
+    fn install_population_group_requires_every_detour_in_group() {
+        static S0: AtomicUsize = AtomicUsize::new(0);
+        static S1: AtomicUsize = AtomicUsize::new(0);
+        static S2: AtomicUsize = AtomicUsize::new(0);
+        const F: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let specs = [("a", &F, 1, &S0), ("b", &F, 2, &S1), ("c", &F, 3, &S2)];
+
+        assert!(install_population_group(&specs, |_, _, _, _| true));
+        assert!(!install_population_group(&specs, |name, _, _, _| name != "b"));
+        assert!(!install_population_group(&specs, |_, _, _, _| false));
+    }
 }
 
 fn turn_limit_switch_on(val: Option<&str>) -> bool {

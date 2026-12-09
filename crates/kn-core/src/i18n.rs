@@ -181,6 +181,25 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.vignette.about" => {
                 Some("画面四角与边缘的渐晕暗角（含瞄准及高速移动时的边缘压暗）。设为“关闭”可立即移除暗角。仅支持游戏版本 1.0.2.1。")
             }
+            "setting.depth_of_field.label" => Some("景深 (DoF)"),
+            "setting.depth_of_field.about" => {
+                Some("游戏的景深背景模糊效果。设为“关”将跳过原地间接合成混合通道，无需重启立即保持远近画面清晰（版本 1.0.2.1）。")
+            }
+            "setting.draw_scale.label" => Some("绘制距离缩放"),
+            "setting.draw_scale.about" => {
+                Some("实时缩放物体与草地细节距离（20% 至 150%），并在低于 100% 时提高小物体剔除阈值以降低 CPU 绘制调用。单独设置的细节距离仍优先生效。")
+            }
+            "setting.crowd_density.label" => Some("人群密度"),
+            "setting.crowd_density.about" => {
+                Some("实时缩放环境行人与场景人群生成密度（0% 至 150%），有效降低繁华街区的 AI、骨骼蒙皮与绘制 CPU 负载。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.traffic_density.label" => Some("车流密度"),
+            "setting.traffic_density.about" => {
+                Some("实时缩放道路行驶与路边停放车辆的生成密度（0% 至 150%），降低物理模拟与绘制 CPU 负载。仅支持游戏版本 1.0.2.1。")
+            }
+            "status.population.crowd_unavailable" => Some("当前游戏版本不支持人群密度挂钩。"),
+            "status.population.traffic_unavailable" => Some("当前游戏版本不支持车流密度挂钩。"),
+            "status.population.unavailable" => Some("当前游戏版本不支持人群与车流密度挂钩。"),
             "setting.mouse_sensitivity.label" => Some("鼠标灵敏度"),
             "setting.mouse_sensitivity.about" => {
                 Some("全局鼠标视角转向速度倍率，修改后立即生效并保存至 controls.ini。")
@@ -278,6 +297,25 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.vignette.about" => {
                 Some("畫面四角與邊緣的漸暈暗角（含瞄準及高速移動時的邊緣壓暗）。設為「關閉」可立即移除暗角。僅支援遊戲版本 1.0.2.1。")
             }
+            "setting.depth_of_field.label" => Some("景深 (DoF)"),
+            "setting.depth_of_field.about" => {
+                Some("遊戲的景深背景模糊效果。設為「關」將跳過原地間接合成混合通道，無需重啟立即保持遠近畫面清晰（版本 1.0.2.1）。")
+            }
+            "setting.draw_scale.label" => Some("繪製距離縮放"),
+            "setting.draw_scale.about" => {
+                Some("即時縮放物件與草地細節距離（20% 至 150%），並在低於 100% 時提高小物件剔除門檻以降低 CPU 繪製呼叫。單獨設定的細節距離仍優先生效。")
+            }
+            "setting.crowd_density.label" => Some("人群密度"),
+            "setting.crowd_density.about" => {
+                Some("即時縮放環境行人與場景人群生成密度（0% 至 150%），有效降低繁華街區的 AI、骨骼蒙皮與繪製 CPU 負載。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.traffic_density.label" => Some("車流密度"),
+            "setting.traffic_density.about" => {
+                Some("即時縮放道路行駛與路邊停放車輛的生成密度（0% 至 150%），降低物理模擬與繪製 CPU 負載。僅支援遊戲版本 1.0.2.1。")
+            }
+            "status.population.crowd_unavailable" => Some("目前遊戲版本不支援人群密度掛鉤。"),
+            "status.population.traffic_unavailable" => Some("目前遊戲版本不支援車流密度掛鉤。"),
+            "status.population.unavailable" => Some("目前遊戲版本不支援人群與車流密度掛鉤。"),
             "setting.mouse_sensitivity.label" => Some("滑鼠靈敏度"),
             "setting.mouse_sensitivity.about" => {
                 Some("全域滑鼠視角轉向速度倍率，修改後立即生效並儲存至 controls.ini。")
@@ -374,6 +412,31 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.vignette.label" => Some("Vignette"),
             "setting.vignette.about" => {
                 Some("The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.")
+            }
+            "setting.depth_of_field.label" => Some("Depth of Field"),
+            "setting.depth_of_field.about" => {
+                Some("The title's depth of field blur. Off skips the in-place indirect composite blend immediately without restarting (build 1.0.2.1).")
+            }
+            "setting.draw_scale.label" => Some("Draw Distance Scale"),
+            "setting.draw_scale.about" => {
+                Some("Scales object and grass detail distances (20% to 150%) and raises small-object culling below 100% to cut CPU draw calls live. Explicit detail overrides still win.")
+            }
+            "setting.crowd_density.label" => Some("Crowd Density"),
+            "setting.crowd_density.about" => {
+                Some("Scales ambient pedestrian and scenario spawn density live (0% to 150%) to reduce AI, skinning, and draw CPU load in busy areas. Game build 1.0.2.1 only.")
+            }
+            "setting.traffic_density.label" => Some("Traffic Density"),
+            "setting.traffic_density.about" => {
+                Some("Scales road and parked vehicle spawn density live (0% to 150%) to reduce simulation and draw CPU load. Game build 1.0.2.1 only.")
+            }
+            "status.population.crowd_unavailable" => {
+                Some("Crowd density hooks are unavailable for this build.")
+            }
+            "status.population.traffic_unavailable" => {
+                Some("Traffic density hooks are unavailable for this build.")
+            }
+            "status.population.unavailable" => {
+                Some("Population density hooks are unavailable for this build.")
             }
             "setting.mouse_sensitivity.label" => Some("Mouse sensitivity"),
             "setting.mouse_sensitivity.about" => {
@@ -659,6 +722,17 @@ mod tests {
             "setting.fov_first_vehicle.about",
             "setting.vignette.label",
             "setting.vignette.about",
+            "setting.depth_of_field.label",
+            "setting.depth_of_field.about",
+            "setting.draw_scale.label",
+            "setting.draw_scale.about",
+            "setting.crowd_density.label",
+            "setting.crowd_density.about",
+            "setting.traffic_density.label",
+            "setting.traffic_density.about",
+            "status.population.crowd_unavailable",
+            "status.population.traffic_unavailable",
+            "status.population.unavailable",
             "setting.mouse_sensitivity.label",
             "setting.mouse_sensitivity.about",
             "setting.invert_y.label",

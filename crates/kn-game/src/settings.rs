@@ -80,6 +80,8 @@ pub enum Target {
     /// The title's vignette (`kn_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
+    /// The title's depth of field (`kn_gpu::dof`): 0 off, 1 on.
+    DepthOfField,
     /// Mouse and keyboard as in Darner (`kn_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
     /// Display language for the layer's menu, overlay and advisor
@@ -89,6 +91,13 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
+    /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
+    DrawScale,
+    /// Live ambient & scenario pedestrian crowd density multiplier (`kn_hle::population`).
+    CrowdDensity,
+    /// Live road & parked vehicle traffic density multiplier (`kn_hle::population`).
+    TrafficDensity,
 }
 
 impl Target {
@@ -117,7 +126,9 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Vignette => Some("on"),
+            Target::DepthOfField => Some("on"),
             Target::DarnerMouse => Some("off"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -125,7 +136,7 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
@@ -144,8 +155,11 @@ impl Target {
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::Vignette
+            | Target::DepthOfField
             | Target::DarnerMouse
-            | Target::Language => false,
+            | Target::Language
+            | Target::CrowdDensity
+            | Target::TrafficDensity => false,
         }
     }
 }
@@ -240,6 +254,32 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 
 /// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
 /// narrowest.
@@ -527,6 +567,36 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("KN_ADAPTIVE_LOD"),
     },
     Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw Distance Scale",
+        about: "Scales object and grass detail distances (20% to 150%) and raises small-object culling below 100% to cut CPU draw calls live. Explicit detail overrides still win.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("KN_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd Density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to reduce AI, skinning, and draw CPU load in busy areas. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("KN_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic Density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to reduce simulation and draw CPU load. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("KN_TRAFFIC_DENSITY"),
+    },
+    Setting {
         key: "wave_mode",
         page: Page::Picture,
         label: "Shader wave width",
@@ -563,6 +633,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of Field",
+        about: "The title's depth of field blur. Off skips the in-place indirect composite blend immediately without restarting (build 1.0.2.1).",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("KN_DOF"),
     },
     Setting {
         key: "darner_mouse",
@@ -753,3 +833,62 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_of_field_is_a_live_picture_switch_defaulting_to_on() {
+        let s = SETTINGS
+            .iter()
+            .find(|s| s.key == "depth_of_field")
+            .expect("depth_of_field option");
+        assert_eq!(s.page, Page::Picture);
+        assert_eq!(s.target, Target::DepthOfField);
+        assert_eq!(s.env, Some("KN_DOF"));
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.target.layer_default(), Some("on"));
+        assert!(!s.target.in_block());
+        assert_eq!(
+            s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("off", 0.0), ("on", 1.0)]
+        );
+    }
+
+    #[test]
+    fn population_and_draw_scale_settings_coexist_with_lod_scale() {
+        let keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(keys.len(), unique.len(), "every setting key must be unique");
+
+        let draw = SETTINGS.iter().find(|s| s.key == "draw_scale").expect("draw_scale");
+        assert_eq!(draw.page, Page::Picture);
+        assert_eq!(draw.target, Target::DrawScale);
+        assert_eq!(draw.when, When::Now);
+        assert_eq!(draw.env, Some("KN_DRAW_SCALE"));
+        assert_eq!(draw.target.layer_default(), Some("100%"));
+        assert!(draw.target.in_block());
+
+        for (key, target, env) in [
+            ("crowd_density", Target::CrowdDensity, "KN_CROWD_DENSITY"),
+            ("traffic_density", Target::TrafficDensity, "KN_TRAFFIC_DENSITY"),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.page, Page::Picture);
+            assert_eq!(s.target, target);
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.env, Some(env));
+            assert_eq!(s.target.layer_default(), Some("100%"));
+            assert!(!s.target.in_block());
+            assert_eq!(s.choices.first().map(|c| (c.text, c.value)), Some(("0%", 0.0)));
+            assert_eq!(s.choices.last().map(|c| (c.text, c.value)), Some(("150%", 1.50)));
+        }
+
+        // Existing `lod_scale` key in `[untested]` must remain intact for settings.ini compatibility.
+        let lod = SETTINGS.iter().find(|s| s.key == "lod_scale").expect("lod_scale");
+        assert_eq!(lod.target, Target::Field { at: 0x524, kind: Kind::F32 });
+    }
+}

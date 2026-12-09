@@ -69,6 +69,9 @@ static SCOPE_SENS_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 /// Progressive keyboard steering time constant in milliseconds (`0.0` = off).
 static SMOOTH_STEER_MS_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static SMOOTH_STEER_ENV_LOCKED: AtomicBool = AtomicBool::new(false);
+/// `wheel_phone_back` (on by default; `wheel_phone_back = 0` in `controls.ini` keeps
+/// `Ctrl` a lean key even while the phone is open at the wheel, #4559).
+static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
 static F10_SWALLOW_MB: AtomicU32 = AtomicU32::new(0);
 static CONTROLS_INI_PATH: OnceLock<PathBuf> = OnceLock::new();
 static MONO_START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -543,6 +546,9 @@ fn load_config() -> &'static Bindings {
                 .get("smooth_steering")
                 .and_then(|v| parse_smooth_steering_ms(v))
         };
+        let wheel_phone_back = custom
+            .get("wheel_phone_back")
+            .is_none_or(|v| parse_bool_flag(v, true));
 
         let bindings = build_bindings(&custom);
 
@@ -555,6 +561,7 @@ fn load_config() -> &'static Bindings {
         SCROLL_SCOPE_ZOOM.store(scope_zoom, Ordering::Relaxed);
         SCOPE_SENS_BITS.store(scope_sens.to_bits(), Ordering::Relaxed);
         SMOOTH_STEER_MS_BITS.store(smooth_steer_ms.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+        WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
 
         tracing::info!(
             sensitivity = sens,
@@ -628,6 +635,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     for vk in key_for(&["melee"], 0) {
         if vk != 0 {
             buttons.push((vk, X));
+        }
+    }
+    // `phone`: optional extra keys for D-pad Up beside `dpad_up` and `1`.
+    for vk in key_for(&["phone"], 0) {
+        if vk != 0 {
+            buttons.push((vk, UP));
         }
     }
     buttons.push((b'1', UP));
@@ -921,6 +934,11 @@ pub fn set_smooth_steering(on: bool) {
         f.reset();
     }
     save_control_setting("smooth_steering", if on { "1" } else { "0" });
+}
+
+pub fn wheel_phone_back_enabled() -> bool {
+    let _ = load_config();
+    WHEEL_PHONE_BACK.load(Ordering::Relaxed)
 }
 
 #[cfg(windows)]
@@ -1339,21 +1357,161 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     }
 }
 
+/// Shift / Ctrl (either side): the lean keys at the wheel.
+pub(super) fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+/// The generic key (Shift 0x10 / Ctrl 0x11) of a lean key, either side.
+pub(super) fn lean_side(vk: u8) -> u8 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => 0x10,
+        _ => 0x11,
+    }
+}
+
+/// Determines which lean side (`(shift_b, ctrl_b)`) acts as `B` (phone back /
+/// put-away) while the phone is open at the wheel (#4559):
+/// - Any lean side explicitly bound to `B` (Classic PC: `Ctrl -> B`) acts as `B`.
+/// - When neither lean key is explicitly bound to `B` (default `Ctrl -> RS`,
+///   `B -> R, Backspace`) and `Ctrl` is not bound to another non-stick button,
+///   `Ctrl` also acts as `B` while the phone is open so pressing `Ctrl` puts the
+///   phone away at the wheel out of the box.
+pub(super) fn wheel_phone_lean_b_sides(buttons_list: &[(u8, u32)]) -> (bool, bool) {
+    let explicit_b = |side: u8| {
+        buttons_list
+            .iter()
+            .any(|&(vk, bit)| bit == B && is_lean_key(vk) && lean_side(vk) == side)
+    };
+    let ctrl_other_action = buttons_list.iter().any(|&(vk, bit)| {
+        is_lean_key(vk)
+            && lean_side(vk) == 0x11
+            && (bit & !(LEFT_STICK | RIGHT_STICK | B)) != 0
+    });
+    let shift_b = explicit_b(0x10);
+    let ctrl_b = explicit_b(0x11) || (!shift_b && !ctrl_other_action);
+    (shift_b, ctrl_b)
+}
+
+/// How long after the last phone input (D-pad, A or B) the phone counts as open
+/// at the wheel. Past it a lean key leans again, as before.
+pub(super) const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Tracks whether the phone is likely open at the wheel: pressing D-pad Up at
+/// the wheel opens it, phone input (D-pad, A, B) keeps it open, and
+/// [`WHEEL_PHONE_IDLE`] without any — or leaving the wheel — closes it (#4559).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WheelPhone {
+    up_was_held: bool,
+    last_input: Option<Instant>,
+}
+
+impl WheelPhone {
+    pub(super) const fn new() -> Self {
+        Self {
+            up_was_held: false,
+            last_input: None,
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        now: Instant,
+        at_wheel: bool,
+        up_held: bool,
+        phone_input: bool,
+    ) -> bool {
+        if !at_wheel {
+            *self = Self::new();
+            return false;
+        }
+        if up_held && !self.up_was_held {
+            self.last_input = Some(now);
+        }
+        self.up_was_held = up_held;
+        match self.last_input {
+            Some(t) if now.duration_since(t) < WHEEL_PHONE_IDLE => {
+                if phone_input {
+                    self.last_input = Some(now);
+                }
+                true
+            }
+            _ => {
+                self.last_input = None;
+                false
+            }
+        }
+    }
+}
+
+static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone::new());
+
+fn apply_wheel_phone_back(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    phone_open: bool,
+    buttons: &mut u32,
+    left_y: &mut f32,
+) {
+    if !phone_open {
+        return;
+    }
+    let (shift_b, ctrl_b) = wheel_phone_lean_b_sides(&cfg.buttons);
+    let (shift, ctrl) = (key_held(keys, 0x10), key_held(keys, 0x11));
+    if (shift_b && shift) || (ctrl_b && ctrl) {
+        *buttons |= B;
+    }
+    let lean = |held: bool, is_b: bool| if held && !is_b { 1.0 } else { 0.0 };
+    *left_y = lean(shift, shift_b) - lean(ctrl, ctrl_b);
+}
+
+/// The phone inputs that keep [`WheelPhone`] open: keys bound to the D-pad,
+/// A or B (plus the active phone-back lean key), not counting the handbrake (A)
+/// or radio (D-pad Left) keys.
+fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    let (shift_b, ctrl_b) = wheel_phone_lean_b_sides(&cfg.buttons);
+    let lean_b_held = (shift_b && key_held(keys, 0x10)) || (ctrl_b && key_held(keys, 0x11));
+    lean_b_held
+        || cfg.buttons.iter().any(|&(vk, bit)| {
+            bit & (UP | DOWN | LEFT | RIGHT | A | B) != 0
+                && !same_vk(vk, cfg.handbrake_vk)
+                && !cfg.radio_vks.iter().any(|&r| same_vk(r, vk))
+                && bound_vk_held(keys, mb, vk)
+        })
+}
+
+/// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
+fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     driving: bool,
+    cinematic: bool,
     flying: bool,
     moving: bool,
 ) -> u32 {
     let driving_active = driving && cfg.keyboard_driving;
+    // Horn / radio / headlights keys act only at the wheel; while the weapon / item
+    // wheel key (LB, Tab) is held they keep their on-foot action so Tab + Q (RB)
+    // switches item-wheel panels on a bike or in a car as it does on foot.
+    let vehicle_extras_active = driving_active && !lb_key_held(cfg, keys, mb);
+    // In Cinematic Camera and other non-gameplay vehicle cameras (body / mod shop
+    // menus), Shift / Ctrl and Space yield back to their normal bindings so Classic
+    // PC Ctrl is B (back / exit) and Space toggles Auto-Drive (#3227, #3449).
+    let lean_active = driving_active && !cinematic;
+    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let driving_claimed = |vk: u8| -> bool {
-        driving_active
+        (vehicle_extras_active
             && (cfg.horn_vks.iter().any(|&v| same_vk(v, vk))
                 || cfg.radio_vks.iter().any(|&v| same_vk(v, vk))
-                || cfg.headlights_vks.iter().any(|&v| same_vk(v, vk))
-                || (cfg.handbrake_vk != 0 && same_vk(cfg.handbrake_vk, vk)))
+                || cfg.headlights_vks.iter().any(|&v| same_vk(v, vk))))
+            || (handbrake_active && same_vk(cfg.handbrake_vk, vk))
     };
     let flight_claimed = |vk: u8| -> bool { flying && cfg.flight.claims(vk) };
 
@@ -1364,12 +1522,12 @@ fn eval_buttons(
             bound_vk_held(keys, mb, vk)
                 && !driving_claimed(vk)
                 && !flight_claimed(vk)
-                && !(driving_active && bit == LEFT_STICK && is_shift_vk(vk))
+                && !(lean_active && is_lean_key(vk))
                 && !(!driving_active && bit == LEFT_STICK && is_shift_vk(vk) && !moving)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
 
-    if driving_active {
+    if vehicle_extras_active {
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
             buttons |= LEFT_STICK;
         }
@@ -1379,9 +1537,9 @@ fn eval_buttons(
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
             buttons |= X;
         }
-        if bound_vk_held(keys, mb, cfg.handbrake_vk) {
-            buttons |= A;
-        }
+    }
+    if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
+        buttons |= A;
     }
 
     let mouse_claimed = |vk: u8| {
@@ -1491,7 +1649,7 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
 
 #[cfg(test)]
 fn move_and_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f32) {
-    move_and_buttons_for_seat(cfg, keys, mb, false, false)
+    move_and_buttons_for_seat(cfg, keys, mb, false, false, false)
 }
 
 fn move_and_buttons_for_seat(
@@ -1499,6 +1657,7 @@ fn move_and_buttons_for_seat(
     keys: &[KeyState],
     mb: u32,
     driving: bool,
+    cinematic: bool,
     flying: bool,
 ) -> (u32, f32, f32) {
     let on = |vk: u8| -> f32 {
@@ -1509,13 +1668,14 @@ fn move_and_buttons_for_seat(
         }
     };
     let left_x = on(cfg.move_right) - on(cfg.move_left);
-    let left_y = if driving && cfg.keyboard_driving {
-        0.0
+    let lean_active = driving && cfg.keyboard_driving && !cinematic;
+    let left_y = if lean_active {
+        on(0x10) - on(0x11)
     } else {
         on(cfg.move_up) - on(cfg.move_down)
     };
     let moving = left_x != 0.0 || left_y != 0.0;
-    let buttons = eval_buttons(cfg, keys, mb, driving, flying, moving);
+    let buttons = eval_buttons(cfg, keys, mb, driving, cinematic, flying, moving);
     (buttons, left_x, left_y)
 }
 
@@ -1833,6 +1993,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let seat = mousehook::vehicle_seat();
     let kb_driving = keyboard_driving_wanted();
     let driving = seat == VehicleSeat::Driver && kb_driving;
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    if !driving {
+        WHEEL_PHONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(Instant::now(), false, false, false);
+    }
     let flying = seat != VehicleSeat::None
         && seat != VehicleSeat::Driver
         && seat != VehicleSeat::Passenger;
@@ -1864,7 +2031,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mb = raw_mb & !menu_swallow;
 
     let (mut buttons, mut left_x, mut left_y) =
-        move_and_buttons_for_seat(cfg, keys, mb, driving, flying);
+        move_and_buttons_for_seat(cfg, keys, mb, driving, cinematic, flying);
 
     if let Some(menu_btns) = game_menu_btns {
         buttons |= menu_btns;
@@ -1914,6 +2081,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         if cfg.move_down != 0 && key_held(keys, cfg.move_down) {
             left_trigger = 1.0;
         }
+        let up_held = cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
+        let phone_open = WHEEL_PHONE_BACK.load(Ordering::Relaxed)
+            && !cinematic
+            && WHEEL_PHONE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .step(
+                    Instant::now(),
+                    true,
+                    up_held,
+                    phone_input_held(cfg, keys, mb),
+                );
+        apply_wheel_phone_back(cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(
             cfg,
@@ -2027,9 +2210,9 @@ mod tests {
 
     #[test]
     fn melee_adds_a_key_for_x_beside_action_and_jump_maps_to_a() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
-        let key_x = |b: &Bindings| eval_buttons(b, &[ks(b'X')], 0, false, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false, false);
+        let key_x = |b: &Bindings| eval_buttons(b, &[ks(b'X')], 0, false, false, false, false);
         // `jump = SPACE` maps to A, while `action = X` and `melee = Mouse4` map to X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -2074,17 +2257,116 @@ mod tests {
     #[test]
     fn vehicle_driving_maps_horn_radio_and_headlights_to_xbox_x() {
         let mut b = build_bindings(&parse_ini_text("horn = G\nradio_wheel = Q\n"));
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
         // On foot Q is cover (RB); driving, Q is replaced by radio_wheel (D-pad Left).
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
 
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), X);
         // Space handbrake is A while driving.
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false, false), A);
+    }
+
+    #[test]
+    fn vehicle_keys_keep_their_on_foot_action_while_the_wheel_key_is_held() {
+        let b = build_bindings(&parse_ini_text("horn = G\nradio_wheel = Q\nheadlights = H\n"));
+        let tab_q = [ks(0x09), ks(b'Q')];
+        // At the wheel, Tab + Q is LB + RB (switch the item wheel's panel), not LB + D-pad Left.
+        assert_eq!(
+            eval_buttons(&b, &tab_q, 0, true, false, false, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+        // Q alone at the wheel is still the radio / vehicle menu.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
+        // On foot nothing changes.
+        assert_eq!(
+            eval_buttons(&b, &tab_q, 0, false, false, false, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+        // Tab + H at the wheel: H has no on-foot action, so no headlights (X) either.
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false, false),
+            LEFT_SHOULDER
+        );
+    }
+
+    #[test]
+    fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
+        let classic =
+            build_bindings(&parse_ini_text("b = CTRL\ncrouch = C\njump = X\naction = SPACE\n"));
+        for vk in [0xA2u8, 0xA3] {
+            let (buttons, _, ly) = move_and_buttons_for_seat(&classic, &[ks(vk)], 0, true, true, false);
+            assert_eq!(buttons, B);
+            assert_eq!(ly, 0.0, "no lean in a non-gameplay camera");
+            // With the gameplay camera Ctrl still only leans.
+            let (buttons_gp, _, ly_gp) =
+                move_and_buttons_for_seat(&classic, &[ks(vk)], 0, true, false, false);
+            assert_eq!(buttons_gp, 0);
+            assert_eq!(ly_gp, -1.0);
+        }
+        assert_eq!(
+            eval_buttons(&classic, &[ks(0xA0)], 0, true, true, false, false),
+            LEFT_STICK
+        );
+        // Space yields back from handbrake (A) to its on-foot binding (X) in Cinematic Camera.
+        assert_eq!(
+            eval_buttons(&classic, &[ks(0x20)], 0, true, true, false, false),
+            X
+        );
+        assert_eq!(
+            eval_buttons(&classic, &[ks(0x20)], 0, true, false, false, false),
+            A
+        );
+    }
+
+    #[test]
+    fn wheel_phone_ctrl_presses_b_while_the_phone_is_open_and_closes_when_idle_or_off_wheel() {
+        // Both Classic PC (`b = CTRL`) and Kestrel-Next default bindings (`Ctrl = RS`, `B = R, Backspace`)
+        // let Ctrl put the phone away at the wheel when `phone_open` is true.
+        for b in [
+            build_bindings(&parse_ini_text("b = CTRL\ncrouch = C\n")),
+            build_bindings(&HashMap::new()),
+        ] {
+            let ctrl = [ks(0xA2)];
+            let run = |open: bool, keys: &[KeyState]| {
+                let (mut buttons, _, mut ly) =
+                    move_and_buttons_for_seat(&b, keys, 0, true, false, false);
+                apply_wheel_phone_back(&b, keys, open, &mut buttons, &mut ly);
+                (buttons, ly)
+            };
+            // Phone closed: Ctrl leans back, as before.
+            assert_eq!(run(false, &ctrl), (0, -1.0));
+            // Phone open: Ctrl is B and does not lean; Shift still leans forward.
+            assert_eq!(run(true, &ctrl), (B, 0.0));
+            assert_eq!(run(true, &[ks(0xA0)]), (0, 1.0));
+            assert_eq!(run(true, &[ks(0xA0), ks(0xA3)]), (B, 1.0));
+        }
+
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut p = WheelPhone::new();
+        assert!(!p.step(at(0), true, false, false), "closed until the phone key");
+        assert!(p.step(at(10), true, true, false), "D-pad Up opens it");
+        assert!(p.step(at(20), true, true, false), "held, still open");
+        assert!(p.step(at(7_000), true, false, true), "phone input keeps it open");
+        assert!(p.step(at(14_000), true, false, false), "8 s after the last input");
+        assert!(!p.step(at(15_100), true, false, false), "idle 8 s: closed");
+        assert!(!p.step(at(15_200), true, false, true), "other input does not reopen it");
+        assert!(p.step(at(15_300), true, true, false), "a new press does");
+        assert!(!p.step(at(15_400), false, false, false), "leaving the wheel closes it");
+
+        let b = build_bindings(&parse_ini_text("radio_wheel = Q\nphone = T\n"));
+        // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
+        assert!(!phone_input_held(&b, &[ks(0x20)], 0));
+        assert!(!phone_input_held(&b, &[ks(b'Q')], 0));
+        assert!(phone_input_held(&b, &[ks(b'T')], 0));
+        assert!(phone_input_held(&b, &[ks(0x26)], 0));
+        assert!(phone_input_held(&b, &[ks(0x0D)], 0));
+        assert!(phone_input_held(&b, &[ks(0x08)], 0));
+        assert!(phone_input_held(&b, &[ks(0xA2)], 0));
     }
 
     #[test]
