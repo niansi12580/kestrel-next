@@ -372,13 +372,8 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::info!("  threads that bind draws: {binders}, {:.0}% together", pct(bound));
     if sample_on() {
-        let busiest: Vec<u32> = ran
-            .iter()
-            .filter(|r| !r.2.starts_with(BACKGROUND) && r.2 != SAMPLER_THREAD)
-            .take(2)
-            .map(|r| r.0)
-            .collect();
-        sample_report(&busiest, now);
+        let busiest = select_sample_targets(&ran, &roles, wall);
+        sample_report(&busiest, now, &roles);
     }
     let mode = background_mode();
     if mode != 0 {
@@ -396,8 +391,8 @@ pub(crate) fn report(frames: f64) {
 
 // Sampling the busiest threads (`KN_THREAD_SAMPLE=1`, with `KN_THREAD_CPU=1`).
 //
-// A thread of the layer's own stops each of the two busiest threads of the
-// last report in turn, about a thousand times a second, reads where it is
+// A thread of the layer's own stops each of the up to eight busiest active
+// threads of the last report in turn, about a thousand times a second, reads where it is
 // (its instruction pointer, and the 512 bytes of stack above it) and lets it
 // go on at once: nothing is taken while a thread stands stopped but those
 // two kernel calls and a copy, so no lock it may hold is waited for. Where
@@ -406,6 +401,88 @@ pub(crate) fn report(frames: f64) {
 // most frequent places, with the nearest return address into the layer for
 // samples that were elsewhere (a host call, a wait), to be looked up in the
 // build's symbols.
+
+/// Selects up to 8 busiest non-background, non-sampler threads (`pct >= 2.0`),
+/// guaranteeing `[binds draws]` recording threads are represented alongside
+/// main/simulation threads whenever active.
+fn select_sample_targets(
+    ran: &[(u32, u64, &str)],
+    roles: &HashMap<u32, u8>,
+    wall: f64,
+) -> Vec<u32> {
+    if wall <= 0.0 {
+        return Vec::new();
+    }
+    let pct = |units: u64| units as f64 / 1e7 / wall * 100.0;
+    let eligible: Vec<u32> = ran
+        .iter()
+        .filter(|r| !r.2.starts_with(BACKGROUND) && r.2 != SAMPLER_THREAD && pct(r.1) >= 2.0)
+        .map(|r| r.0)
+        .collect();
+    if eligible.len() <= 8 {
+        return eligible;
+    }
+    let is_binder = |id: u32| roles.get(&id).is_some_and(|b| b & Role::Record as u8 != 0);
+    let mut out: Vec<u32> = eligible.iter().copied().take(8).collect();
+    let binder_count = out.iter().filter(|&&id| is_binder(id)).count();
+    if binder_count < 2 {
+        let extra_binders: Vec<u32> = eligible
+            .iter()
+            .copied()
+            .skip(8)
+            .filter(|&id| is_binder(id))
+            .take(2 - binder_count)
+            .collect();
+        for b in extra_binders {
+            if let Some(pos) = out.iter().rposition(|&id| !is_binder(id)) {
+                out[pos] = b;
+            }
+        }
+    }
+    out
+}
+
+/// High-level CPU attribution bucket for a sampled instruction pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum SampleBucket {
+    Title = 0,
+    KestrelNext = 1,
+    D3d12Drv = 2,
+    OsOther = 3,
+}
+
+fn is_d3d12_or_driver_module(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PATTERNS: [&str; 11] = [
+        "d3d12",
+        "dxgi",
+        "amdxc",
+        "atidxx",
+        "amdihk",
+        "nvwgf2",
+        "nvlddmkm",
+        "nvd3d",
+        "igd12",
+        "sl.",
+        "ffx",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn classify_rip(own: (u64, u64), modules: &[(u64, u64, String)], rip: u64) -> SampleBucket {
+    if own.0 <= rip && rip < own.1 {
+        return SampleBucket::KestrelNext;
+    }
+    let Some((_, _, name)) = module_of(modules, rip) else {
+        return SampleBucket::Title;
+    };
+    if is_d3d12_or_driver_module(name) {
+        SampleBucket::D3d12Drv
+    } else {
+        SampleBucket::OsOther
+    }
+}
 
 /// Whether `KN_THREAD_SAMPLE=1`.
 fn sample_on() -> bool {
@@ -601,7 +678,11 @@ fn sampler() {
 
 /// At a report line: where the sampled threads were since the line before,
 /// by module; every sixth line, the most frequent places since the start.
-fn sample_report(busiest: &[u32], names: &HashMap<u32, (u64, String)>) {
+fn sample_report(
+    busiest: &[u32],
+    names: &HashMap<u32, (u64, String)>,
+    roles: &HashMap<u32, u8>,
+) {
     static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = busiest.to_vec();
     start_sampler();
@@ -612,9 +693,15 @@ fn sample_report(busiest: &[u32], names: &HashMap<u32, (u64, String)>) {
         return;
     };
     let name = |id: u32| names.get(&id).map_or("", |n| n.1.as_str()).to_owned();
+    let mut db_counts = [0usize; 4];
+    let mut ot_counts = [0usize; 4];
     for (id, rips) in std::mem::take(&mut s.line) {
+        let is_binder = roles.get(&id).is_some_and(|r| r & Role::Record as u8 != 0);
+        let bucket_counts = if is_binder { &mut db_counts } else { &mut ot_counts };
         let mut by: Vec<(String, usize)> = Vec::new();
         for rip in &rips {
+            let bucket = classify_rip((own_base, own_end), &modules, *rip);
+            bucket_counts[bucket as usize] += 1;
             let m = if own_base <= *rip && *rip < own_end {
                 "the layer (kestrel-next.exe)".to_owned()
             } else {
@@ -633,6 +720,16 @@ fn sample_report(busiest: &[u32], names: &HashMap<u32, (u64, String)>) {
             .map(|(m, n)| format!("{m} {:.0}%", *n as f64 * 100.0 / rips.len() as f64))
             .collect();
         tracing::info!("  samples of {} #{id} ({} samples): {}", name(id), rips.len(), text.join(", "));
+    }
+    let db_n: usize = db_counts.iter().sum();
+    let ot_n: usize = ot_counts.iter().sum();
+    if db_n + ot_n > 0 {
+        let pct_of = |c: usize, total: usize| if total > 0 { c as f64 * 100.0 / total as f64 } else { 0.0 };
+        let [db_title, db_kn, db_drv, db_os] = db_counts.map(|c| pct_of(c, db_n));
+        let [ot_title, ot_kn, ot_drv, ot_os] = ot_counts.map(|c| pct_of(c, ot_n));
+        tracing::info!(
+            "  module CPU split (KN_THREAD_SAMPLE): draw-binders ({db_n} samples): title {db_title:.0}% | kestrel-next {db_kn:.0}% | d3d12+drv {db_drv:.0}% | os {db_os:.0}%; other-busy ({ot_n} samples): title {ot_title:.0}% | kestrel-next {ot_kn:.0}% | d3d12+drv {ot_drv:.0}% | os {ot_os:.0}%"
+        );
     }
     if LINES.fetch_add(1, Relaxed) % 6 != 5 {
         return;
@@ -680,7 +777,10 @@ fn sample_report(busiest: &[u32], names: &HashMap<u32, (u64, String)>) {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{kind, module_of, placed, threads};
+    use super::{
+        BACKGROUND, Role, SAMPLER_THREAD, SampleBucket, classify_rip, kind, module_of, placed,
+        select_sample_targets, threads,
+    };
 
     #[test]
     fn a_pools_workers_share_a_kind() {
@@ -709,5 +809,94 @@ mod tests {
         assert_eq!(placed(&mods, 0x1234), "first.dll+234");
         assert_eq!(placed(&mods, 0x2000), "0x2000");
         assert_eq!(placed(&mods, 0x4500), "second.dll+500");
+    }
+
+    #[test]
+    fn classify_rip_separates_title_kestrel_next_d3d12_drivers_and_os() {
+        let own = (0x7ff6_0000_0000, 0x7ff6_0100_0000);
+        let mods = vec![
+            (0x7ff6_0000_0000, 0x7ff6_0100_0000, "kestrel-next.exe".to_owned()),
+            (0x7ffa_1000_0000, 0x7ffa_1020_0000, "D3D12Core.dll".to_owned()),
+            (0x7ffa_1030_0000, 0x7ffa_1040_0000, "dxgi.dll".to_owned()),
+            (0x7ffa_1050_0000, 0x7ffa_1080_0000, "amdxc64.dll".to_owned()),
+            (0x7ffa_1090_0000, 0x7ffa_10a0_0000, "atidxx64.dll".to_owned()),
+            (0x7ffa_10b0_0000, 0x7ffa_10c0_0000, "amdihk64.dll".to_owned()),
+            (0x7ffa_1100_0000, 0x7ffa_1140_0000, "nvwgf2umx.dll".to_owned()),
+            (0x7ffa_1150_0000, 0x7ffa_1160_0000, "nvlddmkm.sys".to_owned()),
+            (0x7ffa_1170_0000, 0x7ffa_1180_0000, "nvd3dumx.dll".to_owned()),
+            (0x7ffa_1190_0000, 0x7ffa_11a0_0000, "igd12umd64.dll".to_owned()),
+            (0x7ffa_11b0_0000, 0x7ffa_11c0_0000, "sl.interposer.dll".to_owned()),
+            (0x7ffa_11d0_0000, 0x7ffa_11e0_0000, "amd_fidelityfx_ffx_dx12.dll".to_owned()),
+            (0x7ffa_2000_0000, 0x7ffa_2020_0000, "ntdll.dll".to_owned()),
+            (0x7ffa_2030_0000, 0x7ffa_2050_0000, "KERNELBASE.dll".to_owned()),
+            (0x7ffa_2060_0000, 0x7ffa_2070_0000, "win32u.dll".to_owned()),
+        ];
+
+        // Mapped Xbox title image address outside all host modules.
+        assert_eq!(classify_rip(own, &mods, 0x0001_4012_3456), SampleBucket::Title);
+
+        // Layer executable range `[own_base, own_end)`.
+        assert_eq!(classify_rip(own, &mods, 0x7ff6_0000_0000), SampleBucket::KestrelNext);
+        assert_eq!(classify_rip(own, &mods, 0x7ff6_00ff_ffff), SampleBucket::KestrelNext);
+        assert_eq!(classify_rip(own, &mods, 0x7ff6_0100_0000), SampleBucket::Title);
+
+        // D3D12 / DXGI / GPU user-mode drivers / upscaler interposers.
+        for rip in [
+            0x7ffa_1000_1234,
+            0x7ffa_1030_0010,
+            0x7ffa_1050_8000,
+            0x7ffa_1090_0100,
+            0x7ffa_10b0_0100,
+            0x7ffa_1100_4000,
+            0x7ffa_1150_0200,
+            0x7ffa_1170_0200,
+            0x7ffa_1190_0200,
+            0x7ffa_11b0_0200,
+            0x7ffa_11d0_0200,
+        ] {
+            assert_eq!(classify_rip(own, &mods, rip), SampleBucket::D3d12Drv, "rip {rip:#x}");
+        }
+
+        // OS / other host modules.
+        for rip in [0x7ffa_2000_0500, 0x7ffa_2030_1000, 0x7ffa_2060_0080] {
+            assert_eq!(classify_rip(own, &mods, rip), SampleBucket::OsOther, "rip {rip:#x}");
+        }
+    }
+
+    #[test]
+    fn select_sample_targets_filters_idle_and_includes_binders_up_to_8() {
+        // 1.0s wall => 1e7 units = 100% of one core, 200_000 units = 2.0%.
+        let wall = 1.0;
+        let ran = vec![
+            (10, 9_000_000, "D3D Background Thread 0"),
+            (11, 8_500_000, SAMPLER_THREAD),
+            (1, 8_000_000, "MainThread"),
+            (2, 5_000_000, "Worker0"),
+            (3, 4_800_000, "Worker1"),
+            (4, 4_600_000, "Worker2"),
+            (5, 4_400_000, "Worker3"),
+            (6, 4_200_000, "Worker4"),
+            (7, 4_000_000, "Worker5"),
+            (8, 3_800_000, "Worker6"),
+            (9, 3_600_000, "Worker7"),
+            (20, 2_500_000, "subrender0"),
+            (21, 2_400_000, "subrender1"),
+            (30, 150_000, "IdleThread"), // 1.5% < 2.0%
+        ];
+        let mut roles = HashMap::new();
+        roles.insert(20, Role::Record as u8);
+        roles.insert(21, Role::Record as u8);
+
+        let targets = select_sample_targets(&ran, &roles, wall);
+        assert_eq!(targets.len(), 8);
+        assert!(!targets.contains(&10), "D3D background threads must be excluded");
+        assert!(!targets.contains(&11), "sampler thread must be excluded");
+        assert!(!targets.contains(&30), "threads below 2.0% must be excluded");
+        assert!(targets.contains(&1), "main thread must be retained");
+        assert!(
+            targets.contains(&20) && targets.contains(&21),
+            "draw-binding subrender threads must be included even when >8 other threads are busy: {targets:?}"
+        );
+        let _ = BACKGROUND;
     }
 }

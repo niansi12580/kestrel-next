@@ -96,6 +96,7 @@ pub(crate) mod hudless;
 mod host;
 mod indirect;
 pub mod list;
+mod listfast;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -105,6 +106,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod recstat;
 pub mod reflex;
 pub mod regions;
 mod residency;
