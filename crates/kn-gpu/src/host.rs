@@ -114,6 +114,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier (`false` on AMD `0x1002`
+    /// by default to prevent SDMA `0x887A0006` hangs; overrideable via `KN_COPY_ENHANCED_BARRIER`).
+    copy_enhanced_barrier: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1061,6 +1065,35 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::descriptor::unpin_forgotten_title_slots();
     crate::shadow::let_go_idle();
+}
+
+/// At a quiescent submit boundary (with `self.submitted` held and no flights in
+/// the air), let ended title views stop pinning a superseded alias pool's heap.
+fn reclaim_pool_views() {
+    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+    let before = crate::regions::pool_placements();
+    if before < 2 || started() > finished() {
+        return;
+    }
+    let now = now_ms();
+    let ended = crate::descriptor::ended_count();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == before && (last.1 == ended || now < last.2 + 1000) {
+        return;
+    }
+    let entries = (last.0 == before)
+        .then(|| crate::descriptor::ended_in(last.1, ended))
+        .flatten()
+        .map(|mut entries| {
+            entries.sort_unstable();
+            entries.dedup();
+            entries
+        });
+    let count = crate::descriptor::reclaim_pool_views(before, entries.as_deref());
+    if count > 0 || last.0 != before {
+        tracing::info!(before, count, "alias pool: retired ended views of superseded placements");
+    }
+    *last = (before, ended, now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2532,6 +2565,16 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: a pixel program's discard exits are made one exit (KN_DEFER_DISCARDS)"
             );
         }
+        let vendor_id = ids.map_or(0, |(vendor, _)| vendor);
+        let copy_enhanced_barrier = copy_enhanced_barrier_for_vendor(
+            vendor_id,
+            kn_core::env_var("KN_COPY_ENHANCED_BARRIER").ok().as_deref(),
+        );
+        tracing::info!(
+            enabled = copy_enhanced_barrier,
+            amd = is_amd,
+            "copy queue: single-list enhanced barrier batching"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -2555,6 +2598,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            copy_enhanced_barrier,
         })
     }
 }
@@ -7777,7 +7821,13 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
+        // trigger 0x887A0006 device hangs on AMD Windows drivers; order
+        // overlapping runs via separate ExecuteCommandLists submissions when
+        // `copy_enhanced_barrier` is false (default on AMD).
+        if copy_submission_path(opt, runs.len(), self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -10293,6 +10343,9 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
+        if !behind {
+            reclaim_pool_views();
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -17220,5 +17273,75 @@ mod mips_send_wave_tests {
         assert_eq!(waves[0], (vec![], vec![0]));
         assert_eq!(waves[1], (vec![(1, dst, src), (0, srv, dst)], vec![2]));
         assert_eq!(final_states, vec![dst, src]);
+    }
+}
+
+const AMD_VENDOR_ID: u32 = 0x1002;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+/// Controls whether single-list `D3D12_BARRIER_TYPE_GLOBAL` batching on the
+/// `COPY` queue is enabled (`KN_COPY_ENHANCED_BARRIER`). Defaults to `false` on
+/// AMD (`0x1002`) where SDMA `GLOBAL` barriers trigger `0x887A0006`, and `true`
+/// on other vendors.
+fn copy_enhanced_barrier_for_vendor(vendor_id: u32, env_val: Option<&str>) -> bool {
+    let is_amd = vendor_id == AMD_VENDOR_ID;
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !is_amd,
+    }
+}
+
+fn copy_submission_path(
+    opt: bool,
+    run_count: usize,
+    allow_enhanced_barrier: bool,
+) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{AMD_VENDOR_ID, CopySubmissionPath, copy_enhanced_barrier_for_vendor, copy_submission_path};
+
+    const NVIDIA_VENDOR_ID: u32 = 0x10de;
+    const INTEL_VENDOR_ID: u32 = 0x8086;
+
+    #[test]
+    fn vendor_defaults_skip_global_barrier_on_amd_only() {
+        assert!(!copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, None));
+        assert!(copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, None));
+        assert!(copy_enhanced_barrier_for_vendor(INTEL_VENDOR_ID, None));
+        assert_eq!(
+            copy_submission_path(true, 3, copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, None)),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 3, copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, None)),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+    }
+
+    #[test]
+    fn env_override_controls_both_vendors() {
+        for raw in ["1", "on", " TRUE ", "Yes"] {
+            assert!(copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some(raw)));
+        }
+        for raw in ["0", "off", " False ", "NO"] {
+            assert!(!copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, Some(raw)));
+        }
+        for raw in ["", "  ", "auto"] {
+            assert!(!copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some(raw)));
+            assert!(copy_enhanced_barrier_for_vendor(NVIDIA_VENDOR_ID, Some(raw)));
+        }
     }
 }

@@ -1477,6 +1477,40 @@ impl HostHeap {
         f()
     }
 
+    /// Release only slots whose title resource is dead AND whose placed backing
+    /// belongs to a superseded reservation. A live title view must keep working.
+    pub(super) fn reclaim_pool_views(&self, before: u64, ended: Option<&[u32]>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let candidate = |key: u64| {
+            key != 0
+                && key != REMADE_AWAY
+                && (key >> 32) as u32 >> super::KIND_SHIFT == 0
+                && ended.is_none_or(|entries| entries.binary_search(&(key as u32)).is_ok())
+        };
+        let mut reclaimed = 0;
+        for (index, made) in self.made.iter().enumerate() {
+            if !candidate(made.load(Relaxed)) {
+                continue;
+            }
+            self.apart(index as u32, || {
+                let key = made.load(Relaxed);
+                if candidate(key)
+                    && self.kept[index]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(crate::poolheap::generation)
+                        .is_some_and(|generation| generation < before)
+                    && view_at(key as u32, (key >> 32) as u32).is_none()
+                {
+                    self.unmake(index as u32);
+                    reclaimed += 1;
+                }
+            });
+        }
+        reclaimed
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, index: u32) {

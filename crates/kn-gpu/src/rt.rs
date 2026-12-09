@@ -549,7 +549,7 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -2489,8 +2489,9 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap,
+    /// packed index buffer bytes).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2673,10 +2674,8 @@ struct StreamedPieceStamp {
     system_va: u64,
     /// Exact byte length of the geometry source span (`> 0`).
     span_len: u64,
-    /// First `min(span_len, 32)` bytes at `system_va` (zero-padded).
-    head: [u8; 32],
-    /// Last `min(span_len, 32)` bytes ending at `system_va + span_len` (zero-padded).
-    tail: [u8; 32],
+    /// Full BLAKE3 digest of `span_len` bytes starting at `system_va`.
+    digest: [u8; 32],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2819,23 +2818,35 @@ fn decide_rehydrate_skip(
     RehydrateSkip::Skip
 }
 
-fn read_stamp_ends(system_va: u64, span_len: u64) -> Option<([u8; 32], [u8; 32])> {
+fn hash_span_chunks(
+    span_len: u64,
+    mut read_chunk: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Option<[u8; 32]> {
+    if span_len == 0 {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 4096];
+    let mut done = 0u64;
+    while done < span_len {
+        let take = (span_len - done).min(buf.len() as u64) as usize;
+        if !read_chunk(done, &mut buf[..take]) {
+            return None;
+        }
+        hasher.update(&buf[..take]);
+        done += take as u64;
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+fn hash_title_span(system_va: u64, span_len: u64) -> Option<[u8; 32]> {
     if system_va == 0 || span_len == 0 {
         return None;
     }
-    let n = span_len.min(32) as usize;
-    let mut head = [0u8; 32];
-    if !crate::host::read_title(system_va as *const u8, &mut head[..n]) {
-        return None;
-    }
-    let tail_at = system_va.checked_add(span_len - n as u64)?;
-    let mut tail = [0u8; 32];
-    if tail_at == system_va {
-        tail = head;
-    } else if !crate::host::read_title(tail_at as *const u8, &mut tail[..n]) {
-        return None;
-    }
-    Some((head, tail))
+    let _ = system_va.checked_add(span_len - 1)?;
+    hash_span_chunks(span_len, |offset, dst| {
+        crate::host::read_title((system_va + offset) as *const u8, dst)
+    })
 }
 
 fn make_streamed_piece_stamp(
@@ -2867,14 +2878,13 @@ fn make_streamed_piece_stamp(
     if !in_streamed(system_va) || !in_streamed(system_mid_va) || !in_streamed(system_last_va) {
         return None;
     }
-    let (head, tail) = read_stamp_ends(system_va, span_len)?;
+    let digest = hash_title_span(system_va, span_len)?;
     Some(StreamedPieceStamp {
         piece_va,
         piece_last_va,
         system_va,
         span_len,
-        head,
-        tail,
+        digest,
     })
 }
 
@@ -3312,8 +3322,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, ib_bytes)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -3599,7 +3609,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -3673,12 +3683,16 @@ fn geometry(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
+            let ib_bytes = u32::try_from(len)
+                .ok()
+                .filter(|&n| n <= u32::MAX - 16)
+                .ok_or(Refusal::Unreadable)?;
             let gpu = copy_of(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3845,11 +3859,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
-                // SAFETY: an open list, live buffers (the copy is held by the list).
+            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
+                // SAFETY: an open list, live buffers (the copy is held by the list) and triangle
+                // descriptions (`geometry` makes only those).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -4659,7 +4675,8 @@ struct RootShape {
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
@@ -4734,7 +4751,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -4742,27 +4759,42 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at, uint stream_bytes) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint blk = tri >> 21;
+    if (blk >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * blk);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint hi = max(c0, max(c1, c2));
+    if (stream_bytes < 2u || (base + hi) > ((stream_bytes - 2u) >> 1)) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) return uint3(0u, 0u, 0u);
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
+    if (ib_bytes < 12u) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    if (first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint stream_bytes = ib_bytes - at;
+    uint3 a = corners(2u * p, first, words, blocks, at, stream_bytes);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at, stream_bytes);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -4791,7 +4823,8 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// floats) at -16. A vertex is two dwords d0, d1 at the stride's step: a = d0 bits 31:8, b = d1
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
-/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2). Any non-finite or > 1e10 position
+/// component is sanitised to quiet NaN (`0x7FC00000`) so DXR marks the triangle inactive.
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
 ByteAddressBuffer vb : register(t0);
@@ -4807,7 +4840,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 bits = asuint(o);
+    uint3 mag = bits & 0x7FFFFFFFu;
+    if (any(mag > 0x501502F9u)) {
+        bits = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, bits);
 }
 ";
 
@@ -6229,8 +6267,7 @@ mod rehydrate_dedup_tests {
             piece_last_va: piece_va + span_len - 1,
             system_va: piece_va + 0x1_0000_0000,
             span_len,
-            head: [0xAA; 32],
-            tail: [0xBB; 32],
+            digest: [0xAA; 32],
         }
     }
 
@@ -6404,5 +6441,70 @@ mod rehydrate_dedup_tests {
         assert_eq!(max_scratch, 0);
         assert_eq!(plan[0], PlannedBuildScratch { wave: 0, scratch: Ok(0xA000) });
         assert_eq!(plan[1], PlannedBuildScratch { wave: 1, scratch: Ok(0xB000) });
+    }
+
+    #[test]
+    fn full_span_blake3_stamp_detects_interior_byte_changes_beyond_head_and_tail() {
+        use super::hash_span_chunks;
+        let mut a = vec![0x5Au8; 16 * 1024 + 137];
+        let mut b = a.clone();
+        // Mutate a single interior byte far from both the 32-byte head and 32-byte tail.
+        b[8192] ^= 0x01;
+
+        let digest_a = hash_span_chunks(a.len() as u64, |off, dst| {
+            let start = off as usize;
+            dst.copy_from_slice(&a[start..start + dst.len()]);
+            true
+        })
+        .expect("full-span digest a");
+        let digest_b = hash_span_chunks(b.len() as u64, |off, dst| {
+            let start = off as usize;
+            dst.copy_from_slice(&b[start..start + dst.len()]);
+            true
+        })
+        .expect("full-span digest b");
+
+        assert_eq!(digest_a, *blake3::hash(&a).as_bytes());
+        assert_eq!(digest_b, *blake3::hash(&b).as_bytes());
+        assert_ne!(digest_a, digest_b);
+        assert_eq!(hash_span_chunks(0, |_, _| true), None);
+    }
+
+    #[test]
+    fn decode_and_positions_shaders_compile_cleanly() {
+        use super::{DECODE, D3DCompile, ID3DBlob, PCSTR, POSITIONS};
+        use windows::core::s;
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if let Err(e) = res {
+                let msg = errors
+                    .map(|b| unsafe {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(
+                            b.GetBufferPointer().cast::<u8>(),
+                            b.GetBufferSize(),
+                        ))
+                        .into_owned()
+                    })
+                    .unwrap_or_default();
+                panic!("{name} failed D3DCompile: {e}: {msg}");
+            }
+            assert!(code.is_some(), "{name} produced no bytecode");
+        }
     }
 }

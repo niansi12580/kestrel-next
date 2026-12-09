@@ -159,9 +159,9 @@ pub(crate) fn gone(object: usize, address: usize) {
 }
 
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`, is placed: the heap, the offset, and the placement generation.
+/// `None`: it is made with memory of its own.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -171,7 +171,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -182,6 +182,43 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
+}
+
+// {9A1C3F75-7D2E-4F68-A444-62E1D8B5F3CA}
+const GENERATION_KEY: windows::core::GUID =
+    windows::core::GUID::from_u128(0x9a1c3f75_7d2e_4f68_a444_62e1d8b5f3ca);
+
+/// Placement generation recorded by [`hold_generation`] on an alias-pool resource.
+pub(crate) fn generation(resource: &ID3D12Resource) -> Option<u64> {
+    let mut size = std::mem::size_of::<u64>() as u32;
+    let mut value = 0u64;
+    // SAFETY: `value` is 8 writable bytes matching `size`.
+    let ok = unsafe {
+        resource.GetPrivateData(&GENERATION_KEY, &mut size, Some((&raw mut value).cast()))
+    }
+    .is_ok();
+    (ok && size as usize == std::mem::size_of::<u64>()).then_some(value)
+}
+
+/// Like [`hold`], and stamps the alias-pool placement `generation` on `resource`
+/// so superseded descriptor views can be reclaimed once a pool reservation ends.
+pub(crate) fn hold_generation(
+    resource: &ID3D12Resource,
+    heap: &ID3D12Heap,
+    generation: u64,
+) -> bool {
+    if !hold(resource, heap) {
+        return false;
+    }
+    // SAFETY: `generation` is 8 readable bytes.
+    unsafe {
+        resource.SetPrivateData(
+            &GENERATION_KEY,
+            std::mem::size_of::<u64>() as u32,
+            Some((&raw const generation).cast()),
+        )
+    }
+    .is_ok()
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
@@ -225,7 +262,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -265,7 +302,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].clone(), place.offset, placement))
 }
 
 enum Why {

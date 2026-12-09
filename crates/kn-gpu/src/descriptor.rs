@@ -368,10 +368,30 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Drop mirrors of released views into a superseded alias pool. The submitter
+/// has drained the previous flights and holds the submission lock.
+pub(crate) fn reclaim_pool_views(before: u64, ended: Option<&[u32]>) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(|&(_, _, h)| {
+            // SAFETY: registered heaps are live under the registry's read lock.
+            unsafe { &*(h as *const Heap) }.host.get()?.as_ref()
+        })
+        .map(|host| host.reclaim_pool_views(before, ended))
+        .sum()
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
