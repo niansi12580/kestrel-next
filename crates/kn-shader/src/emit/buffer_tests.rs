@@ -118,7 +118,7 @@ mod gpu {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
-    use super::super::host::Host;
+    use super::super::host::{GPU_TEST_LOCK as ONE_AT_A_TIME, Host};
     use super::super::{HostShader, lower, validator};
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
@@ -366,10 +366,6 @@ mod gpu {
             });
         }
     }
-
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();

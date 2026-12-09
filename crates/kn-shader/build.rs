@@ -47,8 +47,8 @@ fn main() {
     let verified = manifest.lines().find_map(|l| l.strip_prefix("sources ")).map(str::trim);
     if verified != Some(digest.as_str()) {
         println!(
-            "cargo:warning=larp-shader: translation-manifest.txt is not for these sources; the shader cache keys on the \
-             sources (run the check tool, larp-gpu shader_manifest, before a release)"
+            "cargo:warning=kn-shader: translation-manifest.txt is not for these sources; the shader cache keys on the \
+             sources (run the check tool, kn-gpu shader_manifest, before a release)"
         );
     }
 }

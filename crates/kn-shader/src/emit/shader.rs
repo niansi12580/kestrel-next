@@ -605,7 +605,7 @@ impl Shader {
         );
         // (shape 16: a ray-tracing structure)
         let h = self.annotate(block, h, 16, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
         h
     }

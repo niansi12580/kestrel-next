@@ -30,7 +30,7 @@ use kn_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size,
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_state, is_open,
+    input_with_state, is_open, on_mouse_click, on_mouse_move, on_mouse_right_click, on_mouse_wheel,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -114,6 +114,7 @@ impl Opt {
                         kn_core::i18n::text("menu.default.fsr_version").to_owned()
                     }
                     Target::Borderless => kn_core::i18n::text("menu.choice.auto").to_owned(),
+                    Target::Fov(_) => kn_core::i18n::text("menu.default.titles_own").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -395,11 +396,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .filter(|&mb| (512..=8192).contains(&mb))
                 .map(f64::from),
         },
-        Target::FirstPerson | Target::DarnerMouse => match text.trim() {
+        Target::FirstPerson | Target::Vignette | Target::DarnerMouse => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::Fov(_) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (60.0..=150.0).contains(v)),
         Target::AdaptiveLod => match text.trim() {
             "0" | "off" | "OFF" => Some(0.0),
             "20" => Some(20.0),
@@ -495,6 +501,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::AdaptiveLod => kn_gpu::ask_adaptive_lod(value.unwrap_or(0.0) as u32),
         Target::WaveMode => kn_gpu::ask_wave_mode(value.map(|v| v as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+        Target::Vignette => crate::screenfx::set(value == Some(0.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
@@ -508,7 +516,7 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-pub(super) fn display_choice(target: Target, text: &str) -> String {
+pub fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return kn_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -576,9 +584,13 @@ fn ours_status(target: Target) -> String {
         Target::StreamBudget => kn_gpu::pager::stream_budget_status(),
         Target::AdaptiveLod => kn_gpu::adaptive_lod_status(),
         Target::WaveMode => kn_gpu::wave_mode_status(),
-        Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
-            String::new()
-        }
+        Target::Language
+        | Target::FirstPerson
+        | Target::Fov(_)
+        | Target::Vignette
+        | Target::DarnerMouse
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -788,6 +800,46 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
 /// scale's hold in it) runs every frame.
 pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Number of selectable values for `key` (`0` = default, `1..=choices.len()`
+/// = explicit choices), or `None` if `key` is unknown.
+pub fn setting_choice_count(key: &str) -> Option<usize> {
+    let def = SETTINGS.iter().find(|s| s.key == key)?;
+    Some(def.choices.len() + 1)
+}
+
+/// Current selected choice index for `key` (`0` = default, `1..=len` = explicit
+/// choice), or `None` if settings are not loaded or `key` is unknown.
+pub fn get_setting_choice(key: &str) -> Option<usize> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let opt = s.opts.iter().find(|o| o.def.key == key)?;
+    Some(match opt.wanted {
+        None => 0,
+        Some(i) => i + 1,
+    })
+}
+
+/// Applies and persists a choice index (`0` = default, `1..=len` = explicit
+/// choice) for `key` through `settings.ini` persistence and live apply.
+/// Returns `false` if `key` is unknown, settings are not loaded, or `idx` is out of range.
+pub fn set_setting_choice(key: &str, idx: usize) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(pos) = s.opts.iter().position(|o| o.def.key == key) else {
+        return false;
+    };
+    let max_idx = s.opts[pos].def.choices.len();
+    if idx > max_idx {
+        return false;
+    }
+    let pick = if idx == 0 { None } else { Some(idx - 1) };
+    menu::change(s, pos, pick);
+    menu::refresh_if_open(s);
+    true
 }
 
 /// Where the title keeps its world LOD scale, in the image
@@ -1008,6 +1060,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AdaptiveLod
             | Target::WaveMode
             | Target::FirstPerson
+            | Target::Fov(_)
+            | Target::Vignette
             | Target::DarnerMouse
             | Target::Language => None,
         }
@@ -1053,6 +1107,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AdaptiveLod
             | Target::WaveMode
             | Target::FirstPerson
+            | Target::Fov(_)
+            | Target::Vignette
             | Target::DarnerMouse
             | Target::Language => {}
         }
@@ -1337,5 +1393,61 @@ mod tests {
         assert_eq!(parse(fsr, "3.1.6"), Some(Some(1)));
         assert_eq!(parse(fsr, "fsr3"), Some(Some(1)));
         assert_eq!(parse(fsr, "2.2"), None);
+    }
+
+    #[test]
+    fn fov_vignette_and_setting_choice_helpers_round_trip() {
+        for key in [
+            "fov_third_on_foot",
+            "fov_third_vehicle",
+            "fov_first_on_foot",
+            "fov_first_vehicle",
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(parse(s, "default"), Some(None));
+            assert_eq!(parse(s, "80"), Some(Some(0)));
+            assert_eq!(parse(s, "120"), Some(Some(8)));
+        }
+        let vig = SETTINGS.iter().find(|s| s.key == "vignette").expect("vignette");
+        assert_eq!(parse(vig, "default"), Some(None));
+        assert_eq!(parse(vig, "off"), Some(Some(0)));
+        assert_eq!(parse(vig, "on"), Some(Some(1)));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kn-settings-choice-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(setting_choice_count("vignette"), Some(vig.choices.len() + 1));
+        assert_eq!(setting_choice_count("no_such_setting"), None);
+
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def: vig,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        assert_eq!(get_setting_choice("vignette"), Some(0));
+        assert!(set_setting_choice("vignette", 1));
+        assert_eq!(get_setting_choice("vignette"), Some(1));
+        assert!(!set_setting_choice("vignette", vig.choices.len() + 1));
+        assert!(set_setting_choice("vignette", 0));
+        assert_eq!(get_setting_choice("vignette"), Some(0));
+
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

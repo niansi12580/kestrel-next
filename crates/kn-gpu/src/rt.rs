@@ -133,6 +133,10 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
 
+/// Maximum layer-managed scratch bytes packed into one serialized rehydrate
+/// build wave (a single build exceeding this cap gets a wave of its own size).
+const REHYDRATE_WAVE_SCRATCH_CAP: u64 = 32 << 20;
+
 /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
 /// ([`Range`]), read only.
 pub(crate) const SLOT_POOL: u8 = 254;
@@ -300,6 +304,19 @@ fn parse_rt_env(raw: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Whether idempotent `RehydrateRaytracingAccelerationStructureBatched2X`
+/// calls targeting an already-built, live, unchanged prebuilt BLAS are skipped
+/// in O(1) (`KN_RT_REHYDRATE_DEDUP`, default on; `=0`/`off` forces full rebuild).
+fn rehydrate_dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        kn_core::env_var("KN_RT_REHYDRATE_DEDUP")
+            .ok()
+            .and_then(|raw| parse_rt_env(&raw))
+            .unwrap_or(true)
+    })
 }
 
 fn ensure_toggle_init() {
@@ -1040,6 +1057,26 @@ fn count(hash: &str, what: usize) {
 /// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
+/// Rehydrate deduplication outcomes since the last report (`[0]`) and since
+/// the start (`[1]`):
+/// 0 skipped (live leased BLAS, identical recipe & unchanged streamed piece inputs),
+/// 1 not live (no leased BLAS mapped at `dest` yet),
+/// 2 recipe changed (different flags, count, geometry descriptors, or transform matrix),
+/// 3 inputs changed or unstamped (piece remade/written/non-final, or missing positions copy).
+static REHYDRATE_DEDUP: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+
+fn note_rehydrate_dedup(kind: RehydrateSkip) {
+    let idx = match kind {
+        RehydrateSkip::Skip => 0,
+        RehydrateSkip::NotLive => 1,
+        RehydrateSkip::RecipeChanged => 2,
+        RehydrateSkip::InputsChanged => 3,
+    };
+    for bucket in &REHYDRATE_DEDUP {
+        bucket[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
 /// stride, procedural, the layout, a description that cannot be read) are of the description
 /// alone, and the prebuild answers 0 for them; the others only a build's buffers show.
@@ -1140,6 +1177,10 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A prebuilt bottom level's last rehydrated recipe and streamed-piece
+    /// stamps ([`rehydrated`]); `None` for top levels and title-allocated
+    /// structures.
+    rehydrate_recipe: Option<Arc<RehydrateRecipe>>,
 }
 
 impl Structure {
@@ -2479,6 +2520,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A rehydrate's bottom-level recipe and streamed-piece stamps, stored on
+    /// [`Structure`] once [`record_jobs`] records the build.
+    rehydrate_recipe: Option<Arc<RehydrateRecipe>>,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2619,9 +2663,337 @@ fn post_asks(d: u64) -> Vec<u64> {
     asks
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct StreamedPieceStamp {
+    /// Start address in `crate::pieces` (`vb - HEADER` for format 16, else `vb` or `ib`).
+    piece_va: u64,
+    /// Inclusive last byte's address in `crate::pieces` (`piece_va + span_len - 1`).
+    piece_last_va: u64,
+    /// Backing arena system-copy start address returned by `crate::pieces::system(piece_va)`.
+    system_va: u64,
+    /// Exact byte length of the geometry source span (`> 0`).
+    span_len: u64,
+    /// First `min(span_len, 32)` bytes at `system_va` (zero-padded).
+    head: [u8; 32],
+    /// Last `min(span_len, 32)` bytes ending at `system_va + span_len` (zero-padded).
+    tail: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct RehydrateGeomShape {
+    flags: u32,
+    transform_va: u64,
+    transform: Option<[u32; 12]>,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride: u64,
+    swap: bool,
+}
+
+impl RehydrateGeomShape {
+    fn needs_vb(&self) -> bool {
+        self.vertices > 0
+    }
+
+    fn needs_ib(&self) -> bool {
+        self.index_format != 0 && (self.index_format == 53 || self.indices > 0)
+    }
+
+    fn has_triangles(&self) -> bool {
+        if self.vertices == 0 {
+            false
+        } else if self.index_format == 0 {
+            self.vertices >= 3
+        } else {
+            self.indices >= 3
+        }
+    }
+
+    /// Whether two geometry descriptions produce an identical host DXR BLAS
+    /// build when their backing VB/IB bytes are unchanged. Compares the
+    /// snapshotted 48-byte `transform` matrix rather than the transient
+    /// ring-buffer `transform_va` when both snapshots are present.
+    fn shape_equivalent(&self, other: &Self) -> bool {
+        let tx_same = match (&self.transform, &other.transform) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.transform_va == 0 && other.transform_va == 0,
+            _ => false,
+        };
+        (self.flags & 3) == (other.flags & 3)
+            && tx_same
+            && self.index_format == other.index_format
+            && self.vertex_format == other.vertex_format
+            && self.indices == other.indices
+            && self.vertices == other.vertices
+            && self.ib == other.ib
+            && self.vb == other.vb
+            && self.stride == other.stride
+            && self.swap == other.swap
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct RehydrateGeomRecord {
+    shape: RehydrateGeomShape,
+    vb_stamp: Option<StreamedPieceStamp>,
+    ib_stamp: Option<StreamedPieceStamp>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct RehydrateRecipe {
+    flags: u32,
+    count: u32,
+    geometries: Vec<RehydrateGeomRecord>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct IncomingRehydrate {
+    flags: u32,
+    count: u32,
+    geometries: Vec<RehydrateGeomShape>,
+}
+
+impl IncomingRehydrate {
+    fn has_triangles(&self) -> bool {
+        self.geometries.iter().any(RehydrateGeomShape::has_triangles)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RehydrateSkip {
+    Skip,
+    NotLive,
+    RecipeChanged,
+    InputsChanged,
+}
+
+fn decide_rehydrate_skip(
+    incoming: &IncomingRehydrate,
+    existing_live: bool,
+    existing_has_positions_range: bool,
+    prev_recipe: Option<&RehydrateRecipe>,
+    stamp_valid: impl Fn(&StreamedPieceStamp, crate::pieces::Reader) -> bool,
+) -> RehydrateSkip {
+    if !existing_live {
+        return RehydrateSkip::NotLive;
+    }
+    let Some(prev) = prev_recipe else {
+        return RehydrateSkip::RecipeChanged;
+    };
+    if prev.flags != incoming.flags
+        || prev.count != incoming.count
+        || prev.geometries.len() != incoming.geometries.len()
+        || !prev
+            .geometries
+            .iter()
+            .zip(&incoming.geometries)
+            .all(|(p, inc)| p.shape.shape_equivalent(inc))
+    {
+        return RehydrateSkip::RecipeChanged;
+    }
+    if incoming.has_triangles() && !existing_has_positions_range {
+        return RehydrateSkip::InputsChanged;
+    }
+    for rec in &prev.geometries {
+        if rec.shape.needs_vb() {
+            let Some(stamp) = &rec.vb_stamp else {
+                return RehydrateSkip::InputsChanged;
+            };
+            if !stamp_valid(stamp, crate::pieces::Reader::Header) {
+                return RehydrateSkip::InputsChanged;
+            }
+        }
+        if rec.shape.needs_ib() {
+            let Some(stamp) = &rec.ib_stamp else {
+                return RehydrateSkip::InputsChanged;
+            };
+            if !stamp_valid(stamp, crate::pieces::Reader::PackedIndices) {
+                return RehydrateSkip::InputsChanged;
+            }
+        }
+    }
+    RehydrateSkip::Skip
+}
+
+fn read_stamp_ends(system_va: u64, span_len: u64) -> Option<([u8; 32], [u8; 32])> {
+    if system_va == 0 || span_len == 0 {
+        return None;
+    }
+    let n = span_len.min(32) as usize;
+    let mut head = [0u8; 32];
+    if !crate::host::read_title(system_va as *const u8, &mut head[..n]) {
+        return None;
+    }
+    let tail_at = system_va.checked_add(span_len - n as u64)?;
+    let mut tail = [0u8; 32];
+    if tail_at == system_va {
+        tail = head;
+    } else if !crate::host::read_title(tail_at as *const u8, &mut tail[..n]) {
+        return None;
+    }
+    Some((head, tail))
+}
+
+fn make_streamed_piece_stamp(
+    piece_va: u64,
+    span_len: u64,
+    reader: crate::pieces::Reader,
+) -> Option<StreamedPieceStamp> {
+    if span_len == 0 || !crate::pieces::holds(piece_va, span_len) {
+        return None;
+    }
+    let piece_last_va = piece_va.checked_add(span_len - 1)?;
+    if !crate::pieces::holds(piece_last_va, 1) {
+        return None;
+    }
+    let system_va = crate::pieces::system(piece_va)?;
+    let system_last_va = system_va.checked_add(span_len - 1)?;
+    if crate::pieces::system(piece_last_va) != Some(system_last_va) {
+        return None;
+    }
+    if crate::pieces::readable_unwritten(piece_va, 1, reader) != Some(system_va) {
+        return None;
+    }
+    let in_streamed = |sys: u64| {
+        let raw = sys as usize;
+        let bound = crate::streamed::alias(raw).unwrap_or(raw);
+        crate::finals::in_class(crate::finals::Class::Streamed, bound)
+    };
+    let system_mid_va = system_va + span_len / 2;
+    if !in_streamed(system_va) || !in_streamed(system_mid_va) || !in_streamed(system_last_va) {
+        return None;
+    }
+    let (head, tail) = read_stamp_ends(system_va, span_len)?;
+    Some(StreamedPieceStamp {
+        piece_va,
+        piece_last_va,
+        system_va,
+        span_len,
+        head,
+        tail,
+    })
+}
+
+fn verify_streamed_piece_stamp(stamp: &StreamedPieceStamp, reader: crate::pieces::Reader) -> bool {
+    make_streamed_piece_stamp(stamp.piece_va, stamp.span_len, reader)
+        .is_some_and(|now| &now == stamp)
+}
+
+fn stamp_rehydrate_vb(shape: &RehydrateGeomShape) -> Option<StreamedPieceStamp> {
+    if !shape.needs_vb() {
+        return None;
+    }
+    let vb_len = u64::from(shape.vertices - 1)
+        .checked_mul(shape.stride)?
+        .checked_add(vertex_bytes(shape.vertex_format))?;
+    let (start_va, total_len) = if shape.vertex_format == 16 {
+        (shape.vb.checked_sub(HEADER)?, HEADER.checked_add(vb_len)?)
+    } else {
+        (shape.vb, vb_len)
+    };
+    make_streamed_piece_stamp(start_va, total_len, crate::pieces::Reader::Header)
+}
+
+fn stamp_rehydrate_ib(shape: &RehydrateGeomShape) -> Option<StreamedPieceStamp> {
+    if !shape.needs_ib() {
+        return None;
+    }
+    let ib_len = match shape.index_format {
+        57 => u64::from(shape.indices).checked_mul(2)?,
+        42 => u64::from(shape.indices).checked_mul(4)?,
+        53 => {
+            let len = crate::bvh::packed_indices(shape.ib);
+            (len > 0).then_some(len)?
+        }
+        _ => return None,
+    };
+    make_streamed_piece_stamp(shape.ib, ib_len, crate::pieces::Reader::PackedIndices)
+}
+
+fn read_rehydrate_incoming(inputs: u64) -> Option<IncomingRehydrate> {
+    let h = header(inputs).ok()?;
+    if h.top {
+        return None;
+    }
+    let flags = h.flags & !0x20;
+    let cap = h.count.min(MOST_GEOMETRIES) as usize;
+    let mut geometries = Vec::with_capacity(cap);
+    for i in 0..cap as u64 {
+        let g = h.descs + i * 56;
+        if read::<u32>(g)? != 0 {
+            return None;
+        }
+        let gflags = read::<u32>(g + 4)?;
+        let transform_va = read::<u64>(g + 8)?;
+        let (index_format, vertex_format) = (read::<u32>(g + 16)?, read::<u32>(g + 20)?);
+        let (indices, vertices) = (read::<u32>(g + 24)?, read::<u32>(g + 28)?);
+        let (ib, vb) = (read::<u64>(g + 32)?, read::<u64>(g + 40)?);
+        let stride_word = read::<u64>(g + 48)?;
+        let stride = stride_word & 0x7FFF;
+        let swap = stride_word & 0x8000 != 0;
+        let comp = component(vertex_format)?;
+        if vertices > 0 && stride % comp != 0 {
+            return None;
+        }
+        if !matches!(index_format, 0 | 57 | 42 | 53) {
+            return None;
+        }
+        let transform = if transform_va != 0 {
+            Some(read::<[u32; 12]>(transform_va)?)
+        } else {
+            None
+        };
+        geometries.push(RehydrateGeomShape {
+            flags: gflags,
+            transform_va,
+            transform,
+            index_format,
+            vertex_format,
+            indices,
+            vertices,
+            ib,
+            vb,
+            stride,
+            swap,
+        });
+    }
+    Some(IncomingRehydrate {
+        flags,
+        count: h.count,
+        geometries,
+    })
+}
+
+fn build_rehydrate_recipe(incoming: IncomingRehydrate) -> Arc<RehydrateRecipe> {
+    let geometries = incoming
+        .geometries
+        .into_iter()
+        .map(|shape| {
+            let vb_stamp = stamp_rehydrate_vb(&shape);
+            let ib_stamp = stamp_rehydrate_ib(&shape);
+            RehydrateGeomRecord {
+                shape,
+                vb_stamp,
+                ib_stamp,
+            }
+        })
+        .collect();
+    Arc::new(RehydrateRecipe {
+        flags: incoming.flags,
+        count: incoming.count,
+        geometries,
+    })
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
-/// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
-/// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
+/// cpu)`: full builds from the descriptions' inputs, skipping in O(1) any entry whose prebuilt
+/// BLAS already stands live with an equivalent recipe and unchanged streamed-piece inputs.
+/// Diagnostics builds also count the opaque bits of the dehydrated leaves against the
+/// geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
@@ -2635,15 +3007,63 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
         })
         .collect();
+    let dedup = rehydrate_dedup_enabled();
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
-    let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
+    #[allow(clippy::type_complexity)]
+    let (over, standing): (usize, HashMap<u64, (bool, Option<Arc<RehydrateRecipe>>)>) = {
+        let m = map();
+        let over = m.as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
+        let mut standing = HashMap::new();
+        if dedup
+            && over > 0
+            && let Some(m) = m.as_ref()
+        {
+            for &(_, _, dest) in &dests {
+                if let Some(s) = m.get(&dest).filter(|s| !s.top && s.lease.is_some()) {
+                    standing
+                        .entry(dest)
+                        .or_insert_with(|| (s.range.is_some(), s.rehydrate_recipe.clone()));
+                }
+            }
+        }
+        (over, standing)
+    };
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let mut rebuilt_in_batch = BTreeSet::new();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let mut parsed_incoming = None;
+        if dedup {
+            if rebuilt_in_batch.contains(&dest) {
+                note_rehydrate_dedup(RehydrateSkip::RecipeChanged);
+                parsed_incoming = read_rehydrate_incoming(d + 8);
+            } else if let Some(incoming) = read_rehydrate_incoming(d + 8) {
+                let (live, has_range, prev) = match standing.get(&dest) {
+                    Some((has_range, prev)) => (true, *has_range, prev.as_deref()),
+                    None => (false, false, None),
+                };
+                let decision = decide_rehydrate_skip(
+                    &incoming,
+                    live,
+                    has_range,
+                    prev,
+                    verify_streamed_piece_stamp,
+                );
+                note_rehydrate_dedup(decision);
+                if decision == RehydrateSkip::Skip {
+                    continue;
+                }
+                parsed_incoming = Some(incoming);
+            }
+            rebuilt_in_batch.insert(dest);
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if let Some(incoming) = parsed_incoming {
+                job.rehydrate_recipe = Some(build_rehydrate_recipe(incoming));
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2799,6 +3219,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                rehydrate_recipe: None,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2852,6 +3273,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
+        rehydrate_recipe: None,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3540,10 +3962,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
-    // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
-    let mut scratch_len = 0u64;
+    // Each build's scratch request: `Ok(title_gpu)` for title-supplied scratch,
+    // or `Err(layer_need_bytes)` for layer-managed rehydrate scratch.
+    let mut scratch_reqs: Vec<Result<u64, u64>> = Vec::new();
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -3642,11 +4063,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     retire_structure(old);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
-                None => {
-                    scratch_at.push(Err(scratch_len));
-                    scratch_len += need.max(1).next_multiple_of(256);
-                }
+                Some((at, _)) => scratch_reqs.push(Ok(at)),
+                None => scratch_reqs.push(Err(need.max(1).next_multiple_of(256))),
             }
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
@@ -3730,6 +4148,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    rehydrate_recipe: if rehydrate && !job.top {
+                        job.rehydrate_recipe.take()
+                    } else {
+                        None
+                    },
                 },
             );
             drop(m_guard);
@@ -3794,7 +4217,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    let build_wave_inputs: Vec<(u64, u64, Result<u64, u64>)> = descs
+        .iter()
+        .zip(&scratch_reqs)
+        .map(|((d, _, _), &req)| {
+            (
+                d.DestAccelerationStructureData,
+                d.SourceAccelerationStructureData,
+                req,
+            )
+        })
+        .collect();
+    let (planned_scratch, scratch_len, _) =
+        plan_build_waves(&build_wave_inputs, REHYDRATE_WAVE_SCRATCH_CAP);
+    // The layer's scratch, reused across serialized waves for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -3840,8 +4276,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        let mut current_wave = 0usize;
+        for ((desc, _, slot), plan) in descs.iter_mut().zip(&planned_scratch) {
+            if plan.wave != current_wave {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                current_wave = plan.wave;
+            }
+            desc.ScratchAccelerationStructureData = match plan.scratch {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
@@ -3862,6 +4303,66 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlannedBuildScratch {
+    /// Serialized wave index (`0..wave_count`). A UAV barrier separates consecutive waves.
+    wave: usize,
+    /// `Ok(title_gpu)` for title-owned scratch, `Err(offset)` into the shared layer scratch buffer.
+    scratch: Result<u64, u64>,
+}
+
+/// Plans serialized build waves so layer-managed rehydrate scratch reuses a
+/// single buffer capped at `wave_cap` (unless one build alone needs more) and
+/// any same-destination GPU address hazard starts a fresh wave behind a UAV
+/// barrier. Returns `(per_build_plan, max_layer_scratch_bytes, wave_count)`.
+fn plan_build_waves(
+    builds: &[(u64, u64, Result<u64, u64>)],
+    wave_cap: u64,
+) -> (Vec<PlannedBuildScratch>, u64, usize) {
+    if builds.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let mut out = Vec::with_capacity(builds.len());
+    let mut wave_idx = 0usize;
+    let mut wave_start = 0usize;
+    let mut wave_layer_used = 0u64;
+    let mut max_layer_used = 0u64;
+
+    for (i, &(dest_gpu, source_gpu, req)) in builds.iter().enumerate() {
+        let layer_need = match req {
+            Ok(_) => 0,
+            Err(need) => need.max(1).next_multiple_of(256),
+        };
+        let hazard = builds[wave_start..i].iter().any(|&(d, s, _)| {
+            d == dest_gpu
+                || (source_gpu != 0 && d == source_gpu)
+                || (s != 0 && s == dest_gpu)
+        });
+        let over_cap = layer_need > 0
+            && wave_layer_used > 0
+            && wave_layer_used.saturating_add(layer_need) > wave_cap;
+        if i > wave_start && (hazard || over_cap) {
+            wave_idx += 1;
+            wave_start = i;
+            wave_layer_used = 0;
+        }
+        let scratch = match req {
+            Ok(title_gpu) => Ok(title_gpu),
+            Err(_) => {
+                let offset = wave_layer_used;
+                wave_layer_used = wave_layer_used.saturating_add(layer_need);
+                max_layer_used = max_layer_used.max(wave_layer_used);
+                Err(offset)
+            }
+        };
+        out.push(PlannedBuildScratch {
+            wave: wave_idx,
+            scratch,
+        });
+    }
+    (out, max_layer_used, wave_idx + 1)
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5246,12 +5747,15 @@ pub(crate) fn report(frames: f64) {
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
+        let dedup_now: [u64; 4] = std::array::from_fn(|i| REHYDRATE_DEDUP[0][i].swap(0, Ordering::Relaxed));
+        let dedup_all: [u64; 4] = std::array::from_fn(|i| REHYDRATE_DEDUP[1][i].load(Ordering::Relaxed));
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         tracing::debug!(
             "  host ray tracing, prebuilt structures (rehydrated, ended with their memory): ranges held {leases} ({:.1} MB) \
              in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
-             rehydrates at an address where a structure stands {:.2}; instances of top-level builds naming a \
+             rehydrates at an address where a structure stands {:.2}, dedup skip/new/diff/retry {:.2}/{:.2}/{:.2}/{:.2} \
+             ({}/{}/{}/{} since the start); instances of top-level builds naming a \
              structure ended with its memory {:.2} (must be 0)",
             mb(leased),
             mb(slab_bytes),
@@ -5260,6 +5764,14 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_WITH_MEMORY),
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
+            dedup_now[0] as f64 / frames,
+            dedup_now[1] as f64 / frames,
+            dedup_now[2] as f64 / frames,
+            dedup_now[3] as f64 / frames,
+            dedup_all[0],
+            dedup_all[1],
+            dedup_all[2],
+            dedup_all[3],
             per(C_NAMED_ENDED),
         );
     }
@@ -5684,5 +6196,213 @@ mod toggle_tests {
         }
         assert!(!state.traversal_enabled());
         assert!(!state.bvh_builds_enabled());
+    }
+}
+
+#[cfg(test)]
+mod rehydrate_dedup_tests {
+    use super::{
+        IncomingRehydrate, PlannedBuildScratch, REHYDRATE_WAVE_SCRATCH_CAP, RehydrateGeomRecord,
+        RehydrateGeomShape, RehydrateRecipe, RehydrateSkip, StreamedPieceStamp,
+        decide_rehydrate_skip, plan_build_waves,
+    };
+
+    fn sample_shape(vb: u64) -> RehydrateGeomShape {
+        RehydrateGeomShape {
+            flags: 1,
+            transform_va: 0x1000,
+            transform: Some([7u32; 12]),
+            index_format: 53,
+            vertex_format: 16,
+            indices: 300,
+            vertices: 100,
+            ib: 0x7_0000_2000,
+            vb,
+            stride: 8,
+            swap: false,
+        }
+    }
+
+    fn sample_stamp(piece_va: u64, span_len: u64) -> StreamedPieceStamp {
+        StreamedPieceStamp {
+            piece_va,
+            piece_last_va: piece_va + span_len - 1,
+            system_va: piece_va + 0x1_0000_0000,
+            span_len,
+            head: [0xAA; 32],
+            tail: [0xBB; 32],
+        }
+    }
+
+    #[test]
+    fn shape_equivalent_ignores_transient_transform_va_when_matrix_matches() {
+        let a = sample_shape(0x7_0000_4000);
+
+        // Same 48-byte transform snapshotted from a different ring-buffer address: equivalent.
+        let mut b = a.clone();
+        b.transform_va = 0x9000;
+        assert!(a.shape_equivalent(&b));
+
+        // High unused bits in geometry flags are masked by `& 3`, matching `describe`.
+        let mut masked_flags = a.clone();
+        masked_flags.flags = 1 | 0x100;
+        assert!(a.shape_equivalent(&masked_flags));
+
+        // Different 48-byte transform matrix: NOT equivalent.
+        let mut diff_tx = a.clone();
+        diff_tx.transform = Some([8u32; 12]);
+        assert!(!a.shape_equivalent(&diff_tx));
+
+        // Unread non-zero transform pointer (`transform: None` with `transform_va != 0`): conservative false.
+        let mut unread = a.clone();
+        unread.transform = None;
+        assert!(!unread.shape_equivalent(&unread));
+
+        // Both having no transform (`transform: None, transform_va: 0`): equivalent.
+        let mut no_tx = a.clone();
+        no_tx.transform = None;
+        no_tx.transform_va = 0;
+        assert!(no_tx.shape_equivalent(&no_tx));
+
+        // Different vertex buffer address or corner swap: NOT equivalent.
+        let diff_vb = sample_shape(0x7_0000_4100);
+        assert!(!a.shape_equivalent(&diff_vb));
+        let mut diff_swap = a.clone();
+        diff_swap.swap = true;
+        assert!(!a.shape_equivalent(&diff_swap));
+    }
+
+    #[test]
+    fn decide_rehydrate_skip_covers_all_safety_conditions() {
+        let shape = sample_shape(0x7_0000_4000);
+        let vb_stamp = sample_stamp(0x7_0000_3FE0, 0x340);
+        let ib_stamp = sample_stamp(0x7_0000_2000, 0x200);
+        let incoming = IncomingRehydrate {
+            flags: 4,
+            count: 1,
+            geometries: vec![shape.clone()],
+        };
+        let recipe = RehydrateRecipe {
+            flags: 4,
+            count: 1,
+            geometries: vec![RehydrateGeomRecord {
+                shape,
+                vb_stamp: Some(vb_stamp),
+                ib_stamp: Some(ib_stamp),
+            }],
+        };
+
+        // Live leased BLAS, positions copy present, identical recipe, valid stamps -> Skip.
+        assert_eq!(
+            decide_rehydrate_skip(&incoming, true, true, Some(&recipe), |_, _| true),
+            RehydrateSkip::Skip
+        );
+
+        // Not live -> NotLive.
+        assert_eq!(
+            decide_rehydrate_skip(&incoming, false, true, Some(&recipe), |_, _| true),
+            RehydrateSkip::NotLive
+        );
+
+        // Missing previous recipe -> RecipeChanged.
+        assert_eq!(
+            decide_rehydrate_skip(&incoming, true, true, None, |_, _| true),
+            RehydrateSkip::RecipeChanged
+        );
+
+        // Different flags or geometry descriptor -> RecipeChanged.
+        let mut diff_flags = incoming.clone();
+        diff_flags.flags = 0;
+        assert_eq!(
+            decide_rehydrate_skip(&diff_flags, true, true, Some(&recipe), |_, _| true),
+            RehydrateSkip::RecipeChanged
+        );
+        let mut diff_geom = incoming.clone();
+        diff_geom.geometries[0].vertices += 1;
+        assert_eq!(
+            decide_rehydrate_skip(&diff_geom, true, true, Some(&recipe), |_, _| true),
+            RehydrateSkip::RecipeChanged
+        );
+
+        // Triangle BLAS missing its positions pool `Range` -> InputsChanged (retries allocation).
+        assert_eq!(
+            decide_rehydrate_skip(&incoming, true, false, Some(&recipe), |_, _| true),
+            RehydrateSkip::InputsChanged
+        );
+
+        // Empty (0-geometry) BLAS needs no positions pool `Range` -> Skip.
+        let empty_in = IncomingRehydrate {
+            flags: 4,
+            count: 0,
+            geometries: Vec::new(),
+        };
+        let empty_rec = RehydrateRecipe {
+            flags: 4,
+            count: 0,
+            geometries: Vec::new(),
+        };
+        assert_eq!(
+            decide_rehydrate_skip(&empty_in, true, false, Some(&empty_rec), |_, _| true),
+            RehydrateSkip::Skip
+        );
+
+        // Unstamped VB (`None`) or stamp failing validation -> InputsChanged.
+        let mut unstamped = recipe.clone();
+        unstamped.geometries[0].vb_stamp = None;
+        assert_eq!(
+            decide_rehydrate_skip(&incoming, true, true, Some(&unstamped), |_, _| true),
+            RehydrateSkip::InputsChanged
+        );
+        assert_eq!(
+            decide_rehydrate_skip(&incoming, true, true, Some(&recipe), |s, _| {
+                s.piece_va != ib_stamp.piece_va
+            }),
+            RehydrateSkip::InputsChanged
+        );
+    }
+
+    #[test]
+    fn plan_build_waves_caps_layer_scratch_and_splits_destination_hazards() {
+        let mb = |n: u64| n << 20;
+        // Five 10 MiB rehydrate builds pack 3 into wave 0 (30 MiB <= 32 MiB) and 2 into wave 1 (20 MiB).
+        let builds = [
+            (0x1000, 0, Err(mb(10))),
+            (0x2000, 0, Err(mb(10))),
+            (0x3000, 0, Err(mb(10))),
+            (0x4000, 0, Err(mb(10))),
+            (0x5000, 0, Err(mb(10))),
+        ];
+        let (plan, max_scratch, waves) = plan_build_waves(&builds, REHYDRATE_WAVE_SCRATCH_CAP);
+        assert_eq!(waves, 2);
+        assert_eq!(max_scratch, mb(30));
+        assert_eq!(
+            plan,
+            vec![
+                PlannedBuildScratch { wave: 0, scratch: Err(0) },
+                PlannedBuildScratch { wave: 0, scratch: Err(mb(10)) },
+                PlannedBuildScratch { wave: 0, scratch: Err(mb(20)) },
+                PlannedBuildScratch { wave: 1, scratch: Err(0) },
+                PlannedBuildScratch { wave: 1, scratch: Err(mb(10)) },
+            ]
+        );
+
+        // Oversized single build (48 MiB > 32 MiB) gets its own wave of 48 MiB, reused by next wave.
+        let oversized = [(0x1000, 0, Err(mb(48))), (0x2000, 0, Err(mb(8)))];
+        let (plan, max_scratch, waves) = plan_build_waves(&oversized, REHYDRATE_WAVE_SCRATCH_CAP);
+        assert_eq!(waves, 2);
+        assert_eq!(max_scratch, mb(48));
+        assert_eq!(plan[0], PlannedBuildScratch { wave: 0, scratch: Err(0) });
+        assert_eq!(plan[1], PlannedBuildScratch { wave: 1, scratch: Err(0) });
+
+        // Duplicate destination GPU VA splits waves even for title-owned scratch (`Ok`).
+        let hazard = [
+            (0x9000, 0, Ok(0xA000)),
+            (0x9000, 0x9000, Ok(0xB000)),
+        ];
+        let (plan, max_scratch, waves) = plan_build_waves(&hazard, REHYDRATE_WAVE_SCRATCH_CAP);
+        assert_eq!(waves, 2);
+        assert_eq!(max_scratch, 0);
+        assert_eq!(plan[0], PlannedBuildScratch { wave: 0, scratch: Ok(0xA000) });
+        assert_eq!(plan[1], PlannedBuildScratch { wave: 1, scratch: Ok(0xB000) });
     }
 }

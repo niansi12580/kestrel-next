@@ -175,6 +175,26 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// Why `generator` has no answer of [`prepare`]'s: the layer does not answer
+/// the title's upscaler. Where that is because the generator's own runtime
+/// is not there (no `fsr\` or `dlss\` folder, as with an UPDATE package
+/// extracted alone), that is what is said: it is what the user can mend.
+fn not_prepared(generator: Generator) -> String {
+    let upscaler = match generator {
+        Generator::Dlss => Some(crate::dlss::DLSS),
+        Generator::Fsr => Some(crate::dlss::FSR),
+    };
+    no_upscaler(upscaler.and_then(crate::dlss::why_missing))
+}
+
+/// [`not_prepared`]'s words, by why the generator's runtime is not there.
+fn no_upscaler(runtime: Option<&str>) -> String {
+    match runtime {
+        Some(why) => format!("its runtime is not there ({why}), so the layer does not answer the title's upscaler"),
+        None => NO_UPSCALER.to_owned(),
+    }
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
@@ -186,7 +206,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -743,6 +763,12 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// [`View::of`], from what it reads of the dispatch: its two planes, its
+    /// field of view in radians and whether its depth is inverted.
+    fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -765,9 +791,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -786,7 +812,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -982,6 +1008,8 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// Runtime D3D12 car mark & post-interpolation passes for FSR 3.1 ([`crate::fgcar`]).
+    car: crate::fgcar::State,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1032,6 +1060,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            car: crate::fgcar::State::default(),
         })
     }
 
@@ -1042,7 +1071,7 @@ impl Presenting {
     fn run(&mut self, host: &Host, kind: usize, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        release_finished(&mut self.retiring, finished);
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1297,6 +1326,12 @@ impl Presenting {
     }
 }
 
+/// Lets go of what lists of ours named once our fence has passed them
+/// (`finished`: its completed value).
+pub(crate) fn release_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
 /// Makes the feature `made` names (NGX's on `list`).
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
     let _zone = kn_tracy::zone!("frame generation: make the feature");
@@ -1544,6 +1579,7 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            p.car.reset();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -1671,6 +1707,7 @@ fn queue_shown(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.car.reset();
         if amd_path {
             p.pause_fsr_proxy();
         }
@@ -1758,6 +1795,8 @@ fn queue_shown(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let mut car = std::mem::take(&mut p.car);
+    let mut car_flight = None;
     let ran = p.run(host, STAMP_GENERATE, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1865,6 +1904,32 @@ fn queue_shown(
                             },
                         };
                         failure = context.generate(list, &frame).err();
+                        if failure.is_none()
+                            && !amd_path
+                            && context.is_fsr3()
+                            && let Some(output) = pictures.generated.first()
+                        {
+                            car_flight = Some(car.record(
+                                list,
+                                &crate::fgcar::RecordInputs {
+                                    depth: &inputs.copies.depth,
+                                    vectors: &inputs.copies.vectors,
+                                    output,
+                                    backbuffer: &pictures.kept,
+                                    hudless: hudless.as_ref(),
+                                    separate_ui_planes: !over.is_empty(),
+                                    display_size,
+                                    format,
+                                    rect,
+                                    render: inputs.render,
+                                    vectors_size: inputs.vectors_size,
+                                    vectors_scale: inputs.vectors_scale,
+                                    depth_inverted: inputs.depth_inverted,
+                                    fov: inputs.fov,
+                                    reset,
+                                },
+                            ));
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -1886,8 +1951,9 @@ fn queue_shown(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    p.car = car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_flight)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1923,6 +1989,7 @@ fn queue_shown(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.car.reset();
         p.waiting.push_back((Instant::now(), Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
@@ -1976,6 +2043,7 @@ pub(crate) fn before_resize() {
     p.pause_fsr_proxy();
     p.anew = true;
     p.earlier = None;
+    p.car.reset();
     p.wait();
 }
 
@@ -2227,4 +2295,66 @@ pub(crate) fn report(frames: f64) {
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Camera, NO_UPSCALER, View, no_upscaler, single};
+
+    const NEAR: f32 = 0.2;
+    const FAR: f32 = 900.0;
+    const FOV_DEGREES: f32 = 60.0;
+
+    fn test_view(at: [f32; 3], yaw: f32) -> View {
+        let (s, c) = yaw.sin_cos();
+        let camera = Camera {
+            matrix: [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV_DEGREES,
+            aspect: 16.0 / 9.0,
+        };
+        View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a valid camera")
+    }
+
+    fn seen(view: &View, point: [f64; 3]) -> [f64; 3] {
+        let p = [point[0], point[1], point[2], 1.0];
+        let mul_vec = |m: &[[f64; 4]; 4], v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
+        let clip = mul_vec(&view.to_clip, mul_vec(&view.from_world, p));
+        [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]]
+    }
+
+    fn through(m: &[[f32; 4]; 4], v: [f64; 3]) -> [f64; 3] {
+        let p = [v[0], v[1], v[2], 1.0];
+        let out = [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum::<f64>());
+        [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
+    }
+
+    /// #4191: with no `fsr\` folder the menu said only that the layer does
+    /// not answer the title's upscaler, not that the runtime is missing.
+    #[test]
+    fn a_generator_not_prepared_says_why_its_runtime_is_not_there() {
+        let said = no_upscaler(Some("no fsr/amd_fidelityfx_loader_dx12.dll"));
+        assert!(said.starts_with("its runtime is not there (no fsr/amd_fidelityfx_loader_dx12.dll)"), "{said}");
+        assert_eq!(no_upscaler(None), NO_UPSCALER);
+    }
+
+    /// #3838: `View::of_dispatch` and `clip_to_clip_of` map a stationary world
+    /// point accurately between moving camera frames.
+    #[test]
+    fn moving_camera_clip_to_clip_maps_world_points_between_frames() {
+        let (earlier, now) = (test_view([10.0, 2.0, 5.0], 0.10), test_view([10.6, 2.0, 4.1], 0.14));
+        let clip_to_prev = single(&now.clip_to_clip_of(&earlier));
+        let prev_to_clip = single(&earlier.clip_to_clip_of(&now));
+        let point = [12.0, 3.0, -20.0];
+        let (was, is) = (seen(&earlier, point), seen(&now, point));
+        assert!(is[0].abs() < 1.0 && is[1].abs() < 1.0 && (0.0..1.0).contains(&is[2]));
+        assert!((was[0] - is[0]).abs() > 0.01);
+        for (got, want) in through(&clip_to_prev, is).into_iter().zip(was) {
+            assert!((got - want).abs() < 1e-3, "clip to earlier clip: {got} vs {want}");
+        }
+        for (got, want) in through(&prev_to_clip, was).into_iter().zip(is) {
+            assert!((got - want).abs() < 1e-3, "earlier clip to clip: {got} vs {want}");
+        }
+    }
 }

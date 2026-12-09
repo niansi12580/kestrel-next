@@ -1,42 +1,14 @@
-//! Mouse and keyboard as one gamepad (`KN_MNK=1`; off unless set).
+//! Mouse and keyboard as one gamepad (`KN_MNK=1` or `darner_mouse = on` in `settings.ini`).
 //!
-//! Ported from Darner (GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
-//! release v2026.12.04.01: `crates/darner-hle/src/modules/gameinput.rs` and
-//! `mnk.rs`, `crates/darner-core/src/pad.rs`), so a player gets the same keys
-//! and the same mouse as there:
-//!
-//! - the mouse turns the title's camera 1:1 (`crate::mousehook`): Windows raw
-//!   input, no pointer speed or acceleration, `KN_MOUSE_SENS` radians per
-//!   count (default 0.0015) times the title's own zoom scale, `[` and `]` a
-//!   step of 15% down and up while playing (logged, not saved),
-//!   `KN_MOUSE_INVERT_Y=1` turns up and down around;
-//! - the mouse is captured (hidden, kept in the window) while the world is
-//!   played, and let go on pause menus, the map, the F10 menu, the title's
-//!   own menus, when the window loses focus, and with F6 (F6 again, or a
-//!   click in the window, takes it back);
-//! - the mouse buttons by seat: on foot, as a passenger and flying, left =
-//!   RT (fire), right = LT (aim); driving, left = RB (drive-by shoot) while
-//!   right engages precision aim damping without touching LB (which opens the
-//!   `Tab` radial weapon/radio wheel); middle = R3 everywhere;
-//! - the keys: Darner's stand-in table (WASD move, I/J/K/L look, Z/C
-//!   triggers, Space, R, Shift and Ctrl, the letters by where they are on
-//!   the keyboard) plus `bindings.ini` (`KN_MNK_BINDINGS`, Darner's file
-//!   format; unset: `bindings.ini` in the package's folder or `bin\`, else
-//!   the built-in PC defaults): a key the file binds drives
-//!   only what the file says. `KN_BINDINGS_ONLY=1`: the file's keys alone.
-//!   On foot, Space jumps (`A`), Shift sprints (`L3`, movement-gated so
-//!   holding Shift before WASD fires a clean rising edge once moving), and
-//!   Ctrl crouches (`R3`). In the driver's seat W and S are throttle and
-//!   brake (RT, LT), Space is handbrake (A), Shift accelerates and
-//!   leans/pitches forward (RT + LStickY), Ctrl leans/pitches back (-LStickY),
-//!   E honks the horn (L3), and H toggles headlights (X);
-//! - the weapon wheel: while it is open the mouse pushes the right stick
-//!   toward where it moves (`KN_WHEEL_SENS`, default 0.008).
-//!
-//! Left out from Darner: the world map's mouse cursor and drag, mouse hover
-//! and clicks in the title's menus, mouse wheel bindings, the vehicle camera
-//! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
-//! the pad when a host pad is in use as well.
+//! - 1:1 raw-input camera look (`crate::mousehook`), scaled by `sensitivity` (`controls.ini` /
+//!   `KN_MOUSE_SENS`), `[` and `]` live 15% steps, `invert_y` / `KN_MOUSE_INVERT_Y=1`,
+//!   scope magnification scaling, and `scope_sensitivity`;
+//! - automatic cursor capture during gameplay and modal title menus (Pause, Frontend, Shop),
+//!   releasing cleanly on the world map, the `F10` settings overlay, focus loss, or `F6`;
+//! - mouse wheel weapon/radio cycling, scoped rifle zoom (`scroll_scope_zoom`), and
+//!   Pause / Frontend / Shop menu scrolling & sweep navigation;
+//! - seat-aware driving (`W`/`S` throttle/brake, optional `smooth_steering`) and pilot-seat
+//!   aircraft controls (`flight_*` / `flight_preset = classic`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -81,10 +53,12 @@ static ON: LazyLock<std::sync::atomic::AtomicBool> =
     LazyLock::new(|| std::sync::atomic::AtomicBool::new(var_is("KN_MNK", "1")));
 /// The mouse may turn the camera while mouse and keyboard is on (`KN_NATIVE_MOUSE=0` never).
 static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("KN_NATIVE_MOUSE", "0"));
-static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("KN_MOUSE_INVERT_Y", "1"));
+static MOUSE_INVERT_Y: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(var_is("KN_MOUSE_INVERT_Y", "1") || super::mouse::invert_y()));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("KN_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = var_f32("KN_MOUSE_SENS")
+        .filter(|&v| v <= 0.05)
         .unwrap_or(DEFAULT_MOUSE_SENS)
         .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
     AtomicU32::new(sens.to_bits())
@@ -125,22 +99,29 @@ pub(crate) fn native_mouse_allowed() -> bool {
 }
 
 pub fn mouse_sensitivity() -> f32 {
-    f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed))
+    (f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed)) * super::mouse::sensitivity())
+        .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
 }
 
 pub fn mouse_invert_y() -> bool {
-    *MOUSE_INVERT_Y
+    MOUSE_INVERT_Y.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_mouse_invert_y(on: bool) {
+    MOUSE_INVERT_Y.store(on, Ordering::Release);
 }
 
 /// Sensitivity times `factor` (`[`, `]`), within its bounds; logged.
 pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
-    let next = (mouse_sensitivity() * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
-    MOUSE_SENS_BITS.store(next.to_bits(), Ordering::Relaxed);
+    let base = f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed));
+    let next_base = (base * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
+    MOUSE_SENS_BITS.store(next_base.to_bits(), Ordering::Relaxed);
+    let effective = mouse_sensitivity();
     tracing::info!(
-        sensitivity = format_args!("{next:.5}"),
+        sensitivity = format_args!("{effective:.5}"),
         "mouse and keyboard: mouse sensitivity (KN_MOUSE_SENS) now"
     );
-    next
+    effective
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -322,6 +303,19 @@ struct FlightBinds {
 }
 
 impl FlightBinds {
+    fn is_empty(&self) -> bool {
+        self.throttle_up.is_empty()
+            && self.throttle_down.is_empty()
+            && self.yaw_left.is_empty()
+            && self.yaw_right.is_empty()
+            && self.pitch_down.is_empty()
+            && self.pitch_up.is_empty()
+            && self.roll_left.is_empty()
+            && self.roll_right.is_empty()
+            && self.fire.is_empty()
+            && self.gear.is_empty()
+    }
+
     fn claims(&self, vk: u8) -> bool {
         if vk == 0 {
             return false;
@@ -401,8 +395,8 @@ fn key(name: &str) -> Option<u8> {
         "NUM7" | "NUMPAD7" => 0x67,
         "NUM8" | "NUMPAD8" => 0x68,
         "NUM9" | "NUMPAD9" => 0x69,
-        "NUM+" | "NUMPLUS" | "NUMPAD_ADD" => 0x6B,
-        "NUM-" | "NUMMINUS" | "NUMPAD_SUBTRACT" => 0x6D,
+        "NUM+" | "NUMPLUS" | "NUMADD" | "NUMPAD_ADD" | "ADD" => 0x6B,
+        "NUM-" | "NUMMINUS" | "NUMSUBTRACT" | "NUMPAD_SUBTRACT" | "SUBTRACT" => 0x6D,
         _ => return None,
     })
 }
@@ -486,7 +480,7 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
             .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (file.display().to_string(), text)))
             .unwrap_or_else(|| ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())),
     };
-    match parse(&text) {
+    let mut parsed = match parse(&text) {
         Ok(b) => {
             tracing::info!(
                 from,
@@ -504,7 +498,32 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
             );
             parse(DEFAULT_BINDINGS).unwrap_or_default()
         }
+    };
+    let (c_horn, c_radio, c_lights, c_flight) = super::mouse::configured_vehicle_and_flight_binds();
+    if parsed.horn.is_empty() {
+        parsed.horn = c_horn;
     }
+    if parsed.radio_wheel.is_empty() {
+        parsed.radio_wheel = c_radio;
+    }
+    if parsed.headlights.is_empty() {
+        parsed.headlights = c_lights;
+    }
+    if parsed.flight.is_empty() && !c_flight.is_empty() {
+        parsed.flight = FlightBinds {
+            throttle_up: c_flight.throttle_up,
+            throttle_down: c_flight.throttle_down,
+            yaw_left: c_flight.yaw_left,
+            yaw_right: c_flight.yaw_right,
+            pitch_down: c_flight.pitch_down,
+            pitch_up: c_flight.pitch_up,
+            roll_left: c_flight.roll_left,
+            roll_right: c_flight.roll_right,
+            fire: c_flight.fire,
+            gear: c_flight.gear,
+        };
+    }
+    parsed
 });
 
 /// The keys bound to each gamepad control, first choice first, for the keyboard
@@ -1025,6 +1044,9 @@ static WHEEL_DX: AtomicI32 = AtomicI32::new(0);
 static WHEEL_DY: AtomicI32 = AtomicI32::new(0);
 static STICK_DX: AtomicI32 = AtomicI32::new(0);
 static STICK_DY: AtomicI32 = AtomicI32::new(0);
+static MENU_DX: AtomicI32 = AtomicI32::new(0);
+static MENU_DY: AtomicI32 = AtomicI32::new(0);
+static MNK_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static PROMPT_DX: AtomicI32 = AtomicI32::new(0);
 static PROMPT_DY: AtomicI32 = AtomicI32::new(0);
 static PROMPT_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
@@ -1106,14 +1128,131 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     motion.take(block, now, last != 0)
 }
 
+const MNK_PREV_PROC: windows_sys::core::PCWSTR = windows_sys::core::w!("kn.mnk_prev");
+
+extern "system" fn mnk_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    let settings_open = crate::settings::is_open();
+    if settings_open {
+        if mouse_captured() {
+            apply_capture(false);
+        }
+        if message == wm::WM_SETCURSOR && (lparam & 0xffff) == wm::HTCLIENT as isize {
+            // SAFETY: plain cursor calls on the window's thread.
+            unsafe {
+                wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+            }
+            return 1;
+        }
+        // When `mnk` is active (or in pure pad mode where `mouse::handle_window_message`
+        // is off), route F10 mouse interactions directly and consume them.
+        if enabled() || !super::mouse::mnk_enabled() {
+            match message {
+                wm::WM_MOUSEMOVE => {
+                    if let Some((nx, ny)) = super::mouse::client_norm(hwnd, lparam) {
+                        crate::settings::on_mouse_move(nx, ny);
+                    }
+                    return 0;
+                }
+                wm::WM_LBUTTONDOWN => {
+                    LATCHED.fetch_or(1 << 1, Ordering::Relaxed);
+                    SWALLOWED.fetch_or(1 << 1, Ordering::Relaxed);
+                    if let Some((nx, ny)) = super::mouse::client_norm(hwnd, lparam) {
+                        crate::settings::on_mouse_click(nx, ny);
+                    }
+                    return 0;
+                }
+                wm::WM_LBUTTONUP => {
+                    LATCHED.fetch_and(!(1 << 1), Ordering::Relaxed);
+                    SWALLOWED.fetch_and(!(1 << 1), Ordering::Relaxed);
+                    return 0;
+                }
+                wm::WM_RBUTTONDOWN => {
+                    LATCHED.fetch_or(1 << 2, Ordering::Relaxed);
+                    SWALLOWED.fetch_or(1 << 2, Ordering::Relaxed);
+                    crate::settings::on_mouse_right_click();
+                    return 0;
+                }
+                wm::WM_RBUTTONUP => {
+                    LATCHED.fetch_and(!(1 << 2), Ordering::Relaxed);
+                    SWALLOWED.fetch_and(!(1 << 2), Ordering::Relaxed);
+                    return 0;
+                }
+                wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_INPUT => {
+                    return 0;
+                }
+                wm::WM_MBUTTONUP => {
+                    LATCHED.fetch_and(!(1 << 4), Ordering::Relaxed);
+                    SWALLOWED.fetch_and(!(1 << 4), Ordering::Relaxed);
+                    return 0;
+                }
+                wm::WM_XBUTTONUP => {
+                    let bit = match (wparam >> 16) as u16 {
+                        1 => 1 << 5,
+                        2 => 1 << 6,
+                        _ => 0,
+                    };
+                    if bit != 0 {
+                        LATCHED.fetch_and(!bit, Ordering::Relaxed);
+                        SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                    return 0;
+                }
+                wm::WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) as u16) as i16;
+                    crate::settings::on_mouse_wheel(i32::from(delta));
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+    } else if enabled() && message == wm::WM_MOUSEWHEEL && mouse_captured() {
+        let delta = ((wparam >> 16) as u16) as i16;
+        let signed = if super::mouse::wheel_invert() {
+            -i32::from(delta)
+        } else {
+            i32::from(delta)
+        };
+        MNK_WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+        return 0;
+    }
+
+    // SAFETY: forwards to the previous window procedure stored at `register_raw_mouse`.
+    unsafe {
+        let prev = wm::GetPropW(hwnd, MNK_PREV_PROC);
+        if message == wm::WM_NCDESTROY {
+            wm::RemovePropW(hwnd, MNK_PREV_PROC);
+        }
+        let prev = std::mem::transmute::<*mut std::ffi::c_void, wm::WNDPROC>(prev);
+        wm::CallWindowProcW(prev, hwnd, message, wparam, lparam)
+    }
+}
+
 /// Asks for raw mouse input on the title's window (its own thread).
 pub(crate) fn register_raw_mouse(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_allowed() || hwnd.is_null() {
+    if hwnd.is_null() {
         return;
     }
     // SAFETY: a plain query.
     if !unsafe { wm::GetParent(hwnd) }.is_null() {
+        return;
+    }
+    // SAFETY: `register_raw_mouse` runs on the window's thread right after `lifecycle::hook`.
+    unsafe {
+        if wm::GetPropW(hwnd, MNK_PREV_PROC).is_null() {
+            let prev = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+            if prev != 0 && prev != mnk_window_proc as *const () as isize {
+                wm::SetPropW(hwnd, MNK_PREV_PROC, prev as *mut std::ffi::c_void);
+                wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, mnk_window_proc as *const () as isize);
+            }
+        }
+    }
+    if !native_mouse_allowed() {
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
@@ -1167,10 +1306,21 @@ pub(crate) fn on_raw_input(lparam: isize) {
         }
         PROMPT_DX.fetch_add(dx, Ordering::Relaxed);
         PROMPT_DY.fetch_add(dy, Ordering::Relaxed);
-        if mousehook::cached_radial_wheel_active() {
+        let radial_wheel = mousehook::cached_radial_wheel_active();
+        let game_menu_open = !crate::settings::is_open()
+            && !mousehook::is_map_active()
+            && !radial_wheel
+            && mousehook::is_game_menu_active();
+        if radial_wheel {
             WHEEL_DX.fetch_add(dx, Ordering::Relaxed);
             WHEEL_DY.fetch_add(dy, Ordering::Relaxed);
-        } else if mouse_right_stick_override_active() || look_camera_paused_for_minigame(now_us()) {
+        } else if mouse_right_stick_override_active() {
+            STICK_DX.fetch_add(dx, Ordering::Relaxed);
+            STICK_DY.fetch_add(dy, Ordering::Relaxed);
+        } else if game_menu_open {
+            MENU_DX.fetch_add(dx, Ordering::Relaxed);
+            MENU_DY.fetch_add(dy, Ordering::Relaxed);
+        } else if look_camera_paused_for_minigame(now_us()) {
             STICK_DX.fetch_add(dx, Ordering::Relaxed);
             STICK_DY.fetch_add(dy, Ordering::Relaxed);
         } else if !mousehook::active() || mousehook::gameplay_live() {
@@ -1246,6 +1396,9 @@ fn apply_capture(capture: bool) {
     WHEEL_DY.store(0, Ordering::Relaxed);
     STICK_DX.store(0, Ordering::Relaxed);
     STICK_DY.store(0, Ordering::Relaxed);
+    MENU_DX.store(0, Ordering::Relaxed);
+    MENU_DY.store(0, Ordering::Relaxed);
+    MNK_WHEEL_ACCUM.store(0, Ordering::Relaxed);
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
         // Buttons already down (the click that took it) stay the player's own.
@@ -1458,8 +1611,14 @@ fn mouse_pad_for_seat(b: &Bindings, driving: bool, flying: bool, mouse_stick: bo
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
-    let active_capture = USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu;
+    let settings_open = crate::settings::is_open();
+    let map_open = mousehook::is_map_active();
+    let wheel_open = mousehook::cached_radial_wheel_active();
+    let game_menu_open =
+        !settings_open && !map_open && !wheel_open && mousehook::is_game_menu_active();
+    let release_for_ui =
+        settings_open || map_open || (mousehook::is_menu_or_paused() && !game_menu_open);
+    let active_capture = USER_WANTS.load(Ordering::Relaxed) && focused() && !release_for_ui;
     apply_capture(active_capture);
 
     let now = now_us();
@@ -1467,11 +1626,67 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     ALT_STICK_OVERRIDE.store(alt_held, Ordering::Relaxed);
     let look_paused = look_camera_paused_for_minigame(now);
 
+    let mdx = MENU_DX.swap(0, Ordering::Relaxed);
+    let mdy = MENU_DY.swap(0, Ordering::Relaxed);
+    let wheel = MNK_WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let held_latched = if active_capture {
+        LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let mouse_mb = (if held_latched & (1 << 1) != 0 { 1 << 0 } else { 0 })
+        | (if held_latched & (1 << 2) != 0 { 1 << 1 } else { 0 })
+        | (if held_latched & (1 << 5) != 0 { 1 << 3 } else { 0 })
+        | (if held_latched & (1 << 6) != 0 { 1 << 4 } else { 0 });
+
+    let (game_menu_btns, menu_swallow_mb) = super::mouse::poll_game_menu_mouse(
+        game_menu_open,
+        mdx,
+        mdy,
+        wheel,
+        mouse_mb,
+        alt_held,
+        now,
+    );
+    if menu_swallow_mb != 0 {
+        let mut swallow_bits = 0u32;
+        if menu_swallow_mb & (1 << 0) != 0 {
+            swallow_bits |= 1 << 1;
+        }
+        if menu_swallow_mb & (1 << 1) != 0 {
+            swallow_bits |= 1 << 2;
+        }
+        SWALLOWED.fetch_or(swallow_bits & LATCHED.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+
+    if let Some(menu_btns) = game_menu_btns {
+        DRIVER_AIMING.store(false, Ordering::Relaxed);
+        let _ = super::mouse::filter_vehicle_steering(0.0, false);
+        let k = stand_in_pad(keys, VehicleSeat::None, DriverStickMode::Moving);
+        let m_stick = if alt_held {
+            mouse_pad_with(VehicleSeat::None, true)
+        } else {
+            PadState::default()
+        };
+        return PadState {
+            buttons: k.buttons | menu_btns,
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            left_x: k.left_x,
+            left_y: k.left_y,
+            right_x: further(k.right_x, m_stick.right_x),
+            right_y: further(k.right_y, m_stick.right_y),
+        };
+    }
+
     let last_rs_key = LAST_RIGHT_STICK_KEY_US.load(Ordering::Relaxed);
     let rs_recent = last_rs_key != 0 && now.saturating_sub(last_rs_key) <= RIGHT_STICK_KEY_LATCH_US;
 
     let seat = mousehook::vehicle_seat();
-    let mode = if alt_held || look_paused || rs_recent {
+    let kb_driving = super::mouse::keyboard_driving_wanted();
+    let mode = if alt_held || look_paused || rs_recent || (seat == VehicleSeat::Driver && !kb_driving) {
         DriverStickMode::DualStick
     } else if seat == VehicleSeat::Driver && mousehook::driver_vehicle_stationary() {
         DriverStickMode::Stationary
@@ -1490,12 +1705,25 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     }
 
     let m = mouse_pad_with(seat, alt_held || look_paused);
-    let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    let left_trigger = further(k.left_trigger, m.left_trigger);
+    let right_trigger = further(k.right_trigger, m.right_trigger);
+    let zooming_scope = super::mouse::scroll_scope_zoom()
+        && seat != VehicleSeat::Driver
+        && !is_flying_seat(seat)
+        && left_trigger > 0.5
+        && super::mouse::currently_through_scope();
+    let wheel_btns = super::mouse::wheel_buttons(wheel, now, zooming_scope);
+    let steer_active = seat == VehicleSeat::Driver
+        && mode != DriverStickMode::DualStick
+        && !wheel_open
+        && !map_open;
+    let left_x = super::mouse::filter_vehicle_steering(k.left_x, steer_active);
+
     PadState {
-        buttons: k.buttons | m.buttons,
-        left_trigger: further(k.left_trigger, m.left_trigger),
-        right_trigger: further(k.right_trigger, m.right_trigger),
-        left_x: k.left_x,
+        buttons: k.buttons | m.buttons | wheel_btns,
+        left_trigger,
+        right_trigger,
+        left_x,
         left_y: k.left_y,
         right_x: further(k.right_x, m.right_x),
         right_y: further(k.right_y, m.right_y),

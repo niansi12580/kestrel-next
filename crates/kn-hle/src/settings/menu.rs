@@ -1,17 +1,19 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
-//! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until closing inputs are let go after it closes (bounded by [`SWALLOW_MAX`]),
+//! d-pad or left stick, A and B and the shoulders, by the keyboard's
+//! arrows, Enter, Escape, Tab and the page keys, or directly with the mouse
+//! (hover to select rows, click tabs, left/right-click rows to step values,
+//! and scroll wheel to move through the list). While it is open, and until
+//! closing inputs are let go after it closes (bounded by [`SWALLOW_MAX`]),
 //! the title is given no pad or keyboard input. Drawn by `kn_gpu::overlay`.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use kn_game::settings::{Page, Target, When};
-use kn_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use kn_gpu::overlay::{self, Band, MiddleLayout, Panel, Row, Span, Tone};
 
 use super::{MENU_OPEN, Pick, QUEUED, State, file, save, state};
+use crate::modules::gameinput::mouse::{self, AutoCenterMode};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -75,22 +77,328 @@ impl Swallow {
 const COLUMNS: u16 = 78;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 13;
+const FIRST_ITEM_ROW: usize = 2;
 const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
 const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
+const WHEEL_DETENT: i32 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTab {
+    Picture = 0,
+    Controls = 1,
+    Untested = 2,
+}
+
+const TABS: [MenuTab; 3] = [MenuTab::Picture, MenuTab::Controls, MenuTab::Untested];
+const PAGE_COUNT: usize = TABS.len();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlItem {
+    DarnerMouse,
+    MouseSensitivity,
+    InvertY,
+    WheelInvert,
+    ScrollScopeZoom,
+    ScopeSensitivity,
+    SmoothSteering,
+    KeyboardDriving,
+    VehicleAutoCenter,
+    VehicleAutoCenterDelay,
+}
+
+const CONTROL_ITEMS: [ControlItem; 10] = [
+    ControlItem::DarnerMouse,
+    ControlItem::MouseSensitivity,
+    ControlItem::InvertY,
+    ControlItem::WheelInvert,
+    ControlItem::ScrollScopeZoom,
+    ControlItem::ScopeSensitivity,
+    ControlItem::SmoothSteering,
+    ControlItem::KeyboardDriving,
+    ControlItem::VehicleAutoCenter,
+    ControlItem::VehicleAutoCenterDelay,
+];
+
+const MOUSE_SENS_CHOICES: [f32; 9] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00];
+const SCOPE_SENS_CHOICES: [f32; 8] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00];
+const AUTO_CENTER_DELAY_CHOICES: [f32; 5] = [0.5, 1.0, 1.5, 2.0, 2.5];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Opt(usize),
+    Control(ControlItem),
+}
+
+fn nearest_f32_index(choices: &[f32], value: f32) -> usize {
+    choices
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            ((*a - value).abs())
+                .partial_cmp(&((*b - value).abs()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or(0, |(idx, _)| idx)
+}
+
+impl ControlItem {
+    fn key(self) -> &'static str {
+        match self {
+            Self::DarnerMouse => "darner_mouse",
+            Self::MouseSensitivity => "mouse_sensitivity",
+            Self::InvertY => "invert_y",
+            Self::WheelInvert => "wheel_invert",
+            Self::ScrollScopeZoom => "scroll_scope_zoom",
+            Self::ScopeSensitivity => "scope_sensitivity",
+            Self::SmoothSteering => "smooth_steering",
+            Self::KeyboardDriving => "keyboard_driving",
+            Self::VehicleAutoCenter => "vehicle_auto_center",
+            Self::VehicleAutoCenterDelay => "vehicle_auto_center_delay",
+        }
+    }
+
+    fn fallback_label(self) -> &'static str {
+        match self {
+            Self::DarnerMouse => "Mouse and keyboard (1:1 camera)",
+            Self::MouseSensitivity => "Mouse sensitivity",
+            Self::InvertY => "Invert mouse Y",
+            Self::WheelInvert => "Invert scroll wheel",
+            Self::ScrollScopeZoom => "Mouse wheel zooms scopes",
+            Self::ScopeSensitivity => "Scope sensitivity",
+            Self::SmoothSteering => "Smooth keyboard steering",
+            Self::KeyboardDriving => "Keyboard driving (W / S)",
+            Self::VehicleAutoCenter => "Vehicle camera auto-center",
+            Self::VehicleAutoCenterDelay => "Vehicle auto-center delay",
+        }
+    }
+
+    fn fallback_about(self) -> &'static str {
+        match self {
+            Self::DarnerMouse => {
+                "Turns the camera 1:1 with raw mouse input. Click the window to capture; F6 releases; [ and ] adjust sensitivity live."
+            }
+            Self::MouseSensitivity => {
+                "Overall mouse look speed multiplier, saved to controls.ini and applied immediately."
+            }
+            Self::InvertY => {
+                "Inverts vertical mouse look (up pitches down, down pitches up)."
+            }
+            Self::WheelInvert => {
+                "Reverses scroll wheel direction for weapon cycling, radio selection, and rifle scope zoom."
+            }
+            Self::ScrollScopeZoom => {
+                "While aiming through a sniper or marksman rifle scope, scrolling the mouse wheel steps magnification in and out instead of cycling weapons. Game build 1.0.2.1 only."
+            }
+            Self::ScopeSensitivity => {
+                "Extra mouse turn-speed multiplier while aiming through a zoomed sniper or marksman scope (on top of automatic optical magnification scaling)."
+            }
+            Self::SmoothSteering => {
+                "Progressively ramps keyboard A / D vehicle steering (120 ms exponential curve with instant deadzone lift and fast centering) instead of snapping to full lock."
+            }
+            Self::KeyboardDriving => {
+                "In the driver's seat of cars, bikes, and boats, W and S control throttle and brake (RT / LT) while Shift and Ctrl lean forward and back."
+            }
+            Self::VehicleAutoCenter => {
+                "Follow-camera auto-centering in vehicles: on keeps stock centering, auto holds the camera free after mouse movement before centering, and off disables auto-centering. F8 cycles live."
+            }
+            Self::VehicleAutoCenterDelay => {
+                "How long the vehicle camera stays free after moving the mouse when Vehicle camera auto-center is set to auto (0.5 s to 2.5 s)."
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        let key = format!("setting.{}.label", self.key());
+        kn_core::i18n::lookup(&key).unwrap_or_else(|| self.fallback_label())
+    }
+
+    fn about(self) -> &'static str {
+        let key = format!("setting.{}.about", self.key());
+        kn_core::i18n::lookup(&key).unwrap_or_else(|| self.fallback_about())
+    }
+
+    fn env_lock(self, s: &State) -> Option<(&'static str, String)> {
+        match self {
+            Self::DarnerMouse => s
+                .opts
+                .iter()
+                .find(|o| o.def.target == Target::DarnerMouse)
+                .and_then(|o| Some((o.def.env?, o.env.as_ref()?.0.clone()))),
+            Self::SmoothSteering if mouse::smooth_steering_env_locked() => {
+                let text = if mouse::smooth_steering_enabled() {
+                    kn_core::i18n::text("menu.choice.on").to_owned()
+                } else {
+                    kn_core::i18n::text("menu.choice.off").to_owned()
+                };
+                Some(("KN_SMOOTH_STEERING", text))
+            }
+            _ => None,
+        }
+    }
+
+    fn choice_count(self, s: &State) -> usize {
+        match self {
+            Self::DarnerMouse => s
+                .opts
+                .iter()
+                .find(|o| o.def.target == Target::DarnerMouse)
+                .map_or(2, |o| o.def.choices.len() + 1),
+            Self::MouseSensitivity => MOUSE_SENS_CHOICES.len(),
+            Self::InvertY
+            | Self::WheelInvert
+            | Self::ScrollScopeZoom
+            | Self::SmoothSteering
+            | Self::KeyboardDriving => 2,
+            Self::ScopeSensitivity => SCOPE_SENS_CHOICES.len(),
+            Self::VehicleAutoCenter => 3,
+            Self::VehicleAutoCenterDelay => AUTO_CENTER_DELAY_CHOICES.len(),
+        }
+    }
+
+    fn current_index(self, s: &State) -> usize {
+        match self {
+            Self::DarnerMouse => s
+                .opts
+                .iter()
+                .find(|o| o.def.target == Target::DarnerMouse)
+                .map_or(usize::from(crate::modules::gameinput::mnk::enabled()), |o| {
+                    index(o.wanted)
+                }),
+            Self::MouseSensitivity => {
+                nearest_f32_index(&MOUSE_SENS_CHOICES, mouse::sensitivity())
+            }
+            Self::InvertY => usize::from(mouse::invert_y()),
+            Self::WheelInvert => usize::from(mouse::wheel_invert()),
+            Self::ScrollScopeZoom => usize::from(mouse::scroll_scope_zoom()),
+            Self::ScopeSensitivity => {
+                nearest_f32_index(&SCOPE_SENS_CHOICES, mouse::scope_sensitivity())
+            }
+            Self::SmoothSteering => usize::from(mouse::smooth_steering_enabled()),
+            Self::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+            Self::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
+                AutoCenterMode::On => 0,
+                AutoCenterMode::Auto => 1,
+                AutoCenterMode::Off => 2,
+            },
+            Self::VehicleAutoCenterDelay => nearest_f32_index(
+                &AUTO_CENTER_DELAY_CHOICES,
+                mouse::vehicle_auto_center_delay(),
+            ),
+        }
+    }
+
+    fn display_choice_at(self, s: &State, idx: usize) -> String {
+        let on_off = |i: usize| {
+            let k = if i == 0 {
+                "menu.choice.off"
+            } else {
+                "menu.choice.on"
+            };
+            kn_core::i18n::text(k).to_owned()
+        };
+        match self {
+            Self::DarnerMouse => {
+                if let Some(o) = s.opts.iter().find(|o| o.def.target == Target::DarnerMouse) {
+                    o.display_text(pick(idx))
+                } else {
+                    on_off(idx)
+                }
+            }
+            Self::MouseSensitivity => {
+                let v = MOUSE_SENS_CHOICES
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(1.0);
+                format!("{v:.2}x")
+            }
+            Self::InvertY
+            | Self::WheelInvert
+            | Self::ScrollScopeZoom
+            | Self::SmoothSteering
+            | Self::KeyboardDriving => on_off(idx),
+            Self::ScopeSensitivity => {
+                let v = SCOPE_SENS_CHOICES
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(1.0);
+                format!("{v:.2}x")
+            }
+            Self::VehicleAutoCenter => match idx {
+                1 => kn_core::i18n::text("menu.choice.auto").to_owned(),
+                2 => kn_core::i18n::text("menu.choice.off").to_owned(),
+                _ => kn_core::i18n::text("menu.choice.on").to_owned(),
+            },
+            Self::VehicleAutoCenterDelay => {
+                let v = AUTO_CENTER_DELAY_CHOICES
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(1.5);
+                let unit = kn_core::i18n::lookup("menu.unit.seconds").unwrap_or("s");
+                format!("{v:.1}{unit}")
+            }
+        }
+    }
+
+    fn apply_index(self, s: &mut State, idx: usize) {
+        match self {
+            Self::DarnerMouse => {
+                if let Some(pos) = s
+                    .opts
+                    .iter()
+                    .position(|o| o.def.target == Target::DarnerMouse)
+                {
+                    change(s, pos, pick(idx));
+                } else {
+                    crate::modules::gameinput::mnk::set_enabled(idx != 0);
+                }
+            }
+            Self::MouseSensitivity => {
+                if let Some(&v) = MOUSE_SENS_CHOICES.get(idx) {
+                    mouse::set_sensitivity(v);
+                }
+            }
+            Self::InvertY => mouse::set_invert_y(idx != 0),
+            Self::WheelInvert => mouse::set_wheel_invert(idx != 0),
+            Self::ScrollScopeZoom => mouse::set_scroll_scope_zoom(idx != 0),
+            Self::ScopeSensitivity => {
+                if let Some(&v) = SCOPE_SENS_CHOICES.get(idx) {
+                    mouse::set_scope_sensitivity(v);
+                }
+            }
+            Self::SmoothSteering => mouse::set_smooth_steering(idx != 0),
+            Self::KeyboardDriving => mouse::set_keyboard_driving(idx != 0),
+            Self::VehicleAutoCenter => {
+                let mode = match idx {
+                    1 => AutoCenterMode::Auto,
+                    2 => AutoCenterMode::Off,
+                    _ => AutoCenterMode::On,
+                };
+                mouse::set_vehicle_auto_center_mode(mode);
+            }
+            Self::VehicleAutoCenterDelay => {
+                if let Some(&v) = AUTO_CENTER_DELAY_CHOICES.get(idx) {
+                    mouse::set_vehicle_auto_center_delay(v);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; PAGE_COUNT],
+    top: [usize; PAGE_COUNT],
     /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
+    /// (0 the default for `Opt`, or choice index for `Control`).
     edit: Option<usize>,
+    /// Accumulated sub-detent mouse wheel units while open.
+    wheel_accum: i32,
     /// What was held at the last poll.
     held: u32,
     /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
@@ -105,13 +413,86 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// The items of tab `page`.
+fn items_on_page(s: &State, page: usize) -> Vec<Item> {
+    match TABS[page.min(PAGE_COUNT - 1)] {
+        MenuTab::Picture => (0..s.opts.len())
+            .filter(|&i| s.opts[i].def.page == Page::Picture)
+            .map(Item::Opt)
+            .collect(),
+        MenuTab::Controls => CONTROL_ITEMS.into_iter().map(Item::Control).collect(),
+        MenuTab::Untested => (0..s.opts.len())
+            .filter(|&i| s.opts[i].def.page == Page::Untested)
+            .map(Item::Opt)
+            .collect(),
+    }
+}
 
-/// The options of page `page`, by index into the state's.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
-        .collect()
+fn item_choice_count(s: &State, item: Item) -> usize {
+    match item {
+        Item::Opt(o) => s.opts[o].def.choices.len() + 1,
+        Item::Control(c) => c.choice_count(s),
+    }
+}
+
+fn item_current_index(s: &State, item: Item) -> usize {
+    match item {
+        Item::Opt(o) => index(s.opts[o].wanted),
+        Item::Control(c) => c.current_index(s),
+    }
+}
+
+fn item_env_lock(s: &State, item: Item) -> Option<(&'static str, String)> {
+    match item {
+        Item::Opt(o) => {
+            let var = s.opts[o].def.env?;
+            let (text, _) = s.opts[o].env.as_ref()?;
+            Some((var, text.clone()))
+        }
+        Item::Control(c) => c.env_lock(s),
+    }
+}
+
+fn apply_item_index(s: &mut State, item: Item, idx: usize) {
+    match item {
+        Item::Opt(o) => change(s, o, pick(idx)),
+        Item::Control(c) => c.apply_index(s, idx),
+    }
+}
+
+fn step_item_direct(s: &mut State, item: Item, step: isize) {
+    if let Some((var, _)) = item_env_lock(s, item) {
+        s.menu.note = Some(kn_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+        return;
+    }
+    let n = item_choice_count(s, item);
+    if n == 0 {
+        return;
+    }
+    let cur = item_current_index(s, item);
+    let next = (cur as isize + step).rem_euclid(n as isize) as usize;
+    s.menu.note = None;
+    apply_item_index(s, item, next);
+}
+
+fn keep_cursor_in_view(menu: &mut Menu, page: usize, list_len: usize) {
+    if list_len == 0 {
+        menu.cursor[page] = 0;
+        menu.top[page] = 0;
+        return;
+    }
+    let at = menu.cursor[page].min(list_len - 1);
+    menu.cursor[page] = at;
+    let max_top = list_len.saturating_sub(VISIBLE);
+    let top = &mut menu.top[page];
+    if *top > max_top {
+        *top = max_top;
+    }
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -126,6 +507,243 @@ fn pick(index: usize) -> Pick {
 /// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
 pub fn is_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
+}
+
+/// Hovering over the F10 settings overlay highlights/selects the hovered row.
+pub fn on_mouse_move(nx: f32, ny: f32) {
+    if !is_open() {
+        return;
+    }
+    let Some(layout) = overlay::middle_layout() else {
+        return;
+    };
+    let Some((_, v)) = layout.panel_uv(nx, ny) else {
+        return;
+    };
+    let Some(row_idx) = layout.grid.row_at(v) else {
+        return;
+    };
+    if !(FIRST_ITEM_ROW..FIRST_ITEM_ROW + VISIBLE).contains(&row_idx) {
+        return;
+    }
+    let slot = row_idx - FIRST_ITEM_ROW;
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open || s.menu.edit.is_some() {
+        return;
+    }
+    let page = s.menu.page;
+    let list = items_on_page(s, page);
+    let target = s.menu.top[page] + slot;
+    if target < list.len() && s.menu.cursor[page] != target {
+        s.menu.cursor[page] = target;
+        s.menu.note = None;
+        show(s);
+    }
+}
+
+fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, ny: f32) -> bool {
+    let Some((u, v)) = layout.panel_uv(nx, ny) else {
+        return false;
+    };
+    let Some(row_idx) = layout.grid.row_at(v) else {
+        return false;
+    };
+
+    // Row 0: title bar tab pills (`[Picture] [Controls] [Untested]`).
+    if row_idx == 0 {
+        if let Some(spans) = layout.grid.spans.first() {
+            for (tab_idx, tab_span) in spans.iter().skip(1).take(PAGE_COUNT).enumerate() {
+                if u >= (tab_span.u0 - 0.008) && u <= (tab_span.u1 + 0.008) {
+                    if s.menu.page != tab_idx || s.menu.edit.is_some() {
+                        s.menu.page = tab_idx;
+                        s.menu.edit = None;
+                        s.menu.note = None;
+                        let len = items_on_page(s, tab_idx).len();
+                        keep_cursor_in_view(&mut s.menu, tab_idx, len);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Setting rows (`FIRST_ITEM_ROW .. FIRST_ITEM_ROW + VISIBLE`).
+    if (FIRST_ITEM_ROW..FIRST_ITEM_ROW + VISIBLE).contains(&row_idx) {
+        let page = s.menu.page;
+        let list = items_on_page(s, page);
+        let target = s.menu.top[page] + (row_idx - FIRST_ITEM_ROW);
+        let Some(&item) = list.get(target) else {
+            return false;
+        };
+
+        if s.menu.edit.is_some() {
+            if s.menu.cursor[page] == target {
+                if let Some(vspan) = layout
+                    .grid
+                    .spans
+                    .get(row_idx)
+                    .and_then(|sp| sp.iter().find(|h| h.tone == Tone::ValueEdit))
+                {
+                    let w = (vspan.u1 - vspan.u0).max(0.01);
+                    if u >= vspan.u0 - 0.006 && u <= vspan.u0 + 0.24 * w {
+                        act_on(s, LEFT);
+                        return true;
+                    }
+                    if u >= vspan.u1 - 0.24 * w && u <= vspan.u1 + 0.006 {
+                        act_on(s, RIGHT);
+                        return true;
+                    }
+                }
+                act_on(s, CONFIRM);
+                return true;
+            }
+            s.menu.edit = None;
+        }
+
+        s.menu.cursor[page] = target;
+        step_item_direct(s, item, 1);
+        return true;
+    }
+
+    // Footer bar keycap chips (`Band::Footer`).
+    let footer_row = layout.grid.rows.len().saturating_sub(1);
+    if row_idx == footer_row
+        && let Some(spans) = layout.grid.spans.get(footer_row)
+    {
+        let actions: &[u32] = if s.menu.edit.is_some() {
+            &[RIGHT, CONFIRM, BACK]
+        } else {
+            &[DOWN, NEXT_PAGE, CONFIRM, BACK]
+        };
+        for (pair_idx, &act) in actions.iter().enumerate() {
+            let Some(k_span) = spans.get(pair_idx * 2) else {
+                break;
+            };
+            let end_u = spans
+                .get(pair_idx * 2 + 1)
+                .map_or(k_span.u1, |l_span| l_span.u1);
+            if u >= (k_span.u0 - 0.006) && u <= (end_u + 0.006) {
+                act_on(s, act);
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Left-clicking the F10 settings overlay switches tabs, steps/cycles setting rows,
+/// or activates footer keycap hints.
+pub fn on_mouse_click(nx: f32, ny: f32) {
+    if !is_open() {
+        return;
+    }
+    let Some(layout) = overlay::middle_layout() else {
+        return;
+    };
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open {
+        return;
+    }
+    if handle_mouse_click_in_layout(s, &layout, nx, ny) && s.menu.open {
+        show(s);
+    }
+}
+
+/// Right-clicking the F10 settings overlay cancels an active inline edit, or steps
+/// the selected setting backward without accidentally dismissing the menu.
+pub fn on_mouse_right_click() {
+    if !is_open() {
+        return;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open {
+        return;
+    }
+    if s.menu.edit.is_some() {
+        s.menu.edit = None;
+        s.menu.note = None;
+        show(s);
+        return;
+    }
+    let page = s.menu.page;
+    let list = items_on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    if let Some(&item) = list.get(at) {
+        step_item_direct(s, item, -1);
+        show(s);
+    }
+}
+
+fn apply_mouse_wheel_steps(s: &mut State, steps: i32) -> bool {
+    if steps == 0 || !s.menu.open {
+        return false;
+    }
+    if s.menu.edit.is_some() {
+        let dir = if steps > 0 { UP } else { DOWN };
+        for _ in 0..steps.unsigned_abs().min(5) {
+            act_on(s, dir);
+        }
+        return true;
+    }
+    let page = s.menu.page;
+    let len = items_on_page(s, page).len();
+    if len == 0 {
+        return false;
+    }
+    let old_cursor = s.menu.cursor[page];
+    let old_top = s.menu.top[page];
+    let max_top = len.saturating_sub(VISIBLE);
+
+    // Positive `steps` = wheel up (move toward 0); negative = wheel down (move toward end).
+    let delta = (-steps).clamp(-5, 5);
+    let new_top = (old_top as i32 + delta).clamp(0, max_top as i32) as usize;
+    let new_cursor = (old_cursor as i32 + delta).clamp(0, (len - 1) as i32) as usize;
+
+    s.menu.top[page] = new_top;
+    s.menu.cursor[page] = new_cursor;
+    keep_cursor_in_view(&mut s.menu, page, len);
+
+    if s.menu.cursor[page] != old_cursor || s.menu.top[page] != old_top {
+        s.menu.note = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Mouse wheel scrolling in the F10 settings overlay (accumulates sub-120 smooth detents).
+pub fn on_mouse_wheel(delta: i32) {
+    if !is_open() || delta == 0 {
+        return;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open {
+        return;
+    }
+    if (s.menu.wheel_accum > 0 && delta < 0) || (s.menu.wheel_accum < 0 && delta > 0) {
+        s.menu.wheel_accum = 0;
+    }
+    s.menu.wheel_accum = s.menu.wheel_accum.saturating_add(delta);
+    let steps = s.menu.wheel_accum / WHEEL_DETENT;
+    s.menu.wheel_accum %= WHEEL_DETENT;
+    if apply_mouse_wheel_steps(s, steps) && s.menu.open {
+        show(s);
+    }
 }
 
 /// Advances the post-close swallow state when the menu is closed.
@@ -184,6 +802,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            s.menu.wheel_accum = 0;
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -234,6 +853,7 @@ pub(super) fn refresh_if_open(s: &mut State) {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.wheel_accum = 0;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.repeat = None;
@@ -249,19 +869,19 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
-    let list = on_page(s, page);
+    let list = items_on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
+    let Some(&item) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
-        let n = s.opts[o].def.choices.len() + 1;
+        let n = item_choice_count(s, item).max(1);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            apply_item_index(s, item, e);
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -272,34 +892,28 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
+        match item_env_lock(s, item) {
+            Some((var, _)) => {
                 s.menu.note = Some(kn_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => s.menu.edit = Some(item_current_index(s, item)),
         }
     } else if act & BACK != 0 {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
-    }
+    let new_page = s.menu.page;
+    let new_len = items_on_page(s, new_page).len();
+    keep_cursor_in_view(&mut s.menu, new_page, new_len);
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -457,10 +1071,10 @@ fn setting_about(def: &kn_game::settings::Setting) -> &str {
     kn_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
+/// Builds the panel for the menu as it stands.
+fn build_panel(s: &State) -> Panel {
+    let page = s.menu.page.min(PAGE_COUNT - 1);
+    let list = items_on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
@@ -471,9 +1085,10 @@ fn show(s: &State) {
     )];
     let page_names = [
         kn_core::i18n::text("menu.page.picture"),
+        kn_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         kn_core::i18n::text("menu.page.untested"),
     ];
-    let tab_gap: u16 = 4;
+    let tab_gap: u16 = 3;
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| kn_core::i18n::display_width(name) as u16)
@@ -491,11 +1106,13 @@ fn show(s: &State) {
         column += width + tab_gap;
     }
     rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
-        Page::Picture => kn_core::i18n::text("menu.page_about.picture"),
-        Page::Untested => kn_core::i18n::text("menu.page_about.untested"),
+    let about_page = match TABS[page] {
+        MenuTab::Picture => kn_core::i18n::text("menu.page_about.picture"),
+        MenuTab::Controls => kn_core::i18n::lookup("menu.page_about.controls")
+            .unwrap_or("Mouse, keyboard, scope and vehicle controls (saved to controls.ini)"),
+        MenuTab::Untested => kn_core::i18n::text("menu.page_about.untested"),
     };
-    let counter = format!("{}/{}", at + 1, list.len());
+    let counter = format!("{}/{}", if list.is_empty() { 0 } else { at + 1 }, list.len());
     let counter_w = kn_core::i18n::display_width(&counter) as u16;
     rows.push(row(
         Band::Subhead,
@@ -507,100 +1124,162 @@ fn show(s: &State) {
     let label_max = (VALUE_AT - LABEL_AT - 2) as usize;
     let value_max = (WHEN_AT - VALUE_AT - 2) as usize;
     for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
+        let Some(&item) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let opt = &s.opts[o];
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(
-            LABEL_AT,
-            fit_cols(setting_label(opt.def), label_max),
-            label_tone,
-        )];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, num)), _) => {
-                let raw = if *num < 0.0 && opt.def.target == Target::Language {
-                    super::display_choice(opt.def.target, text)
-                } else {
-                    super::display_choice(opt.def.target, &opt.number(*num))
-                };
-                spans.push(span(VALUE_AT, fit_cols(&raw, value_max), Tone::Fixed));
-                spans.push(span(
-                    WHEN_AT,
-                    kn_core::i18n::text("menu.when.env"),
-                    Tone::BadgeFixed,
+        match item {
+            Item::Opt(o) => {
+                let opt = &s.opts[o];
+                let mut spans = vec![span(
+                    LABEL_AT,
+                    fit_cols(setting_label(opt.def), label_max),
+                    label_tone,
+                )];
+                match (&opt.env, s.menu.edit.filter(|_| selected)) {
+                    (Some((text, num)), _) => {
+                        let raw = if *num < 0.0 && opt.def.target == Target::Language {
+                            super::display_choice(opt.def.target, text)
+                        } else {
+                            super::display_choice(opt.def.target, &opt.number(*num))
+                        };
+                        spans.push(span(VALUE_AT, fit_cols(&raw, value_max), Tone::Fixed));
+                        spans.push(span(
+                            WHEN_AT,
+                            kn_core::i18n::text("menu.when.env"),
+                            Tone::BadgeFixed,
+                        ));
+                    }
+                    (None, Some(e)) => {
+                        let val = fit_cols(&opt.display_text(pick(e)), value_max.saturating_sub(4));
+                        spans.push(span(VALUE_AT, format!("‹ {val} ›"), Tone::ValueEdit));
+                        let (w, t) = when_badge(opt.when(s.live));
+                        spans.push(span(WHEN_AT, w, t));
+                    }
+                    (None, None) => {
+                        let val = fit_cols(&opt.display_text(opt.wanted), value_max);
+                        spans.push(span(VALUE_AT, val, Tone::Value));
+                        let (w, t) = when_badge(opt.when(s.live));
+                        spans.push(span(WHEN_AT, w, t));
+                    }
+                }
+                rows.push(row(
+                    if selected {
+                        Band::Selected
+                    } else {
+                        Band::Plain
+                    },
+                    spans,
                 ));
             }
-            (None, Some(e)) => {
-                let val = fit_cols(&opt.display_text(pick(e)), value_max.saturating_sub(4));
-                spans.push(span(VALUE_AT, format!("‹ {val} ›"), Tone::ValueEdit));
-                let (w, t) = when_badge(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-            (None, None) => {
-                let val = fit_cols(&opt.display_text(opt.wanted), value_max);
-                spans.push(span(VALUE_AT, val, Tone::Value));
-                let (w, t) = when_badge(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+            Item::Control(ctrl) => {
+                let mut spans = vec![span(
+                    LABEL_AT,
+                    fit_cols(ctrl.label(), label_max),
+                    label_tone,
+                )];
+                match (ctrl.env_lock(s), s.menu.edit.filter(|_| selected)) {
+                    (Some((_, text)), _) => {
+                        spans.push(span(VALUE_AT, fit_cols(&text, value_max), Tone::Fixed));
+                        spans.push(span(
+                            WHEN_AT,
+                            kn_core::i18n::text("menu.when.env"),
+                            Tone::BadgeFixed,
+                        ));
+                    }
+                    (None, Some(e)) => {
+                        let val = fit_cols(
+                            &ctrl.display_choice_at(s, e),
+                            value_max.saturating_sub(4),
+                        );
+                        spans.push(span(VALUE_AT, format!("‹ {val} ›"), Tone::ValueEdit));
+                        let (w, t) = when_badge(When::Now);
+                        spans.push(span(WHEN_AT, w, t));
+                    }
+                    (None, None) => {
+                        let cur = ctrl.current_index(s);
+                        let val = fit_cols(&ctrl.display_choice_at(s, cur), value_max);
+                        spans.push(span(VALUE_AT, val, Tone::Value));
+                        let (w, t) = when_badge(When::Now);
+                        spans.push(span(WHEN_AT, w, t));
+                    }
+                }
+                rows.push(row(
+                    if selected {
+                        Band::Selected
+                    } else {
+                        Band::Plain
+                    },
+                    spans,
+                ));
             }
         }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
     }
     rows.push(rule());
     let text_width = (COLUMNS - 4) as usize;
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), text_width));
+    let selected_item = list.get(at).copied();
+    let mut about = match selected_item {
+        Some(Item::Opt(o)) => wrap(setting_about(s.opts[o].def), text_width),
+        Some(Item::Control(c)) => wrap(c.about(), text_width),
+        None => Vec::new(),
+    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(LABEL_AT, line, Tone::Text)]));
     }
     let (status_or_effect, status_tone) = if let Some(note) = &s.menu.note {
         (note.clone(), Tone::Fixed)
-    } else if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        (
-            kn_core::i18n::text("menu.status.no_hooks").to_owned(),
-            Tone::Fixed,
-        )
     } else {
-        match selected {
-            Some(o) => match (&o.env, o.def.env) {
-                (Some((text, _)), Some(var)) => (
-                    kn_core::i18n::format("menu.effect.env", &[&var, text]),
+        match selected_item {
+            Some(Item::Opt(idx)) => {
+                let o = &s.opts[idx];
+                if s.manager.is_none() && o.def.target.in_block() {
+                    (
+                        kn_core::i18n::text("menu.status.no_hooks").to_owned(),
+                        Tone::Fixed,
+                    )
+                } else {
+                    match (&o.env, o.def.env) {
+                        (Some((text, _)), Some(var)) => (
+                            kn_core::i18n::format("menu.effect.env", &[&var, text]),
+                            Tone::Fixed,
+                        ),
+                        _ => {
+                            let when = o.when(s.live);
+                            let tone = if matches!(when, When::Now | When::Reset) {
+                                Tone::Now
+                            } else {
+                                Tone::Later
+                            };
+                            let effect = file::when_localized(when);
+                            let running = if o.wanted != o.running
+                                && !matches!(when, When::Now | When::Reset)
+                            {
+                                kn_core::i18n::format(
+                                    "menu.status.this_run",
+                                    &[&o.display_text(o.running)],
+                                )
+                            } else {
+                                super::ours_status(o.def.target)
+                            };
+                            let combined = if running.is_empty() {
+                                effect
+                            } else {
+                                format!("{running}  {effect}")
+                            };
+                            (combined, tone)
+                        }
+                    }
+                }
+            }
+            Some(Item::Control(ctrl)) => match ctrl.env_lock(s) {
+                Some((var, text)) => (
+                    kn_core::i18n::format("menu.effect.env", &[&var, &text]),
                     Tone::Fixed,
                 ),
-                _ => {
-                    let when = o.when(s.live);
-                    let tone = if matches!(when, When::Now | When::Reset) {
-                        Tone::Now
-                    } else {
-                        Tone::Later
-                    };
-                    let effect = file::when_localized(when);
-                    let running =
-                        if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                            kn_core::i18n::format(
-                                "menu.status.this_run",
-                                &[&o.display_text(o.running)],
-                            )
-                        } else {
-                            super::ours_status(o.def.target)
-                        };
-                    let combined = if running.is_empty() {
-                        effect
-                    } else {
-                        format!("{running}  {effect}")
-                    };
-                    (combined, tone)
-                }
+                None => (file::when_localized(When::Now), Tone::Now),
             },
             None => (String::new(), Tone::Dim),
         }
@@ -635,15 +1314,21 @@ fn show(s: &State) {
         ]
     };
     rows.push(row(Band::Footer, footer));
-    overlay::show(Panel {
+    Panel {
         columns: COLUMNS,
         rows,
-    });
+    }
+}
+
+/// The panel for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    overlay::show(build_panel(s));
 }
 
 #[cfg(test)]
 mod swallow_tests {
     use super::*;
+    use kn_gpu::overlay::{PanelGrid, SpanHit};
 
     #[test]
     fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
@@ -730,5 +1415,84 @@ mod swallow_tests {
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
         assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn mouse_click_switches_tabs_cycles_rows_and_wheel_scrolls_clamped() {
+        let vig = kn_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "vignette")
+            .expect("vignette setting");
+        let dir = std::env::temp_dir().join(format!(
+            "kn-menu-mouse-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+
+        let mut s = State {
+            path,
+            file: file::File::parse(""),
+            opts: vec![super::super::Opt {
+                def: vig,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: Menu {
+                open: true,
+                ..Menu::default()
+            },
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let panel = build_panel(&s);
+        let row_count = panel.rows.len();
+        let rows: Vec<(f32, f32)> = (0..row_count)
+            .map(|i| (i as f32 / row_count as f32, (i + 1) as f32 / row_count as f32))
+            .collect();
+        let mut spans = vec![Vec::new(); row_count];
+        spans[0] = vec![
+            SpanHit { column: 2, tone: Tone::Heading, u0: 0.02, u1: 0.20 },
+            SpanHit { column: 48, tone: Tone::TabActive, u0: 0.55, u1: 0.68 },
+            SpanHit { column: 58, tone: Tone::TabInactive, u0: 0.70, u1: 0.83 },
+            SpanHit { column: 68, tone: Tone::TabInactive, u0: 0.85, u1: 0.98 },
+        ];
+        let layout = MiddleLayout {
+            rect: [0.0, 0.0, 1.0, 1.0],
+            grid: PanelGrid {
+                columns: COLUMNS,
+                base_size: (898, 560),
+                margin_u: 0.02,
+                col_w_u: 0.012,
+                rows,
+                spans,
+            },
+        };
+
+        // Clicking row 2 (`FIRST_ITEM_ROW`) cycles `vignette` from default (None) -> choice 0 ("off").
+        let row2_y = (2.5) / (row_count as f32);
+        assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.5, row2_y));
+        assert_eq!(s.opts[0].wanted, Some(0));
+
+        // Clicking tab 1 (`Controls`) switches `s.menu.page` to 1.
+        let title_y = 0.5 / (row_count as f32);
+        assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.75, title_y));
+        assert_eq!(s.menu.page, 1);
+
+        // Scrolling down on the 10-row Controls tab moves cursor down and clamps at index 9.
+        assert!(apply_mouse_wheel_steps(&mut s, -3));
+        assert_eq!(s.menu.cursor[1], 3);
+        assert!(apply_mouse_wheel_steps(&mut s, -5));
+        assert_eq!(s.menu.cursor[1], 8);
+        assert!(apply_mouse_wheel_steps(&mut s, -5));
+        assert_eq!(s.menu.cursor[1], CONTROL_ITEMS.len() - 1);
+        assert!(!apply_mouse_wheel_steps(&mut s, -1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -102,6 +102,100 @@ pub struct Panel {
     pub rows: Vec<Row>,
 }
 
+/// Normalized horizontal bounds (`0.0..=1.0` across the panel's width) of one
+/// drawn span within a [`PanelGrid`] row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpanHit {
+    pub column: u16,
+    pub tone: Tone,
+    /// Left edge of the span (including any pill/keycap padding), normalized to `0.0..=1.0` of panel width.
+    pub u0: f32,
+    /// Right edge of the span (including any pill/keycap padding), normalized to `0.0..=1.0` of panel width.
+    pub u1: f32,
+}
+
+/// Normalized hit-testing geometry of a [`Panel`], matching [`raster`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelGrid {
+    pub columns: u16,
+    /// Unscaled `(width, height)` of the panel at scale 1.
+    pub base_size: (u32, u32),
+    /// Left/right margin as a fraction of the panel's width (`0.0..0.5`).
+    pub margin_u: f32,
+    /// Width of one grid column as a fraction of the panel's width.
+    pub col_w_u: f32,
+    /// Top and bottom edges of each row in `Panel::rows`, normalized to `0.0..=1.0` of panel height.
+    pub rows: Vec<(f32, f32)>,
+    /// Exact rasterized horizontal bounds of each visible span in each row.
+    pub spans: Vec<Vec<SpanHit>>,
+}
+
+impl PanelGrid {
+    /// Row index in `Panel::rows` containing normalized panel Y `v` (`0.0..=1.0`).
+    pub fn row_at(&self, v: f32) -> Option<usize> {
+        self.rows.iter().position(|&(y0, y1)| v >= y0 && v < y1)
+    }
+
+    /// Span `(index_in_row_spans, SpanHit)` in `row` containing normalized panel X `u` (`0.0..=1.0`).
+    pub fn span_at(&self, row: usize, u: f32) -> Option<(usize, SpanHit)> {
+        let spans = self.spans.get(row)?;
+        spans
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, s)| u >= s.u0 && u <= s.u1)
+    }
+}
+
+/// Last presented [`Place::Middle`] panel placement in normalized (`0.0..=1.0`)
+/// output coordinates, for mouse hit-testing (`kn_hle::settings`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MiddleLayout {
+    /// `[x0, y0, x1, y1]` of the middle panel within the output back buffer (`0.0..=1.0`).
+    pub rect: [f32; 4],
+    pub grid: PanelGrid,
+}
+
+impl MiddleLayout {
+    /// Converts normalized client/output coordinates `(nx, ny)` (`0.0..=1.0`)
+    /// into normalized panel-local coordinates `(u, v)` (`0.0..=1.0`), or
+    /// `None` if `(nx, ny)` lies outside the middle panel.
+    pub fn panel_uv(&self, nx: f32, ny: f32) -> Option<(f32, f32)> {
+        let [x0, y0, x1, y1] = self.rect;
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+            return None;
+        }
+        Some((((nx - x0) / w).clamp(0.0, 1.0), ((ny - y0) / h).clamp(0.0, 1.0)))
+    }
+}
+
+static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
+
+/// Returns the last presented [`Place::Middle`] panel placement for mouse hit-testing.
+pub fn middle_layout() -> Option<MiddleLayout> {
+    MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_middle_layout(layout: MiddleLayout) {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout);
+}
+
+fn clear_middle_layout() {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn invalidate_middle_layout_if_incompatible(was_shown: bool, columns: u16, base_size: (u32, u32)) {
+    let mut guard = MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    if !was_shown
+        || guard
+            .as_ref()
+            .is_some_and(|l| l.grid.columns != columns || l.grid.base_size != base_size)
+    {
+        *guard = None;
+    }
+}
+
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
@@ -131,17 +225,25 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
+    let base_size = (place == Place::Middle).then(|| size(&panel, &Look::menu(1)));
+    let columns = panel.columns;
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
+    let was_shown = slot.shown.swap(true, Ordering::AcqRel);
     SHOWN.store(true, Ordering::Release);
+    if let Some(base_size) = base_size {
+        invalidate_middle_layout_if_incompatible(was_shown, columns, base_size);
+    }
 }
 
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    if place == Place::Middle {
+        clear_middle_layout();
+    }
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -569,10 +671,19 @@ struct PreparedSpan {
 }
 
 /// Draws `panel` as `look` has it into an opaque RGB [`Picture`].
+#[cfg(test)]
 fn raster(panel: &Panel, look: Look) -> Picture {
+    raster_with_grid(panel, look).0
+}
+
+/// Draws `panel` as `look` has it into an opaque RGB [`Picture`] along with its
+/// normalized [`PanelGrid`] hit-testing layout.
+fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
     let (w, h) = size(panel, &look);
+    let base_size = size(panel, &Look::menu(1));
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
+    let (inv_w, inv_h) = (1.0 / (width as f32), 1.0 / (height as f32));
     let one = px(1).max(1);
     let two = px(2).max(1);
     let mut canvas = Canvas::new(width, height, BACKGROUND);
@@ -600,6 +711,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
 
     let mut y = top(panel, &look);
     let last_idx = panel.rows.len().saturating_sub(1);
+    let mut rows_norm = Vec::with_capacity(panel.rows.len());
+    let mut spans_norm = Vec::with_capacity(panel.rows.len());
 
     for (row_idx, row) in panel.rows.iter().enumerate() {
         let rh = row_height(&row.band, &look);
@@ -609,6 +722,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         } else {
             px(y + rh)
         };
+        rows_norm.push((
+            (y0 as f32 * inv_h).clamp(0.0, 1.0),
+            (y1 as f32 * inv_h).clamp(0.0, 1.0),
+        ));
 
         match &row.band {
             Band::Title => {
@@ -657,6 +774,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             Band::Rule => {
                 let line = px(y + rh / 2);
                 canvas.fill(left_margin, line, right_margin, line + one, RULE);
+                spans_norm.push(Vec::new());
                 y += rh;
                 continue;
             }
@@ -730,6 +848,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         }
                     }
                 }
+                spans_norm.push(Vec::new());
                 y += rh;
                 continue;
             }
@@ -784,6 +903,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         canvas.fill(mx, mark_y0, (mx + one).min(right_margin), mark_y1, MARK);
                     }
                 }
+                spans_norm.push(Vec::new());
                 y += rh;
                 continue;
             }
@@ -940,6 +1060,21 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             );
         }
 
+        let mut row_hits = Vec::with_capacity(prepared.len());
+        for p in &prepared {
+            if p.x0 >= right_margin {
+                continue;
+            }
+            let x1 = (p.x0 + p.outer_w).min(right_margin);
+            row_hits.push(SpanHit {
+                column: p.column,
+                tone: p.tone,
+                u0: (p.x0 as f32 * inv_w).clamp(0.0, 1.0),
+                u1: (x1 as f32 * inv_w).clamp(0.0, 1.0),
+            });
+        }
+        spans_norm.push(row_hits);
+
         y += rh;
     }
 
@@ -948,7 +1083,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         canvas.apply_card_frame(card_r, one as f32, BORDER, CORNER_BEZEL);
     }
 
-    Picture { width: canvas.width, height: canvas.height, pixels: canvas.pixels }
+    let grid = PanelGrid {
+        columns: panel.columns,
+        base_size,
+        margin_u: (left_margin as f32 * inv_w).clamp(0.0, 0.5),
+        col_w_u: ((CELL_W as f32) * look.scale * inv_w).clamp(0.0, 1.0),
+        rows: rows_norm,
+        spans: spans_norm,
+    };
+
+    (Picture { width: canvas.width, height: canvas.height, pixels: canvas.pixels }, grid)
 }
 
 /// How a back buffer's texel is laid out.
@@ -1028,11 +1172,15 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
+/// The panel to draw at `place`: its number, its picture, its hit-testing grid
+/// and the look it was drawn with (`look_of` gives it, or none if the panel
+/// does not fit), unless it is the one numbered `drawn`. Drawn outside the
+/// place's lock, which [`show`] takes.
+fn picture(
+    place: Place,
+    drawn: u64,
+    look_of: impl FnOnce(&Panel) -> Option<Look>,
+) -> Option<(u64, Picture, PanelGrid, Look)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -1042,7 +1190,17 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
         (*number, panel.clone())
     };
     let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    let (pic, grid) = raster_with_grid(&panel, look);
+    Some((number, pic, grid, look))
+}
+
+fn current_slot_number(place: Place) -> Option<u64> {
+    SLOTS[place as usize]
+        .panel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(n, _)| *n)
 }
 
 pub(crate) use copy::{PreparedPanels, prepare, record};
@@ -1054,7 +1212,10 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{
+        Look, MiddleLayout, PLACES, Panel, PanelGrid, Place, SLOTS, Texel, clear_middle_layout,
+        current_slot_number, encode, picture, scale, set_middle_layout, size,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1063,6 +1224,7 @@ mod copy {
     struct Drawn {
         output: (u32, u32, i32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        grid: Option<PanelGrid>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
@@ -1183,8 +1345,26 @@ mod copy {
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
+            if place == Place::Middle {
+                clear_middle_layout();
+            }
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            grid: None,
+            number: 0,
+            inset: 0,
+        });
+        let Some(slot_number) = current_slot_number(place) else {
+            d.buffer = None;
+            d.grid = None;
+            d.number = 0;
+            if place == Place::Middle {
+                clear_middle_layout();
+            }
+            return None;
+        };
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -1196,10 +1376,27 @@ mod copy {
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        if d.number != slot_number {
+            let Some((number, picture, grid, look)) = picture(place, d.number, look_of) else {
+                d.buffer = None;
+                d.grid = None;
+                d.number = 0;
+                if place == Place::Middle {
+                    clear_middle_layout();
+                }
+                return None;
+            };
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let Some((resource, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height)) else {
+                d.buffer = None;
+                d.grid = None;
+                d.number = 0;
+                if place == Place::Middle {
+                    clear_middle_layout();
+                }
+                return None;
+            };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1214,13 +1411,22 @@ mod copy {
             // picture's rows, and nothing reads it yet.
             unsafe { encode(&picture, texel, data, pitch as usize) };
             d.buffer = Some((resource, footprint));
+            d.grid = Some(grid);
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+        let Some((buffer, footprint)) = d.buffer.as_ref() else {
+            if place == Place::Middle {
+                clear_middle_layout();
+            }
+            return None;
+        };
         let f = footprint.Footprint;
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
+        if width == 0 || height == 0 || f.Width + inset > width || f.Height + inset > height {
+            if place == Place::Middle {
+                clear_middle_layout();
+            }
             return None;
         }
         let offset = match place {
@@ -1228,6 +1434,21 @@ mod copy {
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
         };
+        if place == Place::Middle
+            && let Some(grid) = d.grid.as_ref()
+        {
+            let [ox, oy] = offset;
+            let (fw, fh) = (width as f32, height as f32);
+            set_middle_layout(MiddleLayout {
+                rect: [
+                    ox as f32 / fw,
+                    oy as f32 / fh,
+                    (ox + f.Width) as f32 / fw,
+                    (oy + f.Height) as f32 / fh,
+                ],
+                grid: grid.clone(),
+            });
+        }
         Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset })
     }
 }
@@ -1337,5 +1558,58 @@ mod tests {
         let pic = raster(&panel, Look::corner(0.875));
         assert!(pic.width > 200 && pic.height > 80);
         assert_eq!(pic.pixels[0], CORNER_BEZEL);
+    }
+
+    #[test]
+    fn panel_grid_and_middle_layout_track_rows_spans_and_lifecycle() {
+        let panel = Panel {
+            columns: 78,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        span(1, "Settings", Tone::Heading),
+                        span(44, "Picture", Tone::TabActive),
+                        span(56, "Controls", Tone::TabInactive),
+                    ],
+                },
+                Row { band: Band::Rule, spans: Vec::new() },
+                Row {
+                    band: Band::Selected,
+                    spans: vec![
+                        span(1, "Vignette", Tone::Heading),
+                        span(34, "‹ off ›", Tone::ValueEdit),
+                    ],
+                },
+                Row {
+                    band: Band::Footer,
+                    spans: vec![span(1, "F10", Tone::KeyCap), span(5, "Close", Tone::Dim)],
+                },
+            ],
+        };
+        let (_, grid) = raster_with_grid(&panel, Look::menu(1));
+        assert_eq!(grid.rows.len(), 4);
+        assert_eq!(grid.spans.len(), 4);
+        assert!(grid.spans[1].is_empty());
+        assert_eq!(grid.spans[0].len(), 3);
+
+        let mid_title_v = (grid.rows[0].0 + grid.rows[0].1) * 0.5;
+        assert_eq!(grid.row_at(mid_title_v), Some(0));
+        let tab1_mid_u = (grid.spans[0][2].u0 + grid.spans[0][2].u1) * 0.5;
+        assert_eq!(grid.span_at(0, tab1_mid_u).map(|(i, s)| (i, s.tone)), Some((2, Tone::TabInactive)));
+
+        let layout = MiddleLayout { rect: [0.25, 0.2, 0.75, 0.8], grid: grid.clone() };
+        assert_eq!(layout.panel_uv(0.1, 0.5), None);
+        assert_eq!(layout.panel_uv(0.5, 0.5), Some((0.5, 0.5)));
+
+        show(panel.clone());
+        set_middle_layout(layout.clone());
+        assert_eq!(middle_layout(), Some(layout.clone()));
+        // Same-sized in-place update keeps layout active until next present refreshes it.
+        show(panel);
+        assert_eq!(middle_layout(), Some(layout));
+        // Hiding clears middle_layout immediately.
+        hide();
+        assert_eq!(middle_layout(), None);
     }
 }

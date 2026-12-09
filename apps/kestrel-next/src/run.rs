@@ -203,6 +203,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
@@ -220,8 +221,15 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::display_menu::install(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { kn_hle::fov::install(&hash, image.base()) };
+    // The vignette switch (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { kn_hle::screenfx::install(&hash, image.base()) };
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::weather_progression_unlock(&hash, image.base());

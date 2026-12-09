@@ -48,6 +48,12 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether to install the title's native fence wait detour on supported builds.
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "KN_OPT_FENCE_WAIT", "title fence wait")
+}
+
 /// `KN_OPT_RECORD_PRIORITY` (defaults to ON, `1`):
 /// - `1` (unset, `1`, `on`, `true`, `yes`) raises the title's recording
 ///   threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s `recording_priority`);

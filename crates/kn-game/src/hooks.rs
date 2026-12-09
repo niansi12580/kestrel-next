@@ -1229,6 +1229,59 @@ pub struct WeatherPatchSite {
     pub replacement: &'static [u8],
 }
 
+/// The title's fence wait and its default comparison helper.
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
+/// Native Settings -> Display menu hook (`apps/kestrel-next` `display_menu.rs`):
+/// surfaces Kestrel's own Display settings (`settings.ini`) in the title's
+/// native Display tab using its own toggle/stepper widgets and item pool.
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayMenu {
+    /// `CSettingsList::LoadCategory(list, *tab_id)`: populates the groups
+    /// and items of a Settings tab.
+    pub load_category: Function,
+    /// `CTextDatabase::Lookup(ctx, hash, flag) -> *const c_char`: resolves
+    /// GXT2 text hashes for UI labels and descriptions.
+    pub text_lookup: Function,
+    /// `CSettingsList::FindOrCreateGroup(list, &[group_hash, 0]) -> group`.
+    pub find_or_create_group: usize,
+    /// `CSettingsItem::NotifyInt(field_ptr, new_val, ctx, prop_hash)`: updates
+    /// an integer/hash property and notifies Scaleform when its value changes.
+    pub notify_int: usize,
+    /// Posts a `PAUSE_PAGE_SETTINGS` (`0x7241_7E17`) refresh event so the UI
+    /// runs `Sync(this, ctx)` immediately after an option changes.
+    pub post_settings_sync: usize,
+    /// `CSettingsList::CountVisibleRows(list, &mut vis_items) -> total_rows`.
+    pub count_visible_rows: usize,
+    /// `CSettingsList::SetRowCount(list, rows)`.
+    pub set_row_count: usize,
+    /// Updates the UI observable item count at `list + 0x228`.
+    pub set_observable_count: usize,
+    /// Grows a group's item pointer array when full.
+    pub grow_item_array: usize,
+    /// Global pointer to the title's `CSettingsItem` pool.
+    pub item_pool: usize,
+    /// Registers a newly allocated item slot with the pool tracker.
+    pub pool_register_alloc: usize,
+    /// Base interface vtables copied onto synthesized `CSettingsItem` slots.
+    pub vt_iface1: usize,
+    pub vt_iface2: usize,
+    /// Native boolean toggle item main and inner vtables.
+    pub vt_toggle_main: usize,
+    pub vt_toggle_inner: usize,
+    /// Native integer stepper item main and inner vtables.
+    pub vt_int_main: usize,
+    pub vt_int_inner: usize,
+    /// Tab ID hash for `Settings -> Display`.
+    pub display_tab_id: u32,
+    /// UI template hash (`+0x34`) for native boolean toggles.
+    pub toggle_type_hash: u32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1257,6 +1310,7 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1305,6 +1359,7 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    pub display_menu: Option<DisplayMenu>,
     /// The title's world LOD scale and the metres global beside it, which
     /// the layer's `lod_scale` option holds (`apps/kestrel-next` `hooks.rs`
     /// `lod_scale`).
@@ -1344,6 +1399,14 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1772,6 +1835,40 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    display_menu: Some(DisplayMenu {
+        load_category: Function {
+            rva: 0x0239_D470,
+            // push r15..rbx; sub rsp, 1B8h.
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                0x81, 0xEC, 0xB8, 0x01, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        text_lookup: Function {
+            rva: 0x0375_D280,
+            // push rsi, rdi, rbx; sub rsp, 40h; xor r9d, r9d; xor esi, esi.
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x31, 0xC9, 0x31, 0xF6],
+            rip_relative: &[],
+        },
+        find_or_create_group: 0x0239_E120,
+        notify_int: 0x023A_38E0,
+        post_settings_sync: 0x023A_3420,
+        count_visible_rows: 0x0239_E0A0,
+        set_row_count: 0x0230_F020,
+        set_observable_count: 0x05A0_ECA0,
+        grow_item_array: 0x022B_E480,
+        item_pool: 0x0752_77B8,
+        pool_register_alloc: 0x0004_C030,
+        vt_iface1: 0x061C_5DF0,
+        vt_iface2: 0x061C_5E20,
+        vt_toggle_main: 0x061C_AE80,
+        vt_toggle_inner: 0x061C_AED0,
+        vt_int_main: 0x061C_ACA0,
+        vt_int_inner: 0x061C_ACF0,
+        display_tab_id: 0x8CB1_18F1,
+        toggle_type_hash: 0x21FD_55A2,
+    }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
     // +0x5c7c855) and the metres global it is made into. The latter is
     // never clobbered: the hold does not write it.
@@ -2037,10 +2134,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        text_lookup: Function {
+            rva: 0x375_80d0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        vis_check: Function {
+            rva: 0x23a_36d0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+            rip_relative: &[],
+        },
+        cond_attr_id_at: 0x98c_bba0,
+        input_call: FirstPersonCall { rva: 0x422_42de, bytes: [0xe8, 0xbd, 0x86, 0xf2, 0xfb] },
+        has_input_action: 0x014_c9a0,
+        cycle_call: FirstPersonCall { rva: 0x422_43d9, bytes: [0xe8, 0xe2, 0x01, 0x00, 0x00] },
+        cycle_view_mode: 0x422_45c0,
+        enforce_call: FirstPersonCall { rva: 0x422_4467, bytes: [0xe8, 0xb4, 0x01, 0x00, 0x00] },
+        enforce_restrictions: 0x422_4620,
+        set_view_mode: 0x571_1080,
+        gameplay_director_ptr_at: 0x99f_ece8,
+        follow_vehicle_ptr_at: 0x98c_16c0,
+        is_hood_cam: Function {
+            rva: 0x510_c6b0,
+            entry: &[0x80, 0xb9, 0xdc, 0x00, 0x00, 0x00, 0x01],
+            rip_relative: &[],
+        },
+        attach_pos: Function {
+            rva: 0x427_e590,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+            rip_relative: &[],
+        },
+        head_pos: 0x427_e850,
+        pitch_offset: 0x427_f050,
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2108,25 +2233,62 @@ const HOOKS: &[Hooks] = &[Hooks {
     ],
 }];
 
-/// The title's first-person view, which no control of its reaches
-/// (`kn_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+/// A 5-byte relative `call` (`E8 rel32`) replaced in place inside
+/// `camViewModeManager::Update`.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl FirstPersonCall {
+    /// Absolute RVA targeted by this `E8 rel32` call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
+
+/// Native first-person view-mode cycle (`camViewModeManager`), driver
+/// head-bone vehicle attachment (`camFirstPersonPositionBehavior`), and
+/// pause-menu Camera settings unlock.
+///
+/// Its field of view is widened separately by `kn_hle::fov`, where the main
+/// viewport is made from the camera frame.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    /// `CText::TryGet` (`FUN_1437580d0`): fallback English strings for unlocked FP settings.
+    pub text_lookup: Function,
+    /// Settings widget visibility check (`FUN_1423a36d0`): unlocks `vis_cond == 29` items.
+    pub vis_check: Function,
+    /// Global condition attribute JOAAT ID (`DAT_1498cbba0`).
+    pub cond_attr_id_at: usize,
+    /// View-toggle input check call site inside `camViewModeManager::Update`.
+    pub input_call: FirstPersonCall,
+    /// `HasInputAction` (`FUN_14014c9a0`).
+    pub has_input_action: usize,
+    /// View-mode cycle call site inside `camViewModeManager::Update`.
+    pub cycle_call: FirstPersonCall,
+    /// `CycleViewMode` (`FUN_1442245c0`).
+    pub cycle_view_mode: usize,
+    /// First-person restriction enforcement call site inside `camViewModeManager::Update`.
+    pub enforce_call: FirstPersonCall,
+    /// `EnforceFirstPersonRestrictions` (`FUN_144224620`).
+    pub enforce_restrictions: usize,
+    /// `SetViewMode` (`FUN_145711080`).
+    pub set_view_mode: usize,
+    /// Global `camGameplayDirector*` (`DAT_1499fece8`).
+    pub gameplay_director_ptr_at: usize,
+    /// Global current follow vehicle pointer (`DAT_1498c16c0`).
+    pub follow_vehicle_ptr_at: usize,
+    /// `IsHoodCam` (`FUN_14510c6b0`): suppressed while native first-person view is active.
+    pub is_hood_cam: Function,
+    /// `camFirstPersonPositionBehavior` attach position (`FUN_14427e590`).
+    pub attach_pos: Function,
+    /// Ped head/eye bone transform helper (`FUN_14427e850`).
+    pub head_pos: usize,
+    /// First-person pitch offset curve helper (`FUN_14427f050`).
+    pub pitch_offset: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2196,5 +2358,18 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn first_person_call_sites_reach_their_targets() {
+        for h in HOOKS {
+            let Some(fp) = h.first_person else { continue };
+            assert_eq!(fp.input_call.bytes[0], 0xE8);
+            assert_eq!(fp.input_call.target(), fp.has_input_action);
+            assert_eq!(fp.cycle_call.bytes[0], 0xE8);
+            assert_eq!(fp.cycle_call.target(), fp.cycle_view_mode);
+            assert_eq!(fp.enforce_call.bytes[0], 0xE8);
+            assert_eq!(fp.enforce_call.target(), fp.enforce_restrictions);
+        }
     }
 }

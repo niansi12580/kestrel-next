@@ -8,16 +8,19 @@
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
+use super::scopezoom::ScopeZoom;
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
 };
 use crate::mousehook::{self, VehicleSeat};
+pub use crate::vehicle::AutoCenterMode;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
@@ -58,7 +61,41 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
-static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
+static KEYBOARD_DRIVING_WANTED: AtomicBool = AtomicBool::new(true);
+static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static AUTO_CENTER_DELAY_BITS: AtomicU32 = AtomicU32::new(1.5_f32.to_bits());
+static SCROLL_SCOPE_ZOOM: AtomicBool = AtomicBool::new(true);
+static SCOPE_SENS_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// Progressive keyboard steering time constant in milliseconds (`0.0` = off).
+static SMOOTH_STEER_MS_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static SMOOTH_STEER_ENV_LOCKED: AtomicBool = AtomicBool::new(false);
+static F10_SWALLOW_MB: AtomicU32 = AtomicU32::new(0);
+static CONTROLS_INI_PATH: OnceLock<PathBuf> = OnceLock::new();
+static MONO_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn mono_now_us() -> u64 {
+    MONO_START.elapsed().as_micros() as u64 + 1
+}
+
+pub const DEFAULT_AUTO_CENTER_DELAY: f32 = 1.5;
+pub const MIN_AUTO_CENTER_DELAY: f32 = 0.5;
+pub const MAX_AUTO_CENTER_DELAY: f32 = 2.5;
+
+pub const DEFAULT_SCOPE_SENS: f32 = 1.0;
+pub const MIN_SCOPE_SENS: f32 = 0.1;
+pub const MAX_SCOPE_SENS: f32 = 2.0;
+/// Vertical field of view (degrees) at or below which a scoped rifle is looking through its optic.
+const SCOPE_VIEW: f32 = 30.0;
+/// Title's normal unzoomed vertical field of view (degrees).
+const UNZOOMED_VIEW: f32 = 50.0;
+
+pub const DEFAULT_SMOOTH_STEER_MS: f32 = 120.0;
+pub const MIN_SMOOTH_STEER_MS: f32 = 30.0;
+pub const MAX_SMOOTH_STEER_MS: f32 = 500.0;
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const DRAG_DEAD_ZONE: f32 = 0.20;
+const STEER_MAX_DT_S: f32 = 0.10;
+const STEER_SNAP_EPS: f32 = 0.005;
 /// Capture handoff across the F10 settings menu open/close lifecycle:
 /// 0 = idle, 1 = F10 released capture before the 8 ms poll thread opened the
 /// menu, 2 = menu observed open (re-capture once it closes).
@@ -83,21 +120,50 @@ pub(super) fn take_prompt_mouse() -> (bool, i32, i32) {
     (clicked, dx, dy)
 }
 
-#[derive(Default)]
-struct FlightBinds {
-    throttle_up: Vec<u8>,
-    throttle_down: Vec<u8>,
-    yaw_left: Vec<u8>,
-    yaw_right: Vec<u8>,
-    pitch_down: Vec<u8>,
-    pitch_up: Vec<u8>,
-    roll_left: Vec<u8>,
-    roll_right: Vec<u8>,
-    fire: Vec<u8>,
-    gear: Vec<u8>,
+#[derive(Clone, Default)]
+pub(super) struct FlightBinds {
+    pub(super) throttle_up: Vec<u8>,
+    pub(super) throttle_down: Vec<u8>,
+    pub(super) yaw_left: Vec<u8>,
+    pub(super) yaw_right: Vec<u8>,
+    pub(super) pitch_down: Vec<u8>,
+    pub(super) pitch_up: Vec<u8>,
+    pub(super) roll_left: Vec<u8>,
+    pub(super) roll_right: Vec<u8>,
+    pub(super) fire: Vec<u8>,
+    pub(super) gear: Vec<u8>,
 }
 
 impl FlightBinds {
+    pub(super) fn is_empty(&self) -> bool {
+        self.throttle_up.is_empty()
+            && self.throttle_down.is_empty()
+            && self.yaw_left.is_empty()
+            && self.yaw_right.is_empty()
+            && self.pitch_down.is_empty()
+            && self.pitch_up.is_empty()
+            && self.roll_left.is_empty()
+            && self.roll_right.is_empty()
+            && self.fire.is_empty()
+            && self.gear.is_empty()
+    }
+
+    /// Classic PC aircraft profile (`W`/`S` throttle, `A`/`D` rudder, numpad or `I`/`J`/`K`/`L` pitch & roll).
+    pub(super) fn classic_pc() -> Self {
+        Self {
+            throttle_up: vec![b'W', 0x6B],
+            throttle_down: vec![b'S', 0x6D],
+            yaw_left: vec![b'A', 0x67],
+            yaw_right: vec![b'D', 0x69],
+            pitch_down: vec![0x68, b'I'],
+            pitch_up: vec![0x65, b'K'],
+            roll_left: vec![0x64, b'J'],
+            roll_right: vec![0x66, b'L'],
+            fire: vec![0x20, 0x60],
+            gear: vec![b'G'],
+        }
+    }
+
     fn claims(&self, vk: u8) -> bool {
         if vk == 0 {
             return false;
@@ -206,8 +272,8 @@ fn parse_vk(name: &str) -> Option<u8> {
         "NUM7" | "NUMPAD7" => Some(0x67),
         "NUM8" | "NUMPAD8" => Some(0x68),
         "NUM9" | "NUMPAD9" => Some(0x69),
-        "NUM+" | "NUMPLUS" | "NUMPAD_ADD" | "ADD" => Some(0x6B),
-        "NUM-" | "NUMMINUS" | "NUMPAD_SUBTRACT" | "SUBTRACT" => Some(0x6D),
+        "NUM+" | "NUMPLUS" | "NUMADD" | "NUMPAD_ADD" | "ADD" => Some(0x6B),
+        "NUM-" | "NUMMINUS" | "NUMSUBTRACT" | "NUMPAD_SUBTRACT" | "SUBTRACT" => Some(0x6D),
         "MINUS" | "-" => Some(0xBD),
         "EQUALS" | "PLUS" | "=" => Some(0xBB),
         "COMMA" | "," => Some(0xBC),
@@ -252,6 +318,103 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     }
 }
 
+fn parse_bool_flag(raw: &str, default: bool) -> bool {
+    let t = raw.trim();
+    if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
+        true
+    } else if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+        false
+    } else {
+        default
+    }
+}
+
+pub fn parse_auto_center_mode(raw: &str) -> AutoCenterMode {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        AutoCenterMode::Auto
+    } else if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+        AutoCenterMode::Off
+    } else {
+        AutoCenterMode::On
+    }
+}
+
+pub fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+        None
+    } else if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
+        Some(DEFAULT_SMOOTH_STEER_MS)
+    } else if let Ok(ms) = t.parse::<f32>()
+        && ms.is_finite()
+        && ms > 0.0
+    {
+        Some(ms.clamp(MIN_SMOOTH_STEER_MS, MAX_SMOOTH_STEER_MS))
+    } else {
+        None
+    }
+}
+
+fn update_ini_key_in_text(existing: &str, key: &str, value: &str) -> String {
+    let has_bom = existing.starts_with('\u{FEFF}');
+    let body = existing.trim_start_matches('\u{FEFF}');
+    let line_ending = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+
+    for raw_line in body.lines() {
+        let code_part = raw_line.split([';', '#']).next().unwrap_or("").trim();
+        let comment_idx = raw_line.find([';', '#']);
+        if !replaced
+            && !code_part.is_empty()
+            && !code_part.starts_with('[')
+            && let Some((k, _)) = code_part.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            let suffix = comment_idx
+                .map(|idx| format!(" {}", raw_line[idx..].trim_end()))
+                .unwrap_or_default();
+            lines.push(format!("{key} = {value}{suffix}"));
+            replaced = true;
+        } else {
+            lines.push(raw_line.to_owned());
+        }
+    }
+
+    if !replaced {
+        if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
+            lines.push(String::new());
+        }
+        lines.push(format!("{key} = {value}"));
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&lines.join(line_ending));
+    out.push_str(line_ending);
+    out
+}
+
+fn resolve_controls_ini_write_path() -> Option<PathBuf> {
+    let _ = load_config();
+    CONTROLS_INI_PATH.get().cloned()
+}
+
+/// Persists a `key = value` control setting to `controls.ini`, preserving comments and BOM.
+pub fn save_control_setting(key: &str, value: &str) {
+    let Some(path) = resolve_controls_ini_write_path() else {
+        return;
+    };
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = update_ini_key_in_text(&existing, key, value);
+    if let Err(e) = std::fs::write(&path, updated) {
+        tracing::warn!(path = %path.display(), key, error = %e, "failed to save controls.ini setting");
+    }
+}
+
 fn load_config() -> &'static Bindings {
     static CONFIG: OnceLock<Bindings> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -263,20 +426,42 @@ fn load_config() -> &'static Bindings {
             .unwrap_or(1.0);
         let mut invert_y = kn_core::env_var("KN_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
+            .is_ok_and(|v| parse_bool_flag(&v, false));
         let mut wheel_inv = kn_core::env_var("KN_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = kn_core::env_var("KN_VEHICLE_AUTO_CENTER")
+            .is_ok_and(|v| parse_bool_flag(&v, false));
+        let env_ac = kn_core::env_var("KN_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .map_or(true, |v| v.trim() != "0");
+            .ok();
+        let mut auto_center = env_ac
+            .as_deref()
+            .map_or(AutoCenterMode::On, parse_auto_center_mode);
+        let env_ac_delay = kn_core::env_var("KN_VEHICLE_AUTO_CENTER_DELAY").ok();
+        let mut auto_center_delay = env_ac_delay
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(DEFAULT_AUTO_CENTER_DELAY)
+            .clamp(MIN_AUTO_CENTER_DELAY, MAX_AUTO_CENTER_DELAY);
+        let env_scope_zoom = kn_core::env_var("KN_SCROLL_SCOPE_ZOOM").ok();
+        let mut scope_zoom = env_scope_zoom
+            .as_deref()
+            .map_or(true, |v| parse_bool_flag(v, true));
+        let env_scope_sens = kn_core::env_var("KN_SCOPE_SENS").ok();
+        let mut scope_sens = env_scope_sens
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(DEFAULT_SCOPE_SENS)
+            .clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS);
+        let env_smooth_steer = kn_core::env_var("KN_SMOOTH_STEERING").ok();
 
         let mut custom: HashMap<String, String> = HashMap::new();
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(explicit) = kn_core::env_var("KN_CONTROLS_INI") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
-                candidates.push(std::path::PathBuf::from(trimmed));
+                candidates.push(PathBuf::from(trimmed));
             }
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -291,6 +476,8 @@ fn load_config() -> &'static Bindings {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
+        let default_write_path = candidates.first().cloned();
+        let mut loaded_path: Option<PathBuf> = None;
         for path in candidates {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 custom = parse_ini_text(&text);
@@ -299,8 +486,12 @@ fn load_config() -> &'static Bindings {
                     entries = custom.len(),
                     "loaded custom controls.ini"
                 );
+                loaded_path = Some(path);
                 break;
             }
+        }
+        if let Some(write_path) = loaded_path.or(default_write_path) {
+            let _ = CONTROLS_INI_PATH.set(write_path);
         }
 
         if let Some(v) = custom
@@ -313,26 +504,67 @@ fn load_config() -> &'static Bindings {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true");
+            invert_y = parse_bool_flag(v, invert_y);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true");
+            wheel_inv = parse_bool_flag(v, wheel_inv);
         }
-        if let Some(v) = custom.get("vehicle_auto_center") {
-            auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
+        if env_ac.is_none()
+            && let Some(v) = custom.get("vehicle_auto_center")
+        {
+            auto_center = parse_auto_center_mode(v);
         }
+        if env_ac_delay.is_none()
+            && let Some(v) = custom
+                .get("vehicle_auto_center_delay")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        {
+            auto_center_delay = v.clamp(MIN_AUTO_CENTER_DELAY, MAX_AUTO_CENTER_DELAY);
+        }
+        if env_scope_zoom.is_none()
+            && let Some(v) = custom.get("scroll_scope_zoom")
+        {
+            scope_zoom = parse_bool_flag(v, scope_zoom);
+        }
+        if env_scope_sens.is_none()
+            && let Some(v) = custom
+                .get("scope_sensitivity")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        {
+            scope_sens = v.clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS);
+        }
+        let smooth_steer_ms = if let Some(ref env_val) = env_smooth_steer {
+            SMOOTH_STEER_ENV_LOCKED.store(true, Ordering::Relaxed);
+            parse_smooth_steering_ms(env_val)
+        } else {
+            custom
+                .get("smooth_steering")
+                .and_then(|v| parse_smooth_steering_ms(v))
+        };
+
+        let bindings = build_bindings(&custom);
 
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
-
-        let bindings = build_bindings(&custom);
+        KEYBOARD_DRIVING_WANTED.store(bindings.keyboard_driving, Ordering::Relaxed);
+        VEHICLE_AUTO_CENTER_MODE.store(auto_center as u8, Ordering::Relaxed);
+        AUTO_CENTER_DELAY_BITS.store(auto_center_delay.to_bits(), Ordering::Relaxed);
+        SCROLL_SCOPE_ZOOM.store(scope_zoom, Ordering::Relaxed);
+        SCOPE_SENS_BITS.store(scope_sens.to_bits(), Ordering::Relaxed);
+        SMOOTH_STEER_MS_BITS.store(smooth_steer_ms.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
 
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
+            vehicle_auto_center = auto_center.as_str(),
+            vehicle_auto_center_delay = auto_center_delay,
+            scroll_scope_zoom = scope_zoom,
+            scope_sensitivity = scope_sens,
+            smooth_steering_ms = ?smooth_steer_ms,
             binds = bindings.buttons.len(),
             "mouse & keyboard config ready"
         );
@@ -456,6 +688,44 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
                 })
         });
 
+    let classic_flight = custom
+        .get("flight_preset")
+        .or_else(|| custom.get("flight_controls"))
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("classic") || t.eq_ignore_ascii_case("classic_pc")
+        })
+        || kn_core::env_var("KN_FLIGHT_CONTROLS").is_ok_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("classic") || t.eq_ignore_ascii_case("classic_pc")
+        });
+    let preset_flight = if classic_flight {
+        FlightBinds::classic_pc()
+    } else {
+        FlightBinds::default()
+    };
+    let flight_field = |names: &[&str], fallback: Vec<u8>| -> Vec<u8> {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("unbound")
+                {
+                    return Vec::new();
+                }
+                let parsed: Vec<u8> = trimmed
+                    .split(',')
+                    .filter_map(|part| parse_vk(part.trim()))
+                    .filter(|&vk| vk != 0)
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        fallback
+    };
+
     Bindings {
         buttons,
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
@@ -467,21 +737,218 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         keyboard_driving,
         handbrake_vk: single_key(&["handbrake"], 0x20),
         horn_vks: opt_keys(&["horn"]),
-        radio_vks: opt_keys(&["radio_wheel", "radio"]),
+        radio_vks: opt_keys(&["radio_wheel", "radiowheel", "radio"]),
         headlights_vks: opt_keys(&["headlights"]),
         flight: FlightBinds {
-            throttle_up: opt_keys(&["flight_throttle_up"]),
-            throttle_down: opt_keys(&["flight_throttle_down"]),
-            yaw_left: opt_keys(&["flight_yaw_left"]),
-            yaw_right: opt_keys(&["flight_yaw_right"]),
-            pitch_down: opt_keys(&["flight_pitch_down"]),
-            pitch_up: opt_keys(&["flight_pitch_up"]),
-            roll_left: opt_keys(&["flight_roll_left"]),
-            roll_right: opt_keys(&["flight_roll_right"]),
-            fire: opt_keys(&["flight_fire"]),
-            gear: opt_keys(&["flight_gear"]),
+            throttle_up: flight_field(
+                &["flight_throttle_up", "flightthrottleup"],
+                preset_flight.throttle_up,
+            ),
+            throttle_down: flight_field(
+                &["flight_throttle_down", "flightthrottledown"],
+                preset_flight.throttle_down,
+            ),
+            yaw_left: flight_field(
+                &["flight_yaw_left", "flightyawleft"],
+                preset_flight.yaw_left,
+            ),
+            yaw_right: flight_field(
+                &["flight_yaw_right", "flightyawright"],
+                preset_flight.yaw_right,
+            ),
+            pitch_down: flight_field(
+                &["flight_pitch_down", "flightpitchdown"],
+                preset_flight.pitch_down,
+            ),
+            pitch_up: flight_field(
+                &["flight_pitch_up", "flightpitchup"],
+                preset_flight.pitch_up,
+            ),
+            roll_left: flight_field(
+                &["flight_roll_left", "flightrollleft"],
+                preset_flight.roll_left,
+            ),
+            roll_right: flight_field(
+                &["flight_roll_right", "flightrollright"],
+                preset_flight.roll_right,
+            ),
+            fire: flight_field(&["flight_fire", "flightfire"], preset_flight.fire),
+            gear: flight_field(&["flight_gear", "flightgear"], preset_flight.gear),
         },
     }
+}
+
+pub(super) fn configured_vehicle_and_flight_binds() -> (Vec<u8>, Vec<u8>, Vec<u8>, FlightBinds) {
+    let cfg = load_config();
+    (
+        cfg.horn_vks.clone(),
+        cfg.radio_vks.clone(),
+        cfg.headlights_vks.clone(),
+        cfg.flight.clone(),
+    )
+}
+
+pub fn sensitivity() -> f32 {
+    let _ = load_config();
+    f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+pub fn set_sensitivity(v: f32) {
+    let _ = load_config();
+    let clamped = v.clamp(0.05, 5.0);
+    SENS_BITS.store(clamped.to_bits(), Ordering::Release);
+    save_control_setting("sensitivity", &format!("{clamped:.2}"));
+}
+
+pub fn invert_y() -> bool {
+    let _ = load_config();
+    INVERT_Y.load(Ordering::Relaxed)
+}
+
+pub fn set_invert_y(on: bool) {
+    let _ = load_config();
+    INVERT_Y.store(on, Ordering::Release);
+    super::mnk::set_mouse_invert_y(on);
+    save_control_setting("invert_y", if on { "1" } else { "0" });
+}
+
+pub fn wheel_invert() -> bool {
+    let _ = load_config();
+    WHEEL_INVERT.load(Ordering::Relaxed)
+}
+
+pub fn set_wheel_invert(on: bool) {
+    let _ = load_config();
+    WHEEL_INVERT.store(on, Ordering::Release);
+    save_control_setting("wheel_invert", if on { "1" } else { "0" });
+}
+
+pub fn keyboard_driving_wanted() -> bool {
+    let _ = load_config();
+    KEYBOARD_DRIVING_WANTED.load(Ordering::Relaxed)
+}
+
+pub fn set_keyboard_driving(on: bool) {
+    let _ = load_config();
+    KEYBOARD_DRIVING_WANTED.store(on, Ordering::Release);
+    crate::vehicle::set_keyboard_driving(on);
+    save_control_setting("keyboard_driving", if on { "1" } else { "0" });
+}
+
+pub fn vehicle_auto_center_mode() -> AutoCenterMode {
+    let _ = load_config();
+    AutoCenterMode::from_u8(VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed))
+}
+
+pub(super) fn sync_auto_center_mode(mode: AutoCenterMode) {
+    VEHICLE_AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
+}
+
+pub fn set_vehicle_auto_center_mode(mode: AutoCenterMode) {
+    let _ = load_config();
+    VEHICLE_AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
+    crate::vehicle::set_auto_center_mode(mode);
+    save_control_setting("vehicle_auto_center", mode.as_str());
+}
+
+pub fn vehicle_auto_center_delay() -> f32 {
+    let _ = load_config();
+    f32::from_bits(AUTO_CENTER_DELAY_BITS.load(Ordering::Relaxed))
+        .clamp(MIN_AUTO_CENTER_DELAY, MAX_AUTO_CENTER_DELAY)
+}
+
+pub fn set_vehicle_auto_center_delay(seconds: f32) {
+    let _ = load_config();
+    let clamped = seconds.clamp(MIN_AUTO_CENTER_DELAY, MAX_AUTO_CENTER_DELAY);
+    AUTO_CENTER_DELAY_BITS.store(clamped.to_bits(), Ordering::Release);
+    crate::vehicle::set_auto_center_delay(clamped);
+    save_control_setting("vehicle_auto_center_delay", &format!("{clamped:.1}"));
+}
+
+pub fn scroll_scope_zoom() -> bool {
+    let _ = load_config();
+    SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed)
+}
+
+pub fn set_scroll_scope_zoom(on: bool) {
+    let _ = load_config();
+    SCROLL_SCOPE_ZOOM.store(on, Ordering::Release);
+    if !on
+        && let Ok(mut z) = SCOPE_ZOOM.lock()
+    {
+        z.reset();
+    }
+    save_control_setting("scroll_scope_zoom", if on { "1" } else { "0" });
+}
+
+pub fn scope_sensitivity() -> f32 {
+    let _ = load_config();
+    f32::from_bits(SCOPE_SENS_BITS.load(Ordering::Relaxed)).clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS)
+}
+
+pub fn set_scope_sensitivity(v: f32) {
+    let _ = load_config();
+    let clamped = v.clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS);
+    SCOPE_SENS_BITS.store(clamped.to_bits(), Ordering::Release);
+    save_control_setting("scope_sensitivity", &format!("{clamped:.2}"));
+}
+
+pub fn smooth_steering_ms() -> Option<f32> {
+    let _ = load_config();
+    let ms = f32::from_bits(SMOOTH_STEER_MS_BITS.load(Ordering::Relaxed));
+    (ms.is_finite() && ms > 0.0).then(|| ms.clamp(MIN_SMOOTH_STEER_MS, MAX_SMOOTH_STEER_MS))
+}
+
+pub fn smooth_steering_enabled() -> bool {
+    smooth_steering_ms().is_some()
+}
+
+pub fn smooth_steering_env_locked() -> bool {
+    let _ = load_config();
+    SMOOTH_STEER_ENV_LOCKED.load(Ordering::Relaxed)
+}
+
+pub fn set_smooth_steering(on: bool) {
+    let _ = load_config();
+    if SMOOTH_STEER_ENV_LOCKED.load(Ordering::Relaxed) {
+        return;
+    }
+    let ms = if on { DEFAULT_SMOOTH_STEER_MS } else { 0.0 };
+    SMOOTH_STEER_MS_BITS.store(ms.to_bits(), Ordering::Release);
+    if !on
+        && let Ok(mut f) = STEER_FILTER.lock()
+    {
+        f.reset();
+    }
+    save_control_setting("smooth_steering", if on { "1" } else { "0" });
+}
+
+#[cfg(windows)]
+pub(super) fn client_norm(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: isize,
+) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: plain client-rect query on a non-null HWND.
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+        return None;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let x = i32::from((lparam & 0xFFFF) as i16);
+    let y = i32::from(((lparam >> 16) & 0xFFFF) as i16);
+    Some((
+        (x as f32 / w as f32).clamp(0.0, 1.0),
+        (y as f32 / h as f32).clamp(0.0, 1.0),
+    ))
 }
 
 pub fn mouse_captured() -> bool {
@@ -601,8 +1068,24 @@ pub fn handle_window_message(
             }
             false
         }
+        wm::WM_MOUSEMOVE => {
+            if menu_open
+                && let Some((nx, ny)) = client_norm(hwnd, lparam)
+            {
+                crate::settings::on_mouse_move(nx, ny);
+                return true;
+            }
+            false
+        }
         wm::WM_LBUTTONDOWN => {
             if menu_open {
+                if let Some((nx, ny)) = client_norm(hwnd, lparam) {
+                    crate::settings::on_mouse_click(nx, ny);
+                    if !crate::settings::is_open() {
+                        F10_SWALLOW_MB.fetch_or(MB_LEFT, Ordering::Relaxed);
+                    }
+                    return true;
+                }
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed)
@@ -618,25 +1101,40 @@ pub fn handle_window_message(
         }
         wm::WM_LBUTTONUP => {
             MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
-            false
+            F10_SWALLOW_MB.fetch_and(!MB_LEFT, Ordering::Relaxed);
+            menu_open
         }
         wm::WM_RBUTTONDOWN => {
+            if menu_open {
+                crate::settings::on_mouse_right_click();
+                if !crate::settings::is_open() {
+                    F10_SWALLOW_MB.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                }
+                return true;
+            }
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             false
         }
         wm::WM_RBUTTONUP => {
             MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
-            false
+            F10_SWALLOW_MB.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+            menu_open
         }
         wm::WM_MBUTTONDOWN => {
+            if menu_open {
+                return true;
+            }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             false
         }
         wm::WM_MBUTTONUP => {
             MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
-            false
+            menu_open
         }
         wm::WM_XBUTTONDOWN => {
+            if menu_open {
+                return true;
+            }
             let hi = (wparam >> 16) as u16;
             if hi == 1 {
                 MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
@@ -652,9 +1150,14 @@ pub fn handle_window_message(
             } else if hi == 2 {
                 MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
             }
-            false
+            menu_open
         }
         wm::WM_MOUSEWHEEL => {
+            if menu_open {
+                let delta = ((wparam >> 16) as u16) as i16;
+                crate::settings::on_mouse_wheel(i32::from(delta));
+                return true;
+            }
             if CAPTURED.load(Ordering::Relaxed) {
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
@@ -1005,28 +1508,379 @@ fn move_and_buttons_for_seat(
     (buttons, left_x, left_y)
 }
 
+static SCOPE_ZOOM: Mutex<ScopeZoom> = Mutex::new(ScopeZoom::new());
+
+fn through_scope(weapon: Option<u32>, view: Option<f32>) -> bool {
+    weapon.is_some_and(crate::vehicle::is_scoped_rifle)
+        && view.is_some_and(|v| (1.0..=SCOPE_VIEW).contains(&v))
+}
+
+/// Whether the local player is currently looking through a sniper or marksman rifle scope.
+pub(crate) fn currently_through_scope() -> bool {
+    through_scope(
+        crate::vehicle::equipped_weapon_hash(),
+        crate::fov::title_view(),
+    )
+}
+
+fn magnified_scale(title: f32, view: Option<f32>) -> f32 {
+    let Some(v) = view.filter(|&v| (1.0..=SCOPE_VIEW).contains(&v)) else {
+        return title;
+    };
+    let ratio = ((v.to_radians() * 0.5).tan() / (UNZOOMED_VIEW.to_radians() * 0.5).tan())
+        .clamp(0.02, 1.0);
+    if (0.95..=1.05).contains(&title) {
+        ratio
+    } else {
+        title.min(ratio)
+    }
+}
+
+/// Scales the title's look-block zoom factor by optical magnification when aiming
+/// through a scoped rifle, so higher zoom levels turn proportionally slower.
+pub(crate) fn scoped_zoom_scale(title: f32) -> f32 {
+    if currently_through_scope() {
+        magnified_scale(title, crate::fov::title_view())
+    } else {
+        title
+    }
+}
+
+/// Multiplies `base_sens` by `scope_sensitivity` while aiming through a scoped rifle.
+pub(crate) fn apply_scope_sensitivity(base_sens: f32) -> f32 {
+    if currently_through_scope() {
+        base_sens * scope_sensitivity()
+    } else {
+        base_sens
+    }
+}
+
+/// Converts mouse wheel detents into D-pad buttons: `UP`/`DOWN` via [`ScopeZoom`]
+/// when `zooming_scope` is active, or `LEFT`/`RIGHT` weapon/radio steps otherwise.
+pub(super) fn wheel_buttons(wheel: i32, now_us: u64, zooming_scope: bool) -> u32 {
+    let mut z = SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner());
+    if zooming_scope {
+        let (up, down) = z.poll(wheel, now_us);
+        (if up { UP } else { 0 }) | (if down { DOWN } else { 0 })
+    } else {
+        z.reset();
+        if wheel > 0 {
+            LEFT
+        } else if wheel < 0 {
+            RIGHT
+        } else {
+            0
+        }
+    }
+}
+
+struct SteerFilter {
+    value: f32,
+    last: Option<Instant>,
+}
+
+impl SteerFilter {
+    const fn new() -> Self {
+        Self {
+            value: 0.0,
+            last: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.value = 0.0;
+        self.last = None;
+    }
+
+    fn step_dt(&mut self, target: f32, tau_ms: f32, dt_s: f32) -> f32 {
+        let target = target.clamp(-1.0, 1.0);
+        let dt = dt_s.clamp(0.0, STEER_MAX_DT_S);
+        // Clear the vehicle steering deadzone immediately on press or reversal.
+        if target != 0.0 && self.value * target.signum() < DRAG_DEAD_ZONE {
+            self.value = target.signum() * DRAG_DEAD_ZONE;
+        }
+        let releasing_or_reversing = target == 0.0 || self.value * target < 0.0;
+        let tau_s = (tau_ms * 0.001 * if releasing_or_reversing { STEER_RELEASE_SCALE } else { 1.0 })
+            .max(0.001);
+        let alpha = 1.0 - (-dt / tau_s).exp();
+        self.value += (target - self.value) * alpha;
+        if (target - self.value).abs() <= STEER_SNAP_EPS {
+            self.value = target;
+        }
+        self.value.clamp(-1.0, 1.0)
+    }
+
+    fn poll(&mut self, target: f32, tau_ms: f32, now: Instant) -> f32 {
+        let dt = self
+            .last
+            .replace(now)
+            .map_or(0.008, |prev| now.duration_since(prev).as_secs_f32());
+        self.step_dt(target, tau_ms, dt)
+    }
+}
+
+static STEER_FILTER: Mutex<SteerFilter> = Mutex::new(SteerFilter::new());
+
+/// Applies opt-in progressive keyboard steering (`smooth_steering`) when `active`
+/// (driver's seat, not in a dual-stick minigame, weapon wheel, or map).
+pub(super) fn filter_vehicle_steering(raw_left_x: f32, active: bool) -> f32 {
+    let Some(tau_ms) = smooth_steering_ms() else {
+        return raw_left_x;
+    };
+    let mut filter = STEER_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+    if !active {
+        filter.reset();
+        return raw_left_x;
+    }
+    filter.poll(raw_left_x, tau_ms, Instant::now())
+}
+
+const MENU_PULSE_HOLD_US: u64 = 48_000;
+const MENU_PULSE_GAP_US: u64 = 16_000;
+const MENU_MOVE_STEP_Y: f32 = 120.0;
+const MENU_MOVE_STEP_X: f32 = 160.0;
+const MENU_WHEEL_NOTCH: i32 = 120;
+const MENU_QUEUE_CAP: usize = 6;
+
+struct GameMenuMouse {
+    was_active: bool,
+    acc_x: f32,
+    acc_y: f32,
+    wheel_part: i32,
+    queue: VecDeque<u32>,
+    held_btn: u32,
+    until_us: u64,
+    swallow_mb: u32,
+}
+
+impl GameMenuMouse {
+    const fn new() -> Self {
+        Self {
+            was_active: false,
+            acc_x: 0.0,
+            acc_y: 0.0,
+            wheel_part: 0,
+            queue: VecDeque::new(),
+            held_btn: 0,
+            until_us: 0,
+            swallow_mb: 0,
+        }
+    }
+
+    fn reset_motion(&mut self) {
+        self.acc_x = 0.0;
+        self.acc_y = 0.0;
+        self.wheel_part = 0;
+        self.queue.clear();
+        self.held_btn = 0;
+        self.until_us = 0;
+    }
+
+    fn enqueue(&mut self, dir: u32, opposite: u32, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        if self.queue.iter().any(|&b| b == opposite) {
+            self.queue.retain(|&b| b != opposite);
+        }
+        if self.held_btn == opposite {
+            self.held_btn = 0;
+            self.until_us = 0;
+        }
+        for _ in 0..steps {
+            if self.queue.len() >= MENU_QUEUE_CAP {
+                break;
+            }
+            self.queue.push_back(dir);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        active: bool,
+        dx: i32,
+        dy: i32,
+        wheel: i32,
+        mb: u32,
+        alt_override: bool,
+        now_us: u64,
+    ) -> (Option<u32>, u32) {
+        let click_mask = MB_LEFT | MB_RIGHT;
+        if active != self.was_active {
+            self.reset_motion();
+            // Swallow LMB/RMB held across either menu open or menu close until release.
+            self.swallow_mb = mb & click_mask;
+            self.was_active = active;
+        } else {
+            self.swallow_mb &= mb & click_mask;
+        }
+
+        if !active {
+            return (None, self.swallow_mb);
+        }
+
+        if wheel != 0 {
+            if (self.wheel_part > 0 && wheel < 0) || (self.wheel_part < 0 && wheel > 0) {
+                self.wheel_part = 0;
+            }
+            let total = self.wheel_part.saturating_add(wheel);
+            let notches = total / MENU_WHEEL_NOTCH;
+            self.wheel_part = total % MENU_WHEEL_NOTCH;
+            if notches > 0 {
+                self.enqueue(UP, DOWN, notches.unsigned_abs() as usize);
+            } else if notches < 0 {
+                self.enqueue(DOWN, UP, notches.unsigned_abs() as usize);
+            }
+        }
+
+        if !alt_override && (dx != 0 || dy != 0) {
+            let (fdx, fdy) = (dx as f32, dy as f32);
+            if fdx.abs() >= fdy.abs() {
+                self.acc_y *= 0.5;
+                self.acc_x += fdx;
+                let steps = (self.acc_x.abs() / MENU_MOVE_STEP_X).floor() as usize;
+                if steps > 0 {
+                    if self.acc_x > 0.0 {
+                        self.acc_x -= (steps as f32) * MENU_MOVE_STEP_X;
+                        self.enqueue(RIGHT, LEFT, steps);
+                    } else {
+                        self.acc_x += (steps as f32) * MENU_MOVE_STEP_X;
+                        self.enqueue(LEFT, RIGHT, steps);
+                    }
+                }
+            } else {
+                self.acc_x *= 0.5;
+                self.acc_y += fdy;
+                let steps = (self.acc_y.abs() / MENU_MOVE_STEP_Y).floor() as usize;
+                if steps > 0 {
+                    if self.acc_y > 0.0 {
+                        self.acc_y -= (steps as f32) * MENU_MOVE_STEP_Y;
+                        self.enqueue(DOWN, UP, steps);
+                    } else {
+                        self.acc_y += (steps as f32) * MENU_MOVE_STEP_Y;
+                        self.enqueue(UP, DOWN, steps);
+                    }
+                }
+            }
+        }
+
+        if self.held_btn != 0 && now_us >= self.until_us {
+            self.held_btn = 0;
+            self.until_us = if self.queue.is_empty() {
+                0
+            } else {
+                now_us + MENU_PULSE_GAP_US
+            };
+        }
+        if self.held_btn == 0
+            && now_us >= self.until_us
+            && let Some(next) = self.queue.pop_front()
+        {
+            self.held_btn = next;
+            self.until_us = now_us + MENU_PULSE_HOLD_US;
+        }
+
+        let eff_mb = mb & !self.swallow_mb;
+        let mut buttons = self.held_btn;
+        if eff_mb & MB_LEFT != 0 {
+            buttons |= A;
+        }
+        if eff_mb & MB_RIGHT != 0 {
+            buttons |= B;
+        }
+        if mb & MB_X1 != 0 {
+            buttons |= LEFT_SHOULDER;
+        }
+        if mb & MB_X2 != 0 {
+            buttons |= RIGHT_SHOULDER;
+        }
+        (Some(buttons), self.swallow_mb)
+    }
+}
+
+static GAME_MENU_MOUSE: Mutex<GameMenuMouse> = Mutex::new(GameMenuMouse::new());
+
+/// Polls modal title menu mouse navigation (Pause, Frontend, Shop) when neither the
+/// world map, radial wheel, nor F10 settings overlay is open.
+pub(super) fn poll_game_menu_mouse(
+    active: bool,
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+    mb: u32,
+    alt_override: bool,
+    now_us: u64,
+) -> (Option<u32>, u32) {
+    let mut menu = GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    menu.poll(active, dx, dy, wheel, mb, alt_override, now_us)
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `KN_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
+    let now_us = mono_now_us();
     let seat = mousehook::vehicle_seat();
-    let driving = seat == VehicleSeat::Driver;
+    let kb_driving = keyboard_driving_wanted();
+    let driving = seat == VehicleSeat::Driver && kb_driving;
     let flying = seat != VehicleSeat::None
         && seat != VehicleSeat::Driver
         && seat != VehicleSeat::Passenger;
+    let map_open = mousehook::is_map_active();
+    let wheel_open = mousehook::cached_radial_wheel_active();
+    let settings_open = crate::settings::is_open();
+    let game_menu_open =
+        !settings_open && !map_open && !wheel_open && mousehook::is_game_menu_active();
+    let alt_held = key_held(keys, 0x12);
 
-    let mb = if CAPTURED.load(Ordering::Relaxed) {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+    let raw_mb = if CAPTURED.load(Ordering::Relaxed) && !settings_open {
+        MOUSE_BUTTONS.load(Ordering::Relaxed) & !F10_SWALLOW_MB.load(Ordering::Relaxed)
     } else {
         0
     };
+    let raw_dx = RAW_DX.swap(0, Ordering::Relaxed);
+    let raw_dy = RAW_DY.swap(0, Ordering::Relaxed);
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+
+    let (game_menu_btns, menu_swallow) = poll_game_menu_mouse(
+        game_menu_open,
+        raw_dx,
+        raw_dy,
+        wheel,
+        raw_mb,
+        alt_held,
+        now_us,
+    );
+    let mb = raw_mb & !menu_swallow;
+
     let (mut buttons, mut left_x, mut left_y) =
         move_and_buttons_for_seat(cfg, keys, mb, driving, flying);
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
+    if let Some(menu_btns) = game_menu_btns {
+        buttons |= menu_btns;
+        left_x = filter_vehicle_steering(left_x, false);
+        let (mut rx, mut ry) = if alt_held {
+            let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+            smooth_mouse_stick(
+                raw_dx as f32,
+                raw_dy as f32,
+                sens,
+                INVERT_Y.load(Ordering::Relaxed),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        if rx == 0.0 && ry == 0.0 {
+            (rx, ry) = ijkl_right_stick(keys, false, &cfg.flight);
+        }
+        return PadState {
+            buttons,
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            left_x,
+            left_y,
+            right_x: rx,
+            right_y: ry,
+        };
     }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
@@ -1038,7 +1892,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
 
-    if driving && cfg.keyboard_driving {
+    let zooming_scope =
+        scroll_scope_zoom() && !driving && !flying && left_trigger > 0.5 && currently_through_scope();
+    buttons |= wheel_buttons(wheel, now_us, zooming_scope);
+
+    if driving {
         if cfg.move_up != 0 && key_held(keys, cfg.move_up) {
             right_trigger = 1.0;
         }
@@ -1058,15 +1916,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
-    let (mut rx, mut ry) = smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed));
+    left_x = filter_vehicle_steering(
+        left_x,
+        seat == VehicleSeat::Driver && !wheel_open && !map_open && !alt_held,
+    );
 
-    // If vehicle auto-center is disabled, keep tiny deadzone-breaking nudge only when moving
-    if !VEHICLE_AUTO_CENTER.load(Ordering::Relaxed) && rx.abs() < 0.02 && ry.abs() < 0.02 {
-        // Leave stick neutral
+    if raw_dx != 0 || raw_dy != 0 {
+        crate::vehicle::note_mouse_motion();
     }
+    let base_sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let sens = apply_scope_sensitivity(base_sens) * scoped_zoom_scale(1.0);
+    let (mut rx, mut ry) =
+        smooth_mouse_stick(raw_dx as f32, raw_dy as f32, sens, INVERT_Y.load(Ordering::Relaxed));
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
@@ -1344,5 +2205,94 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+    }
+
+    #[test]
+    fn scope_detection_and_magnified_turn_scale_follow_fov_ratio() {
+        assert!(through_scope(Some(0x05fc_3c11), Some(20.0)));
+        assert!(!through_scope(Some(0x05fc_3c11), Some(45.0)));
+        assert!(!through_scope(Some(0xa271_9263), Some(20.0)));
+
+        let s20 = magnified_scale(1.0, Some(20.0));
+        let s8 = magnified_scale(1.0, Some(8.0));
+        assert!(s20 < 0.5 && s20 > s8, "s20={s20}, s8={s8}");
+        assert_eq!(magnified_scale(0.8, Some(48.0)), 0.8);
+    }
+
+    #[test]
+    fn smooth_steering_clears_deadzone_immediately_and_releases_faster() {
+        assert_eq!(parse_smooth_steering_ms("off"), None);
+        assert_eq!(parse_smooth_steering_ms("0"), None);
+        assert_eq!(parse_smooth_steering_ms("on"), Some(120.0));
+        assert_eq!(parse_smooth_steering_ms("1"), Some(120.0));
+        assert_eq!(parse_smooth_steering_ms("10"), Some(30.0));
+        assert_eq!(parse_smooth_steering_ms("900"), Some(500.0));
+
+        let mut f = SteerFilter::new();
+        let first = f.step_dt(1.0, 120.0, 0.008);
+        assert!(first > DRAG_DEAD_ZONE && first < 0.4, "first={first}");
+        for _ in 0..40 {
+            f.step_dt(1.0, 120.0, 0.016);
+        }
+        assert!((f.value - 1.0).abs() < 1e-4);
+
+        // Releasing drops faster than 120 ms attack.
+        let rel = f.step_dt(0.0, 120.0, 0.066);
+        assert!(rel < 0.4, "rel={rel}");
+    }
+
+    #[test]
+    fn game_menu_mouse_pulses_dpad_on_wheel_and_sweeps_and_swallows_closing_click() {
+        let mut m = GameMenuMouse::new();
+        // LMB held before menu opened is swallowed on entry.
+        assert_eq!(m.poll(true, 0, 0, 0, MB_LEFT, false, 1_000), (Some(0), MB_LEFT));
+        assert_eq!(m.poll(true, 0, 0, 0, 0, false, 2_000), (Some(0), 0));
+
+        // Wheel down queues DOWN for 48 ms, then 16 ms gap, then second DOWN.
+        assert_eq!(m.poll(true, 0, 0, -240, 0, false, 10_000), (Some(DOWN), 0));
+        assert_eq!(
+            m.poll(true, 0, 0, 0, 0, false, 10_000 + MENU_PULSE_HOLD_US),
+            (Some(0), 0)
+        );
+        assert_eq!(
+            m.poll(
+                true,
+                0,
+                0,
+                0,
+                0,
+                false,
+                10_000 + MENU_PULSE_HOLD_US + MENU_PULSE_GAP_US
+            ),
+            (Some(DOWN), 0)
+        );
+
+        // Fresh LMB click asserts A; closing the menu while LMB stays held swallows LMB until release.
+        let t = 200_000;
+        assert_eq!(m.poll(true, 0, 0, 0, MB_LEFT, false, t), (Some(A), 0));
+        assert_eq!(m.poll(false, 0, 0, 0, MB_LEFT, false, t + 8_000), (None, MB_LEFT));
+        assert_eq!(m.poll(false, 0, 0, 0, 0, false, t + 16_000), (None, 0));
+    }
+
+    #[test]
+    fn classic_pc_flight_preset_uses_ws_throttle_and_numadd_numsubtract() {
+        let map = parse_ini_text("flight_preset = classic\n");
+        let cfg = build_bindings(&map);
+        assert_eq!(cfg.flight.throttle_up, vec![b'W', 0x6B]);
+        assert_eq!(cfg.flight.throttle_down, vec![b'S', 0x6D]);
+        assert_eq!(cfg.flight.yaw_left, vec![b'A', 0x67]);
+        assert_eq!(cfg.flight.yaw_right, vec![b'D', 0x69]);
+        assert_eq!(parse_vk("NUMADD"), Some(0x6B));
+        assert_eq!(parse_vk("NUMSUBTRACT"), Some(0x6D));
+    }
+
+    #[test]
+    fn ini_writer_updates_existing_key_or_appends_preserving_bom_and_comments() {
+        let src = "\u{FEFF}; header\r\nsensitivity = 1.0 ; keep comment\r\n";
+        let out = update_ini_key_in_text(src, "sensitivity", "1.25");
+        assert!(out.starts_with('\u{FEFF}'));
+        assert!(out.contains("sensitivity = 1.25 ; keep comment\r\n"));
+        let out2 = update_ini_key_in_text(&out, "smooth_steering", "1");
+        assert!(out2.contains("smooth_steering = 1\r\n"));
     }
 }

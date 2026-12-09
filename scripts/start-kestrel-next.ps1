@@ -322,7 +322,7 @@ $quotedArgs = ($cliArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' 
 
 Write-Host ''
 Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue)..." -ForegroundColor Cyan
-Write-Host "  Hotkeys: F10 = Settings Menu | F9 = Perf/Hardware HUD | F7 = First-Person | F6 = Mouse Lock | [ / ] = Sens | Alt+Enter = Borderless"
+Write-Host "  Hotkeys: F10 = Settings (Mouse/Keys) | F9 = Perf HUD | V / F7 = Camera & Cockpit | F8 = Veh Cam Center | F6 = Mouse Lock | [ / ] = Sens | Alt+Enter = Borderless"
 Write-Host "  Log    : $errLog"
 Write-Host ''
 

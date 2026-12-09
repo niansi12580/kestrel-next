@@ -12,6 +12,11 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// One GPU test at a time (concurrent WARP / D3D12 device runs in one test
+/// process can hang or crash).
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct Host {
     pub device: ID3D12Device,
 }

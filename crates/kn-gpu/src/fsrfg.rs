@@ -595,6 +595,11 @@ unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
 
 impl Context {
+    /// Whether this context runs FSR 3.1's frame interpolation (rather than FSR 4's ML generator).
+    pub(crate) fn is_fsr3(&self) -> bool {
+        self.provider.starts_with("3.")
+    }
+
     /// Detaches this context before presenting without prepared inputs or
     /// configuring another context on the same swap chain.
     pub(crate) fn pause_proxy(&self) {
@@ -722,6 +727,11 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        let wanted = crate::fgcar::wanted();
+        if !proxy() && provider.starts_with("3.") && wanted.any() {
+            let shadow = crate::fgcar::shadow_on();
+            tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: runtime D3D12 car/edge passes active");
+        }
         Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
     }
 

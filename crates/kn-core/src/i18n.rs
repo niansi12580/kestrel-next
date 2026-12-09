@@ -151,10 +151,72 @@ pub fn text(key: &str) -> &str {
 fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
     match tag {
         "zh-CN" => match key {
+            "menu.page.controls" => Some("控制"),
+            "menu.page_about.controls" => {
+                Some("键鼠视角、瞄具缩放与载具操控选项（自动保存至 controls.ini）")
+            }
+            "menu.default.titles_own" => Some("游戏默认"),
+            "menu.unit.seconds" => Some("秒"),
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限帧率"),
             "menu.choice.fsr_4" => Some("FSR 4 (画质优先)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1 (高帧率模式)"),
             "menu.default.fsr_version" => Some("自动：支持显卡优先 FSR 4.1.2，否则 3.1.6"),
+            "setting.fov_third_on_foot.label" => Some("视野 (FOV)：第三人称徒步"),
+            "setting.fov_third_on_foot.about" => {
+                Some("徒步第三人称镜头的 16:9 水平视野角度（80 至 120 度）。“默认”保持游戏原生视野。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.fov_third_vehicle.label" => Some("视野 (FOV)：第三人称载具"),
+            "setting.fov_third_vehicle.about" => {
+                Some("驾驶或乘坐载具时第三人称镜头的 16:9 水平视野角度（80 至 120 度）。“默认”保持游戏原生视野。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.fov_first_on_foot.label" => Some("视野 (FOV)：第一人称徒步"),
+            "setting.fov_first_on_foot.about" => {
+                Some("徒步第一人称视角的 16:9 水平视野角度（80 至 120 度）。“默认”保持游戏原生视野。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.fov_first_vehicle.label" => Some("视野 (FOV)：第一人称载具"),
+            "setting.fov_first_vehicle.about" => {
+                Some("载具内第一人称视角的 16:9 水平视野角度（80 至 120 度）。“默认”保持游戏原生视野。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.vignette.label" => Some("画面暗角 (Vignette)"),
+            "setting.vignette.about" => {
+                Some("画面四角与边缘的渐晕暗角（含瞄准及高速移动时的边缘压暗）。设为“关闭”可立即移除暗角。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.mouse_sensitivity.label" => Some("鼠标灵敏度"),
+            "setting.mouse_sensitivity.about" => {
+                Some("全局鼠标视角转向速度倍率，修改后立即生效并保存至 controls.ini。")
+            }
+            "setting.invert_y.label" => Some("反转鼠标 Y 轴"),
+            "setting.invert_y.about" => {
+                Some("反转鼠标垂直视角方向（上移低头，下移抬头）。")
+            }
+            "setting.wheel_invert.label" => Some("反转鼠标滚轮"),
+            "setting.wheel_invert.about" => {
+                Some("反转滚轮切换武器、电台及步枪瞄具变倍的滚动方向。")
+            }
+            "setting.scroll_scope_zoom.label" => Some("滚轮缩放狙击瞄具"),
+            "setting.scroll_scope_zoom.about" => {
+                Some("使用狙击步枪或精确射手步枪开镜瞄准时，滚动鼠标滚轮可直接放大或缩小瞄具倍率，而不误切武器。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.scope_sensitivity.label" => Some("开镜瞄准灵敏度"),
+            "setting.scope_sensitivity.about" => {
+                Some("使用狙击或精确射手步枪开镜时的额外鼠标转向倍率（在随瞄具放大倍率自动降速的基础上叠加）。")
+            }
+            "setting.smooth_steering.label" => Some("键盘平滑转向"),
+            "setting.smooth_steering.about" => {
+                Some("让键盘 A / D 驾驶转向按 120 毫秒指数曲线渐进打满（首帧跨越死区、松开快速回正），避免点按时车轮瞬间打死导致失控。")
+            }
+            "setting.keyboard_driving.label" => Some("键盘驾驶模式 (W / S)"),
+            "setting.keyboard_driving.about" => {
+                Some("驾驶汽车、摩托或船只时，W / S 控制油门与刹车（RT / LT），Shift 与 Ctrl 控制车身前倾与后仰。")
+            }
+            "setting.vehicle_auto_center.label" => Some("载具镜头自动回正"),
+            "setting.vehicle_auto_center.about" => {
+                Some("载具跟随镜头自动回正模式：“开启”保持原版回正，“自动”在移动鼠标后暂停回正一段时间再平滑回正，“关闭”完全禁用自动回正。游戏中按 F8 可实时切换。")
+            }
+            "setting.vehicle_auto_center_delay.label" => Some("载具镜头回正延迟"),
+            "setting.vehicle_auto_center_delay.about" => {
+                Some("当“载具镜头自动回正”设为“自动”时，停止移动鼠标后镜头保持自由视角不回正的等待时长（0.5 秒至 2.5 秒）。")
+            }
             "setting.fsr_version.label"
             | "settings.fsr_version.label"
             | "menu.setting.fsr_version.label"
@@ -186,10 +248,72 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             _ => None,
         },
         "zh-TW" => match key {
+            "menu.page.controls" => Some("控制"),
+            "menu.page_about.controls" => {
+                Some("鍵鼠視角、瞄具縮放與載具操控選項（自動儲存至 controls.ini）")
+            }
+            "menu.default.titles_own" => Some("遊戲預設"),
+            "menu.unit.seconds" => Some("秒"),
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限幀率"),
             "menu.choice.fsr_4" => Some("FSR 4 (畫質優先)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1 (高幀率模式)"),
             "menu.default.fsr_version" => Some("自動：支援顯示卡優先 FSR 4.1.2，否則 3.1.6"),
+            "setting.fov_third_on_foot.label" => Some("視野 (FOV)：第三人稱徒步"),
+            "setting.fov_third_on_foot.about" => {
+                Some("徒步第三人稱鏡頭的 16:9 水平視野角度（80 至 120 度）。「預設」保持遊戲原生視野。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.fov_third_vehicle.label" => Some("視野 (FOV)：第三人稱載具"),
+            "setting.fov_third_vehicle.about" => {
+                Some("駕駛或乘坐載具時第三人稱鏡頭的 16:9 水平視野角度（80 至 120 度）。「預設」保持遊戲原生視野。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.fov_first_on_foot.label" => Some("視野 (FOV)：第一人稱徒步"),
+            "setting.fov_first_on_foot.about" => {
+                Some("徒步第一人稱視角的 16:9 水平視野角度（80 至 120 度）。「預設」保持遊戲原生視野。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.fov_first_vehicle.label" => Some("視野 (FOV)：第一人稱載具"),
+            "setting.fov_first_vehicle.about" => {
+                Some("載具內第一人稱視角的 16:9 水平視野角度（80 至 120 度）。「預設」保持遊戲原生視野。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.vignette.label" => Some("畫面暗角 (Vignette)"),
+            "setting.vignette.about" => {
+                Some("畫面四角與邊緣的漸暈暗角（含瞄準及高速移動時的邊緣壓暗）。設為「關閉」可立即移除暗角。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.mouse_sensitivity.label" => Some("滑鼠靈敏度"),
+            "setting.mouse_sensitivity.about" => {
+                Some("全域滑鼠視角轉向速度倍率，修改後立即生效並儲存至 controls.ini。")
+            }
+            "setting.invert_y.label" => Some("反轉滑鼠 Y 軸"),
+            "setting.invert_y.about" => {
+                Some("反轉滑鼠垂直視角方向（上移低頭，下移抬頭）。")
+            }
+            "setting.wheel_invert.label" => Some("反轉滑鼠滾輪"),
+            "setting.wheel_invert.about" => {
+                Some("反轉滾輪切換武器、電台及步槍瞄具變倍的捲動方向。")
+            }
+            "setting.scroll_scope_zoom.label" => Some("滾輪縮放狙擊瞄具"),
+            "setting.scroll_scope_zoom.about" => {
+                Some("使用狙擊步槍或精確射手步槍開鏡瞄準時，捲動滑鼠滾輪可直接放大或縮小瞄具倍率，而不誤切武器。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.scope_sensitivity.label" => Some("開鏡瞄準靈敏度"),
+            "setting.scope_sensitivity.about" => {
+                Some("使用狙擊或精確射手步槍開鏡時的額外滑鼠轉向倍率（在隨瞄具放大倍率自動降速的基礎上疊加）。")
+            }
+            "setting.smooth_steering.label" => Some("鍵盤平滑轉向"),
+            "setting.smooth_steering.about" => {
+                Some("讓鍵盤 A / D 駕駛轉向按 120 毫秒指數曲線漸進打滿（首幀跨越死區、鬆開快速回正），避免點按時車輪瞬間打死導致失控。")
+            }
+            "setting.keyboard_driving.label" => Some("鍵盤駕駛模式 (W / S)"),
+            "setting.keyboard_driving.about" => {
+                Some("駕駛汽車、機車或船隻時，W / S 控制油門與煞車（RT / LT），Shift 與 Ctrl 控制車身前傾與後仰。")
+            }
+            "setting.vehicle_auto_center.label" => Some("載具鏡頭自動回正"),
+            "setting.vehicle_auto_center.about" => {
+                Some("載具跟隨鏡頭自動回正模式：「開啟」保持原版回正，「自動」在移動滑鼠後暫停回正一段時間再平滑回正，「關閉」完全停用自動回正。遊戲中按 F8 可即時切換。")
+            }
+            "setting.vehicle_auto_center_delay.label" => Some("載具鏡頭回正延遲"),
+            "setting.vehicle_auto_center_delay.about" => {
+                Some("當「載具鏡頭自動回正」設為「自動」時，停止移動滑鼠後鏡頭保持自由視角不回正的等待時長（0.5 秒至 2.5 秒）。")
+            }
             "setting.fsr_version.label"
             | "settings.fsr_version.label"
             | "menu.setting.fsr_version.label"
@@ -221,10 +345,72 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             _ => None,
         },
         "en" => match key {
+            "menu.page.controls" => Some("Controls"),
+            "menu.page_about.controls" => {
+                Some("Mouse, keyboard, scope and vehicle controls (saved to controls.ini)")
+            }
+            "menu.default.titles_own" => Some("the title's own"),
+            "menu.unit.seconds" => Some("s"),
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("Uncapped"),
             "menu.choice.fsr_4" => Some("FSR 4 (Quality)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1 (High-FPS Mode)"),
             "menu.default.fsr_version" => Some("Auto: FSR 4.1.2 on supported GPUs, else 3.1.6"),
+            "setting.fov_third_on_foot.label" => Some("FOV: third person, on foot"),
+            "setting.fov_third_on_foot.about" => {
+                Some("Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only.")
+            }
+            "setting.fov_third_vehicle.label" => Some("FOV: third person, vehicle"),
+            "setting.fov_third_vehicle.about" => {
+                Some("Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only.")
+            }
+            "setting.fov_first_on_foot.label" => Some("FOV: first person, on foot"),
+            "setting.fov_first_on_foot.about" => {
+                Some("Width of the first-person view on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only.")
+            }
+            "setting.fov_first_vehicle.label" => Some("FOV: first person, vehicle"),
+            "setting.fov_first_vehicle.about" => {
+                Some("Width of the first-person view in a vehicle, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only.")
+            }
+            "setting.vignette.label" => Some("Vignette"),
+            "setting.vignette.about" => {
+                Some("The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.")
+            }
+            "setting.mouse_sensitivity.label" => Some("Mouse sensitivity"),
+            "setting.mouse_sensitivity.about" => {
+                Some("Overall mouse look speed multiplier, saved to controls.ini and applied immediately.")
+            }
+            "setting.invert_y.label" => Some("Invert mouse Y"),
+            "setting.invert_y.about" => {
+                Some("Inverts vertical mouse look (up pitches down, down pitches up).")
+            }
+            "setting.wheel_invert.label" => Some("Invert scroll wheel"),
+            "setting.wheel_invert.about" => {
+                Some("Reverses scroll wheel direction for weapon cycling, radio selection, and rifle scope zoom.")
+            }
+            "setting.scroll_scope_zoom.label" => Some("Mouse wheel zooms scopes"),
+            "setting.scroll_scope_zoom.about" => {
+                Some("While aiming through a sniper or marksman rifle scope, scrolling the mouse wheel steps magnification in and out instead of cycling weapons. Game build 1.0.2.1 only.")
+            }
+            "setting.scope_sensitivity.label" => Some("Scope sensitivity"),
+            "setting.scope_sensitivity.about" => {
+                Some("Extra mouse turn-speed multiplier while aiming through a zoomed sniper or marksman scope (on top of automatic optical magnification scaling).")
+            }
+            "setting.smooth_steering.label" => Some("Smooth keyboard steering"),
+            "setting.smooth_steering.about" => {
+                Some("Progressively ramps keyboard A / D vehicle steering (120 ms exponential curve with instant deadzone lift and fast centering) instead of snapping to full lock.")
+            }
+            "setting.keyboard_driving.label" => Some("Keyboard driving (W / S)"),
+            "setting.keyboard_driving.about" => {
+                Some("In the driver's seat of cars, bikes, and boats, W and S control throttle and brake (RT / LT) while Shift and Ctrl lean forward and back.")
+            }
+            "setting.vehicle_auto_center.label" => Some("Vehicle camera auto-center"),
+            "setting.vehicle_auto_center.about" => {
+                Some("Follow-camera auto-centering in vehicles: on keeps stock centering, auto holds the camera free after mouse movement before centering, and off disables auto-centering. F8 cycles live.")
+            }
+            "setting.vehicle_auto_center_delay.label" => Some("Vehicle auto-center delay"),
+            "setting.vehicle_auto_center_delay.about" => {
+                Some("How long the vehicle camera stays free after moving the mouse when Vehicle camera auto-center is set to auto (0.5 s to 2.5 s).")
+            }
             "setting.fsr_version.label"
             | "settings.fsr_version.label"
             | "menu.setting.fsr_version.label"
@@ -451,5 +637,51 @@ mod tests {
             lookup_in(zh, "setting.fsr_version.about")
                 .is_some_and(|s| s.contains("FSR 4.1.2") && s.contains("3.1"))
         );
+    }
+
+    #[test]
+    fn fov_vignette_and_controls_keys_resolve_in_chinese_and_english() {
+        let zh = CATALOGS.iter().find(|c| c.tag == "zh-CN").expect("zh-CN catalog");
+        let en = &CATALOGS[ENGLISH];
+
+        for key in [
+            "menu.page.controls",
+            "menu.page_about.controls",
+            "menu.default.titles_own",
+            "menu.unit.seconds",
+            "setting.fov_third_on_foot.label",
+            "setting.fov_third_on_foot.about",
+            "setting.fov_third_vehicle.label",
+            "setting.fov_third_vehicle.about",
+            "setting.fov_first_on_foot.label",
+            "setting.fov_first_on_foot.about",
+            "setting.fov_first_vehicle.label",
+            "setting.fov_first_vehicle.about",
+            "setting.vignette.label",
+            "setting.vignette.about",
+            "setting.mouse_sensitivity.label",
+            "setting.mouse_sensitivity.about",
+            "setting.invert_y.label",
+            "setting.invert_y.about",
+            "setting.wheel_invert.label",
+            "setting.wheel_invert.about",
+            "setting.scroll_scope_zoom.label",
+            "setting.scroll_scope_zoom.about",
+            "setting.scope_sensitivity.label",
+            "setting.scope_sensitivity.about",
+            "setting.smooth_steering.label",
+            "setting.smooth_steering.about",
+            "setting.keyboard_driving.label",
+            "setting.keyboard_driving.about",
+            "setting.vehicle_auto_center.label",
+            "setting.vehicle_auto_center.about",
+            "setting.vehicle_auto_center_delay.label",
+            "setting.vehicle_auto_center_delay.about",
+        ] {
+            let en_val = lookup_in(en, key).unwrap_or_else(|| panic!("missing en key {key}"));
+            let zh_val = lookup_in(zh, key).unwrap_or_else(|| panic!("missing zh-CN key {key}"));
+            assert!(!en_val.is_empty() && !zh_val.is_empty(), "empty value for {key}");
+            assert_ne!(en_val, zh_val, "zh-CN fell back to English for {key}");
+        }
     }
 }

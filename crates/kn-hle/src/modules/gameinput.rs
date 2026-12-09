@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 pub mod mnk;
 pub mod mouse;
 mod playstation;
+mod scopezoom;
 mod script;
 mod sdl;
 mod stats;
@@ -273,16 +274,35 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`kn_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's key, F9 (`kn_gpu::overlay::perf`), and F8 to cycle
+/// vehicle camera auto-center (`crate::vehicle::cycle_auto_center`) when active
+/// and not already claimed by diagnostics pass recording.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F8: u8 = 0x77;
     const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
+    static HELD_F9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HELD_F8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    let held_f9 = keys.iter().any(|k| k.virtual_key == F9);
+    if HELD_F9.swap(held_f9, Ordering::Relaxed) != held_f9 && held_f9 {
         kn_gpu::overlay::perf::toggle();
     }
     keys.retain(|k| k.virtual_key != F9);
+
+    if !crate::settings::is_open()
+        && (mnk::enabled() || mouse::mnk_enabled())
+        && crate::vehicle::auto_center_hook_active()
+    {
+        let held_f8 = keys.iter().any(|k| k.virtual_key == F8);
+        if HELD_F8.swap(held_f8, Ordering::Relaxed) != held_f8 && held_f8 {
+            let next = crate::vehicle::cycle_auto_center();
+            mouse::sync_auto_center_mode(next);
+            mouse::save_control_setting("vehicle_auto_center", next.as_str());
+        }
+        keys.retain(|k| k.virtual_key != F8);
+    } else {
+        HELD_F8.store(false, Ordering::Relaxed);
+    }
     keys
 }
 
