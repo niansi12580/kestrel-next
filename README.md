@@ -1,10 +1,64 @@
-# Kestrel-Next
+<div align="center">
 
-**Kestrel-Next** is an open-source, modular Windows x64 / Direct3D 12 native execution & graphics translation runtime for Xbox Series X|S (Scarlett) executables, built for discrete desktop GPUs (AMD RDNA 2 / 3 / 4 & NVIDIA).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.png">
+  <img alt="Project Kestrel-Next" src=".github/assets/logo-dark.png" width="680">
+</picture>
 
-**Kestrel-Next** 是一个面向桌面独显（AMD RDNA 2 / 3 / 4 及 NVIDIA）的开源 Windows x64 / Direct3D 12 原生运行与图形转译底座。
+<h3>Run your own Xbox Series X|S copy natively on Windows — uncapped 60–120+ FPS, 5.5 GB RAM, or Stereoscopic 6DoF VR.</h3>
 
-> **Zero-Asset Policy / 纯净开源声明**：Licensed under **GPL-3.0-or-later** (`LICENSE`). This repository contains **zero game executables, proprietary SDK headers, shader dumps, or copyrighted assets**. Users must supply their own legally obtained title files.
+在 Windows 上原生畅玩你自己拥有的 Xbox Series 版本：<br>
+没有虚拟机，也没有云串流 —— 一个 <code>kestrel-next.exe</code> 直接在你的 CPU、桌面独显与 VR 头显上原生运行。
+
+<br>
+
+<img alt="Windows 10 and 11, native x64" src="https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-native%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white">
+<img alt="Direct3D 12 Shader Model 6.6" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.6-107C10?style=flat-square">
+<img alt="AMD Radeon RX 6000, 7000 and 9000 series" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20%C2%B7%207000%20%C2%B7%209000%20%C2%B7%20Wave32%2F64-ED1C24?style=flat-square&logo=amd&logoColor=white">
+<img alt="NVIDIA GeForce RTX 20, 30, 40 and 50 series" src="https://img.shields.io/badge/NVIDIA%20RTX-20%20%C2%B7%2030%20%C2%B7%2040%20%C2%B7%2050%20series-76B900?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Works 100% offline" src="https://img.shields.io/badge/works-100%25%20offline-2EA043?style=flat-square">
+<img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-A42E2B?style=flat-square">
+<a href="https://github.com/niansi12580/kestrel-next/releases/latest"><img alt="Download latest release" src="https://img.shields.io/badge/download-latest%20release%20(v0.11.0)-2EA043?style=flat-square"></a>
+
+<br><br>
+<sub><b>WORKS TODAY · 现已全量实装（无需苦等）</b></sub><br>
+<img alt="Uncapped 60 to 120+ FPS and 35 FPS 4K native" src="https://img.shields.io/badge/frame%20rate-uncapped%2060--120%2B%20fps%20%C2%B7%2035%20fps%204K%20native-2EA043?style=flat-square">
+<img alt="5.1 to 6.6 GB RAM, 16 GB single-DIMM ready" src="https://img.shields.io/badge/memory-5.1--6.6%20GB%20RAM%20%C2%B7%2016%20GB%20PC%20ready-0969DA?style=flat-square">
+<img alt="AMD FSR 4.1.2 and 3.1.6 with Frame Generation and car anti-ghosting" src="https://img.shields.io/badge/AMD%20FSR%204.1.2%20%2B%203.1.6-AI%20upscaling%20%C2%B7%202%C3%97%20FG%20%C2%B7%20anti--ghosting-ED1C24?style=flat-square&logo=amd&logoColor=white">
+<img alt="NVIDIA DLSS 4.5 Super Resolution, DLAA and Frame Generation" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA%20%C2%B7%202%C3%97--4%C3%97%20FG-76B900?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Intel XeSS Super Resolution" src="https://img.shields.io/badge/Intel%20XeSS-Super%20Resolution-0071C5?style=flat-square&logo=intel&logoColor=white">
+<img alt="NVIDIA Reflex and AMD Anti-Lag 2" src="https://img.shields.io/badge/low%20latency-NVIDIA%20Reflex%20%C2%B7%20AMD%20Anti--Lag%202-2EA043?style=flat-square">
+<img alt="DXR 1.1 Hardware Ray Tracing with live F10 hot-toggle" src="https://img.shields.io/badge/DXR%201.1%20ray%20tracing-live%20F10%20hot--toggle%20%C2%B7%200--VRAM%20RT--off-2EA043?style=flat-square">
+<img alt="kn-recomp Gen-2 AVX2 and Runtime AVX-512" src="https://img.shields.io/badge/kn--recomp%20Gen--2-AVX2%20%C2%B7%20runtime%20AVX--512%20(18%20hot%20detours)-8957E5?style=flat-square">
+<img alt="3-Zone Dual-CCD, 3D V-Cache and Intel Wait Hot-Patch" src="https://img.shields.io/badge/CPU%20scheduler-3--Zone%20Dual--CCD%20%C2%B7%20X3D%20%C2%B7%20Intel%20wait%20patch-8957E5?style=flat-square">
+<img alt="4x Parallel DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-4%C3%97%20parallel%20SSD%20%C2%B7%20zlib%20%2B%20BCPack-2EA043?style=flat-square">
+<img alt="8 GB GPU Guard and Dynamic VRAM Governor" src="https://img.shields.io/badge/8%20GB%20GPU%20guard-dynamic%20VRAM%20governor%20%C2%B7%204%20GiB%20alias%20pool-0969DA?style=flat-square">
+
+<br><br>
+<sub><b>PC, COCKPIT &amp; OPENXR 6DOF VR · 原生键鼠、真驾驶舱视角与 6DoF VR 体感套件</b></sub><br>
+<img alt="Native OpenXR 1.1 Stereoscopic 6DoF PCVR with Dual-Arm IK and Right-Hand Gun Aiming" src="https://img.shields.io/badge/OpenXR%201.1%20PCVR-stereoscopic%206DoF%20%C2%B7%20dual--arm%20IK%20%C2%B7%20gun%20ray--aim-0284C7?style=flat-square">
+<img alt="Quest 2/3/Pro, Virtual Desktop, Pico and SteamVR" src="https://img.shields.io/badge/VR%20headsets-Quest%202%2F3%2FPro%20%C2%B7%20VDXR%20%C2%B7%20Pico%20%C2%B7%20SteamVR-0284C7?style=flat-square">
+<img alt="500 Hz 1:1 Mouse and Keyboard with live dynamic prompts" src="https://img.shields.io/badge/500%20Hz%20mouse%20%26%20keyboard-1%3A1%20aim%20%C2%B7%20live%20key%20prompts-2EA043?style=flat-square">
+<img alt="Interactive World Map Pan/Zoom and Sniper Wheel Zoom" src="https://img.shields.io/badge/world%20map%20%26%20scopes-1%3A1%20mouse%20pan%2Fzoom%20%C2%B7%20wheel%20scope%20zoom-2EA043?style=flat-square">
+<img alt="True SKEL_Head Cockpit Camera and 4-Way FOV" src="https://img.shields.io/badge/cockpit%20%26%20camera-SKEL__Head%20driver%20view%20%C2%B7%2080%C2%B0--120%C2%B0%20FOV-2EA043?style=flat-square">
+<img alt="Bilingual F9 Telemetry and F10 Mouse-Driven Settings Overlay" src="https://img.shields.io/badge/in--game%20overlay-F9%20HUD%20%C2%B7%20F10%20mouse%20menu%20(%E4%B8%AD%E6%96%87%20%2F%20EN)-D97706?style=flat-square">
+<img alt="Xbox and OpenXR Motion Controllers" src="https://img.shields.io/badge/controllers-Xbox%20%C2%B7%20XInput%20%C2%B7%20OpenXR%20motion%20pads-107C10?style=flat-square&logo=xbox&logoColor=white">
+
+<br><br>
+<b><a href="#quick-start--hotkeys--快速开始与快捷键">Get Started · 快速开始</a></b> ·
+<a href="#key-features--核心特性">Features · 核心特性</a> ·
+<a href="#measured-runtime--telemetry-v0110--实测运行表现">Telemetry · 实测表现</a> ·
+<a href="#default-pc-controls--in-game-hotkeys--默认键鼠按键与快捷键">Controls · 按键说明</a> ·
+<a href="#architecture--项目结构">Architecture · 架构</a> ·
+<a href="#building-from-source--从源码编译">Build · 编译</a>
+
+</div>
+
+<br>
+
+> [!NOTE]
+> **Zero-Asset Policy / 纯净开源声明**：Licensed under **GPL-3.0-or-later** (`LICENSE`). This repository contains **zero game executables, proprietary SDK headers, shader dumps, or copyrighted assets**. Users must supply their own legally obtained title files. Works 100% offline and never modifies your game directory.
 
 ---
 
