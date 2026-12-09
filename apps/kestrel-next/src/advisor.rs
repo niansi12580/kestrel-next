@@ -47,7 +47,7 @@ pub fn check() {}
 /// Reads raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header) via
 /// `GetSystemFirmwareTable('RSMB', 0)`.
 #[cfg(windows)]
-fn read_raw_smbios_table() -> Option<Vec<u8>> {
+pub(crate) fn read_raw_smbios_table() -> Option<Vec<u8>> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
         fn GetSystemFirmwareTable(
@@ -70,7 +70,7 @@ fn read_raw_smbios_table() -> Option<Vec<u8>> {
 }
 
 /// Counts `(populated_dimms, total_dimm_slots)` across SMBIOS Type 17 entries.
-fn parse_smbios_populated_dimms(data: &[u8]) -> (usize, usize) {
+pub(crate) fn parse_smbios_populated_dimms(data: &[u8]) -> (usize, usize) {
     let mut i = 0usize;
     let mut populated = 0usize;
     let mut total = 0usize;
@@ -110,7 +110,7 @@ fn parse_smbios_populated_dimms(data: &[u8]) -> (usize, usize) {
 /// Parses raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header)
 /// for Type 17 (Memory Device) entries running meaningfully below their rated
 /// speed.
-fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
+pub(crate) fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
     let mut i = 0usize;
     let mut worst: Option<(u16, u16)> = None;
     while i + 4 <= data.len() {
@@ -158,9 +158,61 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
     worst
 }
 
+/// Returns `(configured_mts, rated_mts)` across populated SMBIOS Type 17 DIMM slots,
+/// picking the lowest active configured speed and highest rated speed when present.
+pub(crate) fn parse_smbios_ram_speeds(data: &[u8]) -> Option<(u16, u16)> {
+    let mut i = 0usize;
+    let mut min_cfg: Option<u16> = None;
+    let mut max_rated: Option<u16> = None;
+    while i + 4 <= data.len() {
+        let kind = data[i];
+        let len = data[i + 1] as usize;
+        if len < 4 || i + len > data.len() {
+            break;
+        }
+        if kind == 17 && len >= 0x17 {
+            let mem_size = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
+            if mem_size != 0 && mem_size != 0xFFFF {
+                let rated = u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]);
+                if (800..20000).contains(&rated) {
+                    max_rated = Some(max_rated.map_or(rated, |r| r.max(rated)));
+                }
+                if len >= 0x22 {
+                    let configured = u16::from_le_bytes([data[i + 0x20], data[i + 0x21]]);
+                    if (800..20000).contains(&configured) {
+                        min_cfg = Some(min_cfg.map_or(configured, |c| c.min(configured)));
+                    }
+                }
+            }
+        }
+        let mut j = i + len;
+        let mut terminated = false;
+        while j + 1 < data.len() {
+            if data[j] == 0 && data[j + 1] == 0 {
+                j += 2;
+                terminated = true;
+                break;
+            }
+            j += 1;
+        }
+        if !terminated {
+            break;
+        }
+        i = j;
+    }
+    match (min_cfg, max_rated) {
+        (Some(c), Some(r)) => Some((c, r)),
+        (Some(c), None) => Some((c, c)),
+        (None, Some(r)) => Some((r, r)),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_smbios_populated_dimms, parse_smbios_ram_below_rated};
+    use super::{
+        parse_smbios_populated_dimms, parse_smbios_ram_below_rated, parse_smbios_ram_speeds,
+    };
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -232,5 +284,6 @@ mod tests {
 
         single.extend_from_slice(&type17(16384, 6000, 4800, b"DIMM_B2_ALT\0"));
         assert_eq!(parse_smbios_populated_dimms(&single), (2, 5));
+        assert_eq!(parse_smbios_ram_speeds(&single), Some((4800, 6000)));
     }
 }

@@ -9,7 +9,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use kn_game::settings::{Page, Target, When};
+use kn_game::settings::{EngineGroup, Page, Target, When};
 use kn_gpu::overlay::{self, Band, MiddleLayout, Panel, Row, Span, Tone};
 
 use super::{MENU_OPEN, Pick, QUEUED, State, file, save, state};
@@ -127,9 +127,91 @@ const SCOPE_SENS_CHOICES: [f32; 8] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 
 const AUTO_CENTER_DELAY_CHOICES: [f32; 5] = [0.5, 1.0, 1.5, 2.0, 2.5];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineTool {
+    CategoryFilter,
+    QualityPreset,
+}
+
+const ENGINE_TOOLS: [EngineTool; 2] = [
+    EngineTool::CategoryFilter,
+    EngineTool::QualityPreset,
+];
+
+const ENGINE_FILTER_COUNT: usize = 7;
+const ENGINE_PRESET_COUNT: usize = 5;
+
+const PRESET_FPS_BOOST: &[(&str, &str)] = &[
+    ("volumetrics_quality", "medium"),
+    ("volumetrics_lighting_quality", "low"),
+    ("water_quality", "high"),
+    ("water_reflection_res_x", "256"),
+    ("water_reflection_res_y", "128"),
+    ("shadow_soft_shadows", "medium"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_alpha_shadow_quality", "low"),
+    ("hair_simulation_quality", "medium"),
+    ("ssro_sample_count", "1"),
+    ("grass_lod", "0.75"),
+    ("small_cull_threshold", "2"),
+    ("particle_quality", "low"),
+];
+
+const PRESET_PC_HIGH: &[(&str, &str)] = &[
+    ("lighting_quality", "high"),
+    ("volumetrics_quality", "ultra"),
+    ("volumetrics_lighting_quality", "high"),
+    ("water_reflection_res_x", "1024"),
+    ("water_reflection_res_y", "512"),
+    ("tree_quality", "high"),
+    ("imposter_quality", "high"),
+    ("directional_screen_space_shadow_quality", "2"),
+    ("world_height_shadow_quality", "2"),
+    ("vehicle_hd_count", "4"),
+    ("max_tex_upgrades_per_frame", "10"),
+    ("manual_mip_bias", "-0.5"),
+];
+
+const PRESET_PC_ULTRA: &[(&str, &str)] = &[
+    ("directional_shadow_quality", "ultra"),
+    ("local_shadow_quality", "ultra"),
+    ("shadow_soft_shadows", "ultra"),
+    ("directional_screen_space_shadow_quality", "3"),
+    ("world_height_shadow_quality", "3"),
+    ("shadow_grass_shadows", "ultra"),
+    ("shadow_long_shadows", "on"),
+    ("lighting_quality", "ultra"),
+    ("volumetrics_quality", "max"),
+    ("volumetrics_lighting_quality", "ultra"),
+    ("timecycle_quality", "ultra"),
+    ("water_quality", "max"),
+    ("water_lighting_quality", "ultra"),
+    ("water_reflection_res_x", "2048"),
+    ("water_reflection_res_y", "1024"),
+    ("water_tessellation_quality", "ultra"),
+    ("mirror_quality", "ultra"),
+    ("ssro_sample_count", "4"),
+    ("tree_quality", "ultra"),
+    ("tree_tessellation_enabled", "on"),
+    ("imposter_quality", "ultra"),
+    ("lod_scale", "1.5"),
+    ("grass_lod", "1.5"),
+    ("vehicle_hd_count", "6"),
+    ("particle_quality", "ultra"),
+    ("tessellation", "ultra"),
+    ("decal_quality", "ultra"),
+    ("pom_quality", "ultra"),
+    ("subsurface_scatter_quality", "ultra"),
+    ("fur_display_quality", "ultra"),
+    ("weapon_max_texture_quality", "ultra"),
+    ("max_tex_upgrades_per_frame", "20"),
+    ("manual_mip_bias", "-0.5"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
     Opt(usize),
     Control(ControlItem),
+    EngineTool(EngineTool),
 }
 
 fn nearest_f32_index(choices: &[f32], value: f32) -> usize {
@@ -387,6 +469,246 @@ impl ControlItem {
     }
 }
 
+fn filter_group(filter_idx: usize) -> Option<EngineGroup> {
+    match filter_idx {
+        1 => Some(EngineGroup::Shadows),
+        2 => Some(EngineGroup::Lighting),
+        3 => Some(EngineGroup::WaterReflections),
+        4 => Some(EngineGroup::DetailFoliage),
+        5 => Some(EngineGroup::Textures),
+        6 => Some(EngineGroup::EffectsGpu),
+        _ => None,
+    }
+}
+
+fn is_visible_engine_opt(def: &kn_game::settings::Setting) -> bool {
+    def.page == Page::Untested && def.group != Some(EngineGroup::Hidden)
+}
+
+fn visible_engine_count(s: &State) -> usize {
+    s.opts.iter().filter(|o| is_visible_engine_opt(o.def)).count()
+}
+
+fn preset_overrides(preset_idx: usize) -> Option<&'static [(&'static str, &'static str)]> {
+    match preset_idx {
+        1 => Some(&[]),
+        2 => Some(PRESET_FPS_BOOST),
+        3 => Some(PRESET_PC_HIGH),
+        4 => Some(PRESET_PC_ULTRA),
+        _ => None,
+    }
+}
+
+fn expected_preset_pick(def: &kn_game::settings::Setting, overrides: &[(&str, &str)]) -> Pick {
+    let text = overrides
+        .iter()
+        .find_map(|&(k, v)| (k == def.key).then_some(v))?;
+    def.choices
+        .iter()
+        .position(|c| c.text.eq_ignore_ascii_case(text))
+}
+
+fn matches_engine_preset(s: &State, preset_idx: usize) -> bool {
+    let Some(overrides) = preset_overrides(preset_idx) else {
+        return false;
+    };
+    let mut any = false;
+    for opt in &s.opts {
+        if !is_visible_engine_opt(opt.def) || opt.env.is_some() {
+            continue;
+        }
+        any = true;
+        if opt.wanted != expected_preset_pick(opt.def, overrides) {
+            return false;
+        }
+    }
+    any
+}
+
+fn detect_engine_preset(s: &State) -> usize {
+    if (1..ENGINE_PRESET_COUNT).contains(&s.menu.engine_preset)
+        && matches_engine_preset(s, s.menu.engine_preset)
+    {
+        return s.menu.engine_preset;
+    }
+    for idx in 1..ENGINE_PRESET_COUNT {
+        if matches_engine_preset(s, idx) {
+            return idx;
+        }
+    }
+    0
+}
+
+fn apply_engine_preset(s: &mut State, preset_idx: usize) {
+    let Some(overrides) = preset_overrides(preset_idx) else {
+        s.menu.engine_preset = detect_engine_preset(s);
+        return;
+    };
+    let mut changed_count = 0usize;
+    let mut skipped_env = 0usize;
+    let mut any_queued = false;
+    let mut lod_changed = false;
+
+    for opt in &mut s.opts {
+        let def = opt.def;
+        if !is_visible_engine_opt(def) {
+            continue;
+        }
+        if opt.env.is_some() {
+            skipped_env += 1;
+            continue;
+        }
+        let to = expected_preset_pick(def, overrides);
+        if opt.wanted == to {
+            continue;
+        }
+        opt.wanted = to;
+        let text = to.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+        changed_count += 1;
+        if def.key == super::LOD_KEY {
+            lod_changed = true;
+        }
+        if matches!(def.when, When::Now | When::Reset) {
+            opt.queued = Some(to);
+            any_queued = true;
+        }
+    }
+
+    s.menu.engine_preset = preset_idx;
+
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+
+    if any_queued {
+        QUEUED.store(true, Ordering::Release);
+    }
+    if lod_changed {
+        super::sync_lod_want(s);
+    }
+
+    println!(
+        "settings       menu: engine preset #{preset_idx} applied ({changed_count} changed, {skipped_env} env-locked skipped); {saved}"
+    );
+}
+
+impl EngineTool {
+    fn key(self) -> &'static str {
+        match self {
+            Self::CategoryFilter => "engine_filter",
+            Self::QualityPreset => "engine_preset",
+        }
+    }
+
+    fn fallback_label(self) -> &'static str {
+        match self {
+            Self::CategoryFilter => "Category Filter",
+            Self::QualityPreset => "Engine Quality Preset",
+        }
+    }
+
+    fn fallback_about(self) -> &'static str {
+        match self {
+            Self::CategoryFilter => {
+                "Filters the engine graphics list by rendering subsystem so you can inspect shadows, volumetrics, water, LOD distances, textures, or GPU effects without scrolling through all 77 parameters."
+            }
+            Self::QualityPreset => {
+                "Applies a curated one-click engine preset across all unlocked subsystems and saves settings.ini in a single write: stock Xbox Series X defaults, FPS Boost, PC High, or PC Ultra+."
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        let key = format!("setting.{}.label", self.key());
+        kn_core::i18n::lookup(&key).unwrap_or_else(|| self.fallback_label())
+    }
+
+    fn about(self) -> &'static str {
+        let key = format!("setting.{}.about", self.key());
+        kn_core::i18n::lookup(&key).unwrap_or_else(|| self.fallback_about())
+    }
+
+    fn choice_count(self) -> usize {
+        match self {
+            Self::CategoryFilter => ENGINE_FILTER_COUNT,
+            Self::QualityPreset => ENGINE_PRESET_COUNT,
+        }
+    }
+
+    fn current_index(self, s: &State) -> usize {
+        match self {
+            Self::CategoryFilter => s.menu.engine_filter.min(ENGINE_FILTER_COUNT - 1),
+            Self::QualityPreset => detect_engine_preset(s),
+        }
+    }
+
+    fn display_choice_at(self, s: &State, idx: usize) -> String {
+        match self {
+            Self::CategoryFilter => match idx {
+                0 => {
+                    let count = visible_engine_count(s);
+                    if kn_core::i18n::lookup("menu.engine_filter.all").is_some() {
+                        kn_core::i18n::format("menu.engine_filter.all", &[&count])
+                    } else {
+                        format!("All ({count})")
+                    }
+                }
+                1 => kn_core::i18n::lookup("menu.engine_filter.shadows")
+                    .unwrap_or("Shadows & RT")
+                    .to_owned(),
+                2 => kn_core::i18n::lookup("menu.engine_filter.lighting")
+                    .unwrap_or("Lighting & Fog")
+                    .to_owned(),
+                3 => kn_core::i18n::lookup("menu.engine_filter.water")
+                    .unwrap_or("Water & Reflections")
+                    .to_owned(),
+                4 => kn_core::i18n::lookup("menu.engine_filter.detail")
+                    .unwrap_or("Detail & Foliage")
+                    .to_owned(),
+                5 => kn_core::i18n::lookup("menu.engine_filter.textures")
+                    .unwrap_or("Textures & Streaming")
+                    .to_owned(),
+                _ => kn_core::i18n::lookup("menu.engine_filter.effects")
+                    .unwrap_or("Effects, Hair & GPU")
+                    .to_owned(),
+            },
+            Self::QualityPreset => match idx {
+                0 => kn_core::i18n::lookup("menu.engine_preset.custom")
+                    .unwrap_or("Custom / Current")
+                    .to_owned(),
+                1 => kn_core::i18n::lookup("menu.engine_preset.series_x")
+                    .unwrap_or("Console (Series X)")
+                    .to_owned(),
+                2 => kn_core::i18n::lookup("menu.engine_preset.fps_boost")
+                    .unwrap_or("FPS Boost")
+                    .to_owned(),
+                3 => kn_core::i18n::lookup("menu.engine_preset.pc_high")
+                    .unwrap_or("PC High")
+                    .to_owned(),
+                _ => kn_core::i18n::lookup("menu.engine_preset.pc_ultra")
+                    .unwrap_or("PC Ultra+")
+                    .to_owned(),
+            },
+        }
+    }
+
+    fn apply_index(self, s: &mut State, idx: usize) {
+        match self {
+            Self::CategoryFilter => {
+                s.menu.engine_filter = idx.min(ENGINE_FILTER_COUNT - 1);
+                let page = MenuTab::Untested as usize;
+                let len = items_on_page(s, page).len();
+                keep_cursor_in_view(&mut s.menu, page, len);
+            }
+            Self::QualityPreset => {
+                apply_engine_preset(s, idx.min(ENGINE_PRESET_COUNT - 1));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -395,8 +717,12 @@ pub(super) struct Menu {
     cursor: [usize; PAGE_COUNT],
     top: [usize; PAGE_COUNT],
     /// While a value is being chosen: its index in the option's picks
-    /// (0 the default for `Opt`, or choice index for `Control`).
+    /// (0 the default for `Opt`, or choice index for `Control` / `EngineTool`).
     edit: Option<usize>,
+    /// Active subsystem filter index on [`MenuTab::Untested`] (`0` = All).
+    engine_filter: usize,
+    /// Last applied preset index on [`MenuTab::Untested`] (`0` = Custom / Current).
+    engine_preset: usize,
     /// Accumulated sub-detent mouse wheel units while open.
     wheel_accum: i32,
     /// What was held at the last poll.
@@ -429,10 +755,25 @@ fn items_on_page(s: &State, page: usize) -> Vec<Item> {
                     .map(Item::Opt),
             )
             .collect(),
-        MenuTab::Untested => (0..s.opts.len())
-            .filter(|&i| s.opts[i].def.page == Page::Untested)
-            .map(Item::Opt)
-            .collect(),
+        MenuTab::Untested => {
+            let group_filter = filter_group(s.menu.engine_filter);
+            ENGINE_TOOLS
+                .into_iter()
+                .map(Item::EngineTool)
+                .chain((0..s.opts.len()).filter_map(|i| {
+                    let def = s.opts[i].def;
+                    if !is_visible_engine_opt(def) {
+                        return None;
+                    }
+                    if let Some(group) = group_filter
+                        && def.group != Some(group)
+                    {
+                        return None;
+                    }
+                    Some(Item::Opt(i))
+                }))
+                .collect()
+        }
     }
 }
 
@@ -440,6 +781,7 @@ fn item_choice_count(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => s.opts[o].def.choices.len() + 1,
         Item::Control(c) => c.choice_count(s),
+        Item::EngineTool(t) => t.choice_count(),
     }
 }
 
@@ -447,6 +789,7 @@ fn item_current_index(s: &State, item: Item) -> usize {
     match item {
         Item::Opt(o) => index(s.opts[o].wanted),
         Item::Control(c) => c.current_index(s),
+        Item::EngineTool(t) => t.current_index(s),
     }
 }
 
@@ -458,6 +801,7 @@ fn item_env_lock(s: &State, item: Item) -> Option<(&'static str, String)> {
             Some((var, text.clone()))
         }
         Item::Control(c) => c.env_lock(s),
+        Item::EngineTool(_) => None,
     }
 }
 
@@ -465,6 +809,7 @@ fn apply_item_index(s: &mut State, item: Item, idx: usize) {
     match item {
         Item::Opt(o) => change(s, o, pick(idx)),
         Item::Control(c) => c.apply_index(s, idx),
+        Item::EngineTool(t) => t.apply_index(s, idx),
     }
 }
 
@@ -478,7 +823,17 @@ fn step_item_direct(s: &mut State, item: Item, step: isize) {
         return;
     }
     let cur = item_current_index(s, item);
-    let next = (cur as isize + step).rem_euclid(n as isize) as usize;
+    let next = if item == Item::EngineTool(EngineTool::QualityPreset) {
+        if cur == 0 {
+            if step >= 0 { 1 } else { ENGINE_PRESET_COUNT - 1 }
+        } else {
+            let zero_based = (cur - 1) as isize;
+            let count = (ENGINE_PRESET_COUNT - 1) as isize;
+            (zero_based + step).rem_euclid(count) as usize + 1
+        }
+    } else {
+        (cur as isize + step).rem_euclid(n as isize) as usize
+    };
     s.menu.note = None;
     apply_item_index(s, item, next);
 }
@@ -964,6 +1319,12 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.key == super::LOD_KEY {
+        super::sync_lod_want(s);
+    }
+    if is_visible_engine_opt(def) {
+        s.menu.engine_preset = detect_engine_preset(s);
+    }
     if def.target == Target::Upscaler
         && s.live
         && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
@@ -1223,6 +1584,34 @@ fn build_panel(s: &State) -> Panel {
                     spans,
                 ));
             }
+            Item::EngineTool(tool) => {
+                let mut spans = vec![span(
+                    LABEL_AT,
+                    fit_cols(tool.label(), label_max),
+                    label_tone,
+                )];
+                if let Some(e) = s.menu.edit.filter(|_| selected) {
+                    let val = fit_cols(
+                        &tool.display_choice_at(s, e),
+                        value_max.saturating_sub(4),
+                    );
+                    spans.push(span(VALUE_AT, format!("‹ {val} ›"), Tone::ValueEdit));
+                } else {
+                    let cur = tool.current_index(s);
+                    let val = fit_cols(&tool.display_choice_at(s, cur), value_max);
+                    spans.push(span(VALUE_AT, val, Tone::Value));
+                }
+                let (w, t) = when_badge(When::Now);
+                spans.push(span(WHEN_AT, w, t));
+                rows.push(row(
+                    if selected {
+                        Band::Selected
+                    } else {
+                        Band::Plain
+                    },
+                    spans,
+                ));
+            }
         }
     }
     rows.push(rule());
@@ -1231,6 +1620,7 @@ fn build_panel(s: &State) -> Panel {
     let mut about = match selected_item {
         Some(Item::Opt(o)) => wrap(setting_about(s.opts[o].def), text_width),
         Some(Item::Control(c)) => wrap(c.about(), text_width),
+        Some(Item::EngineTool(t)) => wrap(t.about(), text_width),
         None => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
@@ -1289,6 +1679,7 @@ fn build_panel(s: &State) -> Panel {
                 ),
                 None => (file::when_localized(When::Now), Tone::Now),
             },
+            Some(Item::EngineTool(_)) => (file::when_localized(When::Now), Tone::Now),
             None => (String::new(), Tone::Dim),
         }
     };
@@ -1502,5 +1893,237 @@ mod swallow_tests {
         assert!(!apply_mouse_wheel_steps(&mut s, -1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn full_test_state(path: std::path::PathBuf) -> State {
+        State {
+            path,
+            file: file::File::parse(""),
+            opts: kn_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: Menu {
+                open: true,
+                page: MenuTab::Untested as usize,
+                ..Menu::default()
+            },
+            manager: None,
+            live: true,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn engine_category_filter_covers_all_seven_categories_excludes_hidden_and_clamps_cursor() {
+        let dir = std::env::temp_dir().join(format!(
+            "kn-engine-filter-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut s = full_test_state(dir.join("settings.ini"));
+        let page = MenuTab::Untested as usize;
+
+        // Filter 0 (All): 2 EngineTool rows + 77 visible engine settings = 79 rows; 0 Hidden items.
+        let all_items = items_on_page(&s, page);
+        assert_eq!(all_items.len(), 2 + 77);
+        assert_eq!(all_items[0], Item::EngineTool(EngineTool::CategoryFilter));
+        assert_eq!(all_items[1], Item::EngineTool(EngineTool::QualityPreset));
+        for &item in &all_items[2..] {
+            let Item::Opt(idx) = item else {
+                panic!("expected Item::Opt after 2 EngineTool rows");
+            };
+            assert_eq!(s.opts[idx].def.page, Page::Untested);
+            assert_ne!(s.opts[idx].def.group, Some(EngineGroup::Hidden));
+        }
+
+        // Verify exact counts and group filtering across all 6 subsystem filters (1..=6).
+        let expected_groups = [
+            (1usize, EngineGroup::Shadows, 16usize),
+            (2, EngineGroup::Lighting, 6),
+            (3, EngineGroup::WaterReflections, 11),
+            (4, EngineGroup::DetailFoliage, 21),
+            (5, EngineGroup::Textures, 8),
+            (6, EngineGroup::EffectsGpu, 15),
+        ];
+
+        // Put cursor & scroll near the end of All (79 items), then switch to Lighting (2 + 6 = 8 items)
+        // and verify cursor and top clamp cleanly into bounds.
+        s.menu.cursor[page] = 75;
+        s.menu.top[page] = 66;
+
+        for (filter_idx, group, expected_count) in expected_groups {
+            EngineTool::CategoryFilter.apply_index(&mut s, filter_idx);
+            let filtered = items_on_page(&s, page);
+            assert_eq!(
+                filtered.len(),
+                2 + expected_count,
+                "unexpected count for {group:?}"
+            );
+            assert!(s.menu.cursor[page] < filtered.len());
+            assert!(s.menu.top[page] <= filtered.len().saturating_sub(VISIBLE));
+            for &item in &filtered[2..] {
+                let Item::Opt(idx) = item else {
+                    panic!("expected Item::Opt");
+                };
+                assert_eq!(s.opts[idx].def.group, Some(group));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_quality_presets_batch_apply_persist_once_respect_env_locks_and_queue_live_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "kn-engine-preset-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let mut s = full_test_state(path.clone());
+
+        // Lock `water_quality` via simulated environment override to verify env-lock preservation.
+        let water_pos = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "water_quality")
+            .expect("water_quality");
+        let low_idx = s.opts[water_pos]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "low")
+            .expect("low choice");
+        s.opts[water_pos].env = Some(("low".to_owned(), 0.0));
+        s.opts[water_pos].wanted = Some(low_idx);
+
+        // Fresh un-overridden state matches Preset 1 (Console Series X).
+        assert_eq!(EngineTool::QualityPreset.current_index(&s), 1);
+
+        // Apply Preset 2: FPS Boost.
+        QUEUED.store(false, Ordering::Release);
+        EngineTool::QualityPreset.apply_index(&mut s, 2);
+        assert_eq!(EngineTool::QualityPreset.current_index(&s), 2);
+        assert!(QUEUED.load(Ordering::Acquire));
+        // Env-locked `water_quality` must remain untouched (`Some(low_idx)` instead of `"high"`).
+        assert_eq!(s.opts[water_pos].wanted, Some(low_idx));
+        assert_eq!(s.opts[water_pos].queued, None);
+
+        let opt_text = |state: &State, key: &str| -> Option<&'static str> {
+            let o = state.opts.iter().find(|o| o.def.key == key).expect(key);
+            o.wanted.map(|i| o.def.choices[i].text)
+        };
+        assert_eq!(opt_text(&s, "volumetrics_quality"), Some("medium"));
+        assert_eq!(opt_text(&s, "volumetrics_lighting_quality"), Some("low"));
+        assert_eq!(opt_text(&s, "water_reflection_res_x"), Some("256"));
+        assert_eq!(opt_text(&s, "water_reflection_res_y"), Some("128"));
+        assert_eq!(opt_text(&s, "grass_lod"), Some("0.75"));
+        assert_eq!(opt_text(&s, "small_cull_threshold"), Some("2"));
+        assert_eq!(opt_text(&s, "particle_quality"), Some("low"));
+
+        // Apply Preset 3: PC High (resets previous FPS Boost tweaks to stock first, then applies PC High).
+        QUEUED.store(false, Ordering::Release);
+        EngineTool::QualityPreset.apply_index(&mut s, 3);
+        assert_eq!(EngineTool::QualityPreset.current_index(&s), 3);
+        assert!(QUEUED.load(Ordering::Acquire));
+        assert_eq!(opt_text(&s, "particle_quality"), None);
+        assert_eq!(opt_text(&s, "small_cull_threshold"), None);
+        assert_eq!(opt_text(&s, "lighting_quality"), Some("high"));
+        assert_eq!(opt_text(&s, "volumetrics_quality"), Some("ultra"));
+        assert_eq!(opt_text(&s, "water_reflection_res_x"), Some("1024"));
+        assert_eq!(opt_text(&s, "water_reflection_res_y"), Some("512"));
+        assert_eq!(opt_text(&s, "vehicle_hd_count"), Some("4"));
+        assert_eq!(opt_text(&s, "manual_mip_bias"), Some("-0.5"));
+
+        // Apply Preset 4: PC Ultra+ (unlocks `"max"` = 4.0 and updates `LOD_WANT` to 1.5f32).
+        super::super::LOD_WANT.store(0, Ordering::Relaxed);
+        QUEUED.store(false, Ordering::Release);
+        EngineTool::QualityPreset.apply_index(&mut s, 4);
+        assert_eq!(EngineTool::QualityPreset.current_index(&s), 4);
+        assert!(QUEUED.load(Ordering::Acquire));
+        assert_eq!(opt_text(&s, "volumetrics_quality"), Some("max"));
+        assert_eq!(opt_text(&s, "directional_shadow_quality"), Some("ultra"));
+        assert_eq!(opt_text(&s, "water_reflection_res_x"), Some("2048"));
+        assert_eq!(opt_text(&s, "tree_tessellation_enabled"), Some("on"));
+        assert_eq!(opt_text(&s, "lod_scale"), Some("1.5"));
+        assert_eq!(
+            super::super::LOD_WANT.load(Ordering::Relaxed),
+            1.5f32.to_bits()
+        );
+        // Env-locked `water_quality` is still untouched!
+        assert_eq!(s.opts[water_pos].wanted, Some(low_idx));
+
+        // Saved settings.ini parses cleanly with no stray temp file left behind.
+        assert!(!path.with_extension("ini.new").exists());
+        let saved_text = std::fs::read_to_string(&path).expect("saved settings.ini");
+        let parsed = file::File::parse(&saved_text);
+        assert_eq!(parsed.strays().count(), 0);
+        assert!(
+            parsed
+                .entries()
+                .any(|e| e.key == "volumetrics_quality" && e.value == "max")
+        );
+        assert!(
+            !parsed.entries().any(|e| e.key == "water_quality"),
+            "env-locked water_quality must not be written by batch preset"
+        );
+
+        // Manually tweaking one option switches `QualityPreset` indicator to 0 (`Custom / Current`).
+        let tree_pos = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "tree_quality")
+            .expect("tree_quality");
+        change(&mut s, tree_pos, Some(0));
+        assert_eq!(EngineTool::QualityPreset.current_index(&s), 0);
+
+        // Stepping forward from `Custom / Current` (0) lands on Preset 1 (Console Series X),
+        // resetting all non-env-locked options back to None and clearing `LOD_WANT`.
+        step_item_direct(&mut s, Item::EngineTool(EngineTool::QualityPreset), 1);
+        assert_eq!(EngineTool::QualityPreset.current_index(&s), 1);
+        assert_eq!(opt_text(&s, "volumetrics_quality"), None);
+        assert_eq!(opt_text(&s, "lod_scale"), None);
+        assert_eq!(super::super::LOD_WANT.load(Ordering::Relaxed), 0);
+        assert_eq!(s.opts[water_pos].wanted, Some(low_idx));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn series_x_default_and_max_choice_display_localized_before_first_apply() {
+        let vol_def = kn_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "volumetrics_quality")
+            .expect("volumetrics_quality");
+        let opt = super::super::Opt {
+            def: vol_def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+
+        let prev_lang = kn_core::i18n::language();
+        kn_core::i18n::set_language(Some("zh-CN"));
+        assert_eq!(opt.display_text(None), "游戏原值 (极高 (Max))");
+        assert_eq!(opt.display_text(Some(4)), "极高 (Max)");
+
+        kn_core::i18n::set_language(Some("zh-TW"));
+        assert_eq!(opt.display_text(None), "遊戲原值 (極高 (Max))");
+        assert_eq!(opt.display_text(Some(4)), "極高 (Max)");
+
+        kn_core::i18n::set_language(Some("en"));
+        assert_eq!(opt.display_text(None), "title (Max)");
+        assert_eq!(opt.display_text(Some(4)), "Max");
+        kn_core::i18n::set_language(Some(prev_lang));
     }
 }

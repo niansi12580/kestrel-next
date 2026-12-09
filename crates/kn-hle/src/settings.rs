@@ -129,6 +129,10 @@ impl Opt {
                         let choice = display_choice(self.def.target, &self.number(v));
                         format!("{title_word} ({choice})")
                     }
+                    None if let Some(sx) = self.def.series_x => {
+                        let choice = display_choice(self.def.target, sx);
+                        format!("{title_word} ({choice})")
+                    }
                     None => title_word.to_owned(),
                 }
             }
@@ -614,6 +618,7 @@ pub fn display_choice(target: Target, text: &str) -> String {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "max" => Some("menu.choice.max"),
         "native" => Some("menu.choice.native"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
@@ -938,6 +943,31 @@ pub fn reset_request_at(at: usize) {
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// Synchronizes [`LOD_WANT`] immediately when `lod_scale` changes from the F10
+/// menu or an Engine Studio preset before the next settings-manager tick.
+fn sync_lod_want(s: &State) {
+    let Some(lod_opt) = s.opts.iter().find(|o| o.def.key == LOD_KEY) else {
+        return;
+    };
+    let explicit = lod_opt
+        .env
+        .as_ref()
+        .map(|(_, v)| *v)
+        .or_else(|| lod_opt.wanted.map(|i| lod_opt.def.choices[i].value));
+    if let Some(v) = explicit {
+        lod_want(Some(v).filter(|v| v.is_finite() && *v > 0.0));
+        return;
+    }
+    if let (Some(scale), Some(base)) = (draw_scale_value(&s.opts), lod_opt.title)
+        && base > 0.0
+    {
+        let scaled = (base * scale).clamp(0.15, 4.0);
+        lod_want(Some(scaled).filter(|v| v.is_finite() && *v > 0.0));
+    } else {
+        lod_want(None);
+    }
 }
 
 /// One look at the title's world LOD scale and its correction: the value

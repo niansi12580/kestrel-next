@@ -284,6 +284,220 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             | "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0)." => {
                 Some("游戏目标帧率上限：决定游戏请求的帧间隔与游戏时钟最小步长。“不限帧率”对应游戏原生无上限（0）且零帧等待。")
             }
+            "menu.page.untested" => Some("引擎画质"),
+            "menu.page_about.untested" => {
+                Some("按分类筛选与一键预设解锁 77 项底层阴影、体积雾、水面反射与视距参数")
+            }
+            "menu.choice.max" => Some("极高 (Max)"),
+            "setting.engine_filter.label" => Some("画质分类筛选"),
+            "setting.engine_filter.about" => {
+                Some("按渲染子系统筛选下方列表（阴影光追、光照体积雾、水面反射、视距植被、材质流式、特效毛发），免去在全部参数中长距离翻找。")
+            }
+            "setting.engine_preset.label" => Some("一键引擎画质预设"),
+            "setting.engine_preset.about" => {
+                Some("一键切换全局画质档位并保存 settings.ini：主机原版还原 Series X；高帧优先显著降 GPU 负载；PC 高画质与极致拉满解锁高分反射与远景。")
+            }
+            "menu.engine_filter.all" => Some("全部 ({0} 项)"),
+            "menu.engine_filter.shadows" => Some("阴影与光追"),
+            "menu.engine_filter.lighting" => Some("光照与体积雾"),
+            "menu.engine_filter.water" => Some("水面与反射"),
+            "menu.engine_filter.detail" => Some("视距与植被"),
+            "menu.engine_filter.textures" => Some("材质与流式"),
+            "menu.engine_filter.effects" => Some("特效、毛发与管线"),
+            "menu.engine_preset.custom" => Some("自定义 / 当前"),
+            "menu.engine_preset.series_x" => Some("主机原版 (Series X)"),
+            "menu.engine_preset.fps_boost" => Some("高帧优先 (FPS Boost)"),
+            "menu.engine_preset.pc_high" => Some("均衡高画质 (PC High)"),
+            "menu.engine_preset.pc_ultra" => Some("极致拉满 (PC Ultra+)"),
+            // Engine Graphics Studio descriptions (Shadows & RT)
+            "setting.directional_shadow_quality.about" => {
+                Some("太阳主光源级联阴影贴图分辨率与级联精度。调低可减轻 GPU 阴影渲染负载（Series X 默认：高）。")
+            }
+            "setting.local_shadow_quality.about" => {
+                Some("路灯、车灯与室内点光源的局部阴影精度。夜间场景调低可显著节省 GPU 开销（Series X 默认：高）。")
+            }
+            "setting.shadow_soft_shadows.about" => {
+                Some("阴影边缘半影柔化滤波品质。调至中或低可减少像素着色器采样开销（Series X 默认：高）。")
+            }
+            "setting.directional_screen_space_shadow_quality.about" => {
+                Some("近景微小接缝与植被根部的太阳屏幕空间接触阴影。主机默认关闭以省 GPU，设为 2~3 可增强立体感（Series X 默认：0）。")
+            }
+            "setting.world_height_shadow_quality.about" => {
+                Some("远山与大地形的高度图长距投影。主机默认关闭，设为 2~3 可强化日出日落山体阴影层次（Series X 默认：0）。")
+            }
+            "setting.shadow_alpha_shadow_quality.about" => {
+                Some("铁丝网、树叶等镂空半透明物体的阴影精度。调低可节省树林场景 GPU 开销（Series X 默认：中）。")
+            }
+            "setting.shadow_grass_shadows.about" => {
+                Some("地表草丛投射的自身微阴影。郊外草地掉帧时调至低可明显减轻 GPU 负担（Series X 默认：中）。")
+            }
+            "setting.shadow_long_shadows.about" => {
+                Some("黄昏与黎明低角度太阳的超远拉长阴影开关。开启后晨昏光影氛围更真实（Series X 默认：关）。")
+            }
+            "setting.rt_directional_shadows.about" => {
+                Some("太阳阴影的光线追踪半影精度（需开启 DXR 光追）。调低可减轻光追计算开销（Series X 默认：高）。")
+            }
+            "setting.rt_local_shadows.about" => {
+                Some("局部灯光的光线追踪阴影精度（需开启 DXR 光追）。夜间灯光密集处调低可提帧（Series X 默认：高）。")
+            }
+            "setting.bvh_quality.about" => {
+                Some("光线追踪加速结构（BVH）覆盖几何精度。调低可同时减轻 CPU 构建与 GPU 遍历负载（Series X 默认：高）。")
+            }
+            "setting.global_illumination_quality.about" => {
+                Some("漫反射间接光照与环境光反弹品质，决定室内与背光面的自然明暗层次（Series X 默认：高）。")
+            }
+            // Engine Graphics Studio descriptions (Lighting & Volumetrics)
+            "setting.lighting_quality.about" => {
+                Some("直接光源着色、高光与衰减计算品质。调高可改善夜间霓虹与车灯层次（Series X 默认：中）。")
+            }
+            "setting.volumetrics_quality.about" => {
+                Some("体积雾、云雾与丁达尔光束步进精度，支持主机原生“极高 (Max)”档位。调至中可大幅释放 GPU 算力（Series X 默认：极高 Max）。")
+            }
+            "setting.volumetrics_lighting_quality.about" => {
+                Some("局部灯光照亮浓雾与烟尘的散射精度。夜间大雾掉帧时调低收益显著（Series X 默认：中）。")
+            }
+            "setting.volumetrics_raymarch_resolution_unclamped.about" => {
+                Some("解除体积雾光线步进的半分辨率限制。开启极耗 GPU 算力，仅建议旗舰显卡使用（Series X 默认：关）。")
+            }
+            "setting.alpha_transmission.about" => {
+                Some("阳光穿透树叶、布料与薄材质的透射背光效果。调低可略省植被像素开销（Series X 默认：高）。")
+            }
+            "setting.timecycle_quality.about" => {
+                Some("昼夜天气循环的大气散射与天空色彩渐变精细度。调高可增强晨昏天空质感（Series X 默认：中）。")
+            }
+            // Engine Graphics Studio descriptions (Water & Reflections)
+            "setting.water_quality.about" => {
+                Some("海洋与湖泊整体着色品质，支持主机原生“极高 (Max)”档位。水上场景 GPU 吃紧时可降至高（Series X 默认：极高 Max）。")
+            }
+            "setting.water_lighting_quality.about" => {
+                Some("水体折射、水下次表面散射与高光精度。调低可减轻大面积水域 GPU 压力（Series X 默认：高）。")
+            }
+            "setting.water_reflection_res_x.about" => {
+                Some("水面平面反射渲染目标横向像素宽度。降为 256 提帧，升至 1024/2048 水面倒影更清晰（Series X 默认：512）。")
+            }
+            "setting.water_reflection_res_y.about" => {
+                Some("水面平面反射渲染目标纵向像素高度，建议保持为反射宽度的一半（Series X 默认：256）。")
+            }
+            "setting.water_reflection_ssr.about" => {
+                Some("水面屏幕空间反射（SSR）补充细节。关闭可省 GPU，但近岸高频倒影会减弱（Series X 默认：开）。")
+            }
+            "setting.water_simulation_quality.about" => {
+                Some("船只尾流与水体交互物理网格模拟精度。调低可减轻水域 GPU 计算开销（Series X 默认：高）。")
+            }
+            "setting.water_surface_wave_sim_quality.about" => {
+                Some("海浪与涟漪动态波浪谱模拟精度，决定海面浪花起伏细节（Series X 默认：高）。")
+            }
+            "setting.water_tessellation_quality.about" => {
+                Some("近处海浪几何曲面细分密度。主机默认为低，调高可让立体波浪轮廓更圆滑（Series X 默认：低）。")
+            }
+            "setting.mirror_quality.about" => {
+                Some("室内镜子与车辆后视镜的反射渲染品质。调低可减轻车内视角 GPU 与 CPU 绘制开销（Series X 默认：高）。")
+            }
+            "setting.reflection_quality.about" => {
+                Some("车身漆面、湿滑路面与玻璃幕墙的环境反射品质。雨夜城市场景对 GPU 影响明显（Series X 默认：高）。")
+            }
+            "setting.ssro_sample_count.about" => {
+                Some("屏幕空间反射与环境光遮蔽每像素采样数。设为 1 提帧，设为 4 噪点更少更细腻（Series X 默认：2）。")
+            }
+            // Engine Graphics Studio descriptions (Detail & Foliage)
+            "setting.lod_scale.about" => {
+                Some("建筑、地形与道具的高模切换距离倍率。调低显著省 CPU 绘制调用，调至 1.5 远景更扎实（Series X 默认：1）。")
+            }
+            "setting.grass_lod.about" => {
+                Some("地表草丛铺设半径缩放。郊外草地同时吃 GPU 与 CPU，降至 0.75 可立竿见影提帧（Series X 默认：1）。")
+            }
+            "setting.small_cull_threshold.about" => {
+                Some("远距离细碎杂物（垃圾、石块）的像素剔除阈值。调大至 2 可跳过微小碎物绘制以省 CPU（Series X 默认：1）。")
+            }
+            "setting.tree_quality.about" => {
+                Some("树木枝叶模型层级与风吹着色品质。调高可减少中远景树冠形态跳变（Series X 默认：中）。")
+            }
+            "setting.tree_tessellation_enabled.about" => {
+                Some("近景树干与树皮硬件曲面细分立体凹凸。主机默认关闭，高配显卡开启后近景树皮更立体（Series X 默认：关）。")
+            }
+            "setting.imposter_quality.about" => {
+                Some("超远景建筑与树木平面替身（Imposter）贴图与着色精度。调高可改善远方天际线观感（Series X 默认：中）。")
+            }
+            "setting.vehicle_lod_bias.about" => {
+                Some("道路车辆切换低模的距离偏移。负值更早降级省 CPU，正值保持更远车体细节（Series X 默认：0）。")
+            }
+            "setting.vehicle_hd_count.about" => {
+                Some("同屏保持最高精度内饰与车体模型的载具上限。调至 4~6 车流更精致但增加 CPU 与显存开销（Series X 默认：2）。")
+            }
+            "setting.tex_lod_scale_global.about" => {
+                Some("全局所有材质切换高清贴图的距离倍率。大显存显卡可适度调高，8GB 显卡建议保持 1（Series X 默认：1）。")
+            }
+            // Engine Graphics Studio descriptions (Textures & Streaming)
+            "setting.texture_streaming_quality.about" => {
+                Some("流式贴图加载器缓冲策略品质。8GB 显卡建议保持中以避免显存换页抖动（Series X 默认：中）。")
+            }
+            "setting.max_tex_upgrades_per_frame.about" => {
+                Some("每帧最多上传并升级到高清层级的贴图数量。高速驾车贴图加载慢时可提至 10~20（Series X 默认：5）。")
+            }
+            "setting.vehicle_max_texture_quality.about" => {
+                Some("车辆涂装、内饰与仪表盘允许加载的最高贴图精度（Series X 默认：超高）。")
+            }
+            "setting.ped_max_texture_quality.about" => {
+                Some("角色与路人皮肤、服装允许加载的最高贴图精度（Series X 默认：超高）。")
+            }
+            "setting.ped_prop_max_texture_quality.about" => {
+                Some("路人眼镜、帽子、背包等配饰允许加载的最高贴图精度（Series X 默认：超高）。")
+            }
+            "setting.weapon_max_texture_quality.about" => {
+                Some("枪械金属刻字与木纹贴图上限。第一人称与举枪特写建议调至高或超高（Series X 默认：中）。")
+            }
+            "setting.decoration_resolution_shift.about" => {
+                Some("路面标线与墙面装饰贴图的降采样级数（0 为满清原图，调大省显存但变模糊，Series X 默认：0）。")
+            }
+            "setting.manual_mip_bias.about" => {
+                Some("全局纹理 Mipmap 锐度偏移：设为 -0.5 可显著增强远景路面与墙体纹理清晰度（Series X 默认：0）。")
+            }
+            // Engine Graphics Studio descriptions (Effects, Hair & GPU)
+            "setting.particle_quality.about" => {
+                Some("爆炸烟火、尾气、水花与尘土粒子密度及着色精度。激烈交火掉帧时调低可明显省 GPU（Series X 默认：中）。")
+            }
+            "setting.tessellation.about" => {
+                Some("地形车辙、砖石与置换表面的硬件曲面细分精度。调低可减轻几何管线负载（Series X 默认：高）。")
+            }
+            "setting.decal_quality.about" => {
+                Some("弹孔、血迹、轮胎印与墙面贴花的保留数量与着色精度（Series X 默认：高）。")
+            }
+            "setting.deepsurface_quality.about" => {
+                Some("泥地、沙地与积雪受车轮及脚步挤压凹陷变形的交互精度（Series X 默认：高）。")
+            }
+            "setting.pom_quality.about" => {
+                Some("砖墙与卵石路面的视差遮蔽凹凸贴图（POM）采样深度。调高立体感更强，调低省像素算力（Series X 默认：中）。")
+            }
+            "setting.damage_models_enabled.about" => {
+                Some("车辆碰撞钣金变形与物件破碎损毁网格开关。保持开启还原真实车损表现（Series X 默认：开）。")
+            }
+            "setting.lens_flares_screen_res_div_exponent.about" => {
+                Some("强光镜头光晕渲染分辨率降级指数（0 全清最耗 GPU，2 为四分之一分辨率，Series X 默认：2）。")
+            }
+            "setting.subsurface_scatter_quality.about" => {
+                Some("角色面部与皮肤次表面散射透光质感。过场特写调高更自然真实（Series X 默认：中）。")
+            }
+            "setting.hair_simulation_quality.about" => {
+                Some("角色发丝与胡须物理摆动与着色精度。较吃 GPU 计算，调至中可稳定特写帧率（Series X 默认：高）。")
+            }
+            "setting.hair_gpu_memory_budget.about" => {
+                Some("毛发渲染分配的显存缓冲档位。8GB 显卡若显存吃紧可降至中（Series X 默认：高）。")
+            }
+            "setting.fur_display_quality.about" => {
+                Some("动物皮毛与服饰毛领层叠渲染细节。野外动物较多时调低可省 GPU（Series X 默认：中）。")
+            }
+            "setting.async_compute_enabled.about" => {
+                Some("允许引擎将阴影、体积雾等计算任务并行派发至 GPU 异步计算队列。现代显卡建议保持开启（Series X 默认：开）。")
+            }
+            "setting.transfer_queues_enabled.about" => {
+                Some("允许引擎使用独立 DMA 传输队列后台上传流式资源。建议保持开启以减少主队列阻塞（Series X 默认：开）。")
+            }
+            "setting.vrs_enabled.about" => {
+                Some("可变速率着色（VRS）。开启可在低对比区降低着色率省 GPU，但可能略微降低画面锐度（Series X 默认：关）。")
+            }
+            "setting.map_msaa.about" => {
+                Some("暂停菜单地图界面的多重采样抗锯齿开关（Series X 默认：关）。")
+            }
             _ => None,
         },
         "zh-TW" => match key {
@@ -419,6 +633,43 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             | "setting.about.frame_rate"
             | "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0)." => {
                 Some("遊戲目標幀率上限：決定遊戲請求的幀間隔與遊戲時鐘最小步長。「不限幀率」對應遊戲原生無上限（0）且零幀等待。")
+            }
+            "menu.page.untested" => Some("引擎畫質"),
+            "menu.page_about.untested" => {
+                Some("按分類篩選與一鍵預設解鎖 77 項底層陰影、體積霧、水面反射與視距參數")
+            }
+            "menu.choice.max" => Some("極高 (Max)"),
+            "setting.engine_filter.label" => Some("畫質分類篩選"),
+            "setting.engine_filter.about" => {
+                Some("按渲染子系統篩選下方清單（陰影光追、光照體積霧、水面反射、視距植被、材質流式、特效毛髮），免去在全部參數中長距離翻找。")
+            }
+            "setting.engine_preset.label" => Some("一鍵引擎畫質預設"),
+            "setting.engine_preset.about" => {
+                Some("一鍵切換全域畫質檔位並儲存 settings.ini：主機原版還原 Series X；高幀優先顯著降 GPU 負載；PC 高畫質與極致拉滿解鎖高分反射與遠景。")
+            }
+            "menu.engine_filter.all" => Some("全部 ({0} 項)"),
+            "menu.engine_filter.shadows" => Some("陰影與光追"),
+            "menu.engine_filter.lighting" => Some("光照與體積霧"),
+            "menu.engine_filter.water" => Some("水面與反射"),
+            "menu.engine_filter.detail" => Some("視距與植被"),
+            "menu.engine_filter.textures" => Some("材質與流式"),
+            "menu.engine_filter.effects" => Some("特效、毛髮與管線"),
+            "menu.engine_preset.custom" => Some("自訂 / 目前"),
+            "menu.engine_preset.series_x" => Some("主機原版 (Series X)"),
+            "menu.engine_preset.fps_boost" => Some("高幀優先 (FPS Boost)"),
+            "menu.engine_preset.pc_high" => Some("均衡高畫質 (PC High)"),
+            "menu.engine_preset.pc_ultra" => Some("極致拉滿 (PC Ultra+)"),
+            "setting.volumetrics_quality.about" => {
+                Some("體積霧、雲霧與丁達爾光束步進精度，支援主機原生「極高 (Max)」檔位。調至中可大幅釋放 GPU 算力（Series X 預設：極高 Max）。")
+            }
+            "setting.water_quality.about" => {
+                Some("海洋與湖泊整體著色品質，支援主機原生「極高 (Max)」檔位。水上場景 GPU 吃緊時可降至高（Series X 預設：極高 Max）。")
+            }
+            "setting.lod_scale.about" => {
+                Some("建築、地形與道具的高模切換距離倍率。調低顯著省 CPU 繪製呼叫，調至 1.5 遠景更紮實（Series X 預設：1）。")
+            }
+            "setting.grass_lod.about" => {
+                Some("地表草叢鋪設半徑縮放。郊外草地同時吃 GPU 與 CPU，降至 0.75 可立竿見影提幀（Series X 預設：1）。")
             }
             _ => None,
         },
@@ -561,6 +812,37 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             | "setting.about.frame_rate"
             | "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0)." => {
                 Some("Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0).")
+            }
+            "menu.page.untested" => Some("Engine"),
+            "menu.page_about.untested" => {
+                Some("Category filters & one-click presets for 77 engine graphics settings")
+            }
+            "menu.choice.max" => Some("Max"),
+            "setting.engine_filter.label" => Some("Category Filter"),
+            "setting.engine_filter.about" => {
+                Some("Filters the list below by rendering subsystem (Shadows, Lighting, Water, Detail & Foliage, Textures, Effects & GPU) for fast tuning.")
+            }
+            "setting.engine_preset.label" => Some("Engine Quality Preset"),
+            "setting.engine_preset.about" => {
+                Some("Batch-applies a curated preset (Console Series X, FPS Boost, PC High, or PC Ultra+) across unlocked engine fields in one clean save.")
+            }
+            "menu.engine_filter.all" => Some("All ({0})"),
+            "menu.engine_filter.shadows" => Some("Shadows & RT"),
+            "menu.engine_filter.lighting" => Some("Lighting & Fog"),
+            "menu.engine_filter.water" => Some("Water & Reflections"),
+            "menu.engine_filter.detail" => Some("Detail & Foliage"),
+            "menu.engine_filter.textures" => Some("Textures & Streaming"),
+            "menu.engine_filter.effects" => Some("Effects, Hair & GPU"),
+            "menu.engine_preset.custom" => Some("Custom / Current"),
+            "menu.engine_preset.series_x" => Some("Console (Series X)"),
+            "menu.engine_preset.fps_boost" => Some("FPS Boost"),
+            "menu.engine_preset.pc_high" => Some("PC High"),
+            "menu.engine_preset.pc_ultra" => Some("PC Ultra+"),
+            "setting.volumetrics_quality.about" => {
+                Some("Volumetric fog, clouds, and god-ray marching quality, including the stock Series X Max (4.0) tier. Medium saves heavy GPU fill/compute.")
+            }
+            "setting.water_quality.about" => {
+                Some("Overall ocean and water shading quality, including the stock Series X Max (4.0) tier. Lowering to High saves GPU cost near coasts.")
             }
             _ => None,
         },
@@ -858,6 +1140,52 @@ mod tests {
             "setting.vr_head_look.about",
             "setting.vr_hud.label",
             "setting.vr_hud.about",
+        ] {
+            let en_val = lookup_in(en, key).unwrap_or_else(|| panic!("missing en key {key}"));
+            let cn_val = lookup_in(zh_cn, key).unwrap_or_else(|| panic!("missing zh-CN key {key}"));
+            let tw_val = lookup_in(zh_tw, key).unwrap_or_else(|| panic!("missing zh-TW key {key}"));
+            assert!(!en_val.is_empty() && !cn_val.is_empty() && !tw_val.is_empty(), "empty value for {key}");
+            assert_ne!(en_val, cn_val, "zh-CN fell back to English for {key}");
+            assert_ne!(en_val, tw_val, "zh-TW fell back to English for {key}");
+        }
+    }
+
+    #[test]
+    fn engine_studio_keys_resolve_in_simplified_traditional_chinese_and_english() {
+        let zh_cn = CATALOGS.iter().find(|c| c.tag == "zh-CN").expect("zh-CN catalog");
+        let zh_tw = CATALOGS.iter().find(|c| c.tag == "zh-TW").expect("zh-TW catalog");
+        let en = &CATALOGS[ENGLISH];
+
+        assert_eq!(lookup_in(zh_cn, "menu.page.untested"), Some("引擎画质"));
+        assert_eq!(lookup_in(zh_tw, "menu.page.untested"), Some("引擎畫質"));
+        assert_eq!(lookup_in(en, "menu.page.untested"), Some("Engine"));
+
+        assert_eq!(lookup_in(zh_cn, "menu.choice.max"), Some("极高 (Max)"));
+        assert_eq!(lookup_in(zh_tw, "menu.choice.max"), Some("極高 (Max)"));
+        assert_eq!(lookup_in(en, "menu.choice.max"), Some("Max"));
+
+        for key in [
+            "menu.page.untested",
+            "menu.page_about.untested",
+            "menu.choice.max",
+            "setting.engine_filter.label",
+            "setting.engine_filter.about",
+            "setting.engine_preset.label",
+            "setting.engine_preset.about",
+            "menu.engine_filter.all",
+            "menu.engine_filter.shadows",
+            "menu.engine_filter.lighting",
+            "menu.engine_filter.water",
+            "menu.engine_filter.detail",
+            "menu.engine_filter.textures",
+            "menu.engine_filter.effects",
+            "menu.engine_preset.custom",
+            "menu.engine_preset.series_x",
+            "menu.engine_preset.fps_boost",
+            "menu.engine_preset.pc_high",
+            "menu.engine_preset.pc_ultra",
+            "setting.volumetrics_quality.about",
+            "setting.water_quality.about",
         ] {
             let en_val = lookup_in(en, key).unwrap_or_else(|| panic!("missing en key {key}"));
             let cn_val = lookup_in(zh_cn, key).unwrap_or_else(|| panic!("missing zh-CN key {key}"));

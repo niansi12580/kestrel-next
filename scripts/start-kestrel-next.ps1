@@ -10,6 +10,7 @@ param(
     [switch]$SeriesS,
     [switch]$SeriesX,
     [switch]$DryRun,
+    [switch]$Doctor,
     [switch]$NoRecomp,
     [switch]$GpuDebug,
     [switch]$Gamepad,
@@ -73,12 +74,16 @@ $ModsDir          = Join-Path $RuntimeRoot 'mods'
 $ControlsIni      = Join-Path $RuntimeRoot 'controls.ini'
 $GameDirFile      = Join-Path $RuntimeRoot 'game_dir.txt'
 
-foreach ($dir in $CacheDir, $TempDir, $DataDir, $LogsDir, $ModsDir) {
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+if (-not $Doctor) {
+    foreach ($dir in $CacheDir, $TempDir, $DataDir, $LogsDir, $ModsDir) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
 }
 
-if ((Test-Path -LiteralPath $UpdateExe) -and -not (Get-Process -Name 'kestrel-next' -ErrorAction SilentlyContinue)) {
+if ((Test-Path -LiteralPath $UpdateExe) -and -not (Get-Process -Name 'kestrel-next' -ErrorAction SilentlyContinue) -and -not $Doctor) {
     Move-Item -Force -LiteralPath $UpdateExe -Destination $ExePath
+} elseif ($Doctor -and (Test-Path -LiteralPath $UpdateExe)) {
+    $ExePath = $UpdateExe
 }
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
@@ -92,6 +97,31 @@ if (-not $GameDir -and $env:KN_GAME_DIR) {
 }
 if (-not $GameDir -and (Test-Path -LiteralPath $GameDirFile)) {
     $GameDir = (Get-Content -LiteralPath $GameDirFile -Raw -Encoding UTF8).Trim()
+}
+
+if ($Doctor) {
+    $env:KN_CACHE_DIR      = $CacheDir
+    $env:KN_DATA_DIR       = $DataDir
+    $env:KN_SHADER_REPLACE = $ShaderReplaceDir
+    if ($GameDir)                       { $env:KN_GAME_DIR  = $GameDir }
+    if (Test-Path -LiteralPath $FsrDir)  { $env:KN_FSR_PATH  = $FsrDir }
+    if (Test-Path -LiteralPath $DlssDir) { $env:KN_DLSS_PATH = $DlssDir }
+    if (Test-Path -LiteralPath $XessDir) { $env:KN_XESS_PATH = $XessDir }
+
+    $docArgs = [System.Collections.Generic.List[string]]::new()
+    if ($Language) {
+        $docArgs.Add('--lang')
+        $docArgs.Add($Language)
+    }
+    $docArgs.Add('doctor')
+    if ($GameDir) {
+        $docArgs.Add($GameDir)
+    }
+    $docArgs.Add('--console')
+    $docArgs.Add($effectiveConsole)
+    $ErrorActionPreference = 'Continue'
+    & $ExePath @docArgs
+    exit $LASTEXITCODE
 }
 if (-not $GameDir -or -not (Test-Path -LiteralPath $GameDir)) {
     Add-Type -AssemblyName System.Windows.Forms

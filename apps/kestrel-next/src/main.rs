@@ -8,6 +8,7 @@ mod agility;
 mod census;
 mod copyback;
 mod display_menu;
+mod doctor;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -149,6 +150,20 @@ enum Command {
     /// Show the paths the environment gives (`KN_GAME_DIR`,
     /// `KN_CACHE_DIR`, `KN_DATA_DIR`) and check them.
     Config,
+    /// Run a read-only hardware, D3D12 driver, display, upscaler/VR, cache and game check.
+    Doctor {
+        /// Optional game directory or executable path (defaults to KN_GAME_DIR or game_dir.txt).
+        path: Option<PathBuf>,
+        /// Console profile to evaluate against.
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// Print plain unboxed text lines without ANSI colors.
+        #[arg(long)]
+        plain: bool,
+        /// Print machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -185,7 +200,8 @@ fn main() -> Result<()> {
     kn_tracy::thread_name("kn-main");
     kn_tracy::wait_for_profiler();
     let cli = Cli::parse();
-    kn_core::i18n::initialize(cli.lang.as_deref());
+    let explicit_lang = cli.lang.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    kn_core::i18n::initialize(explicit_lang);
     match cli.command {
         Command::Inspect {
             file,
@@ -252,6 +268,21 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::Doctor {
+            path,
+            console,
+            plain,
+            json,
+        } => {
+            if explicit_lang.is_none()
+                && kn_core::env_var("LANGUAGE")
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
+            {
+                kn_core::i18n::initialize(Some("auto"));
+            }
+            doctor::run(path.as_deref(), console, plain, json)
+        }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

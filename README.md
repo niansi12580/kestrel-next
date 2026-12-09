@@ -73,7 +73,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | **Full AMD & NVIDIA support** | Built-in **AMD FSR 4.1.2 / 3.1.6**, **NVIDIA DLSS 4.5**, **Intel XeSS**, Frame Generation (with vehicle anti-ghosting), **NVIDIA Reflex**, and **AMD Anti-Lag 2**. |
 | **Live Ray Tracing switch** | Stable hardware ray tracing (`DXR 1.1`) that you can toggle **ON or OFF live in `F10`** without restarting the game (booting with RT off also saves ~1.5 GB VRAM). |
 | **True PC Mouse & Keyboard** | Crisp 1:1 mouse aim, **interactive world-map mouse drag & wheel zoom**, **mouse-wheel sniper scope zoom**, **true first-person driver cockpit view**, 4 independent FOV sliders (`80°–120°`), and automatic keyboard/controller button prompts. |
-| **`F10` Graphics Studio & PC Doctor** | Full mouse click & scroll menu with **4 one-click engine quality presets** (*Console Default / FPS Boost / PC High / PC Ultra+*), **73 categorized engine graphics options** (shadows, fog, water, draw distance), live **crowd & traffic density** sliders, and a one-click `doctor` PC health check. |
+| **`F10` Graphics Studio & PC Doctor** | Full mouse click & scroll menu with **4 one-click engine quality presets** (*Console Default / FPS Boost / PC High / PC Ultra+*), **77 categorized engine graphics options** (shadows, fog, water, draw distance), live **crowd & traffic density** sliders, and a one-click `doctor` PC health check. |
 | **Native OpenXR 6DoF VR** | Works with **Quest 2 / 3 / Pro**, **Pico**, and **SteamVR**: includes first-person **6DoF motion-tracked hands**, **independent right-hand gun aiming**, **4 stereo 3D modes**, and a **floating 3D HUD panel** (zero overhead in normal 2D play). |
 
 ---

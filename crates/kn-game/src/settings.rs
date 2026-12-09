@@ -237,8 +237,23 @@ pub enum Page {
     Picture,
     /// Control and VR tracking options shown on the Controls tab.
     Controls,
-    /// Fields the title reads whose effect on this host is not known.
+    /// Engine rendering parameters (`[untested]` in `settings.ini`).
     Untested,
+}
+
+/// Graphics subsystem category for [`Page::Untested`] engine options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineGroup {
+    Shadows,
+    Lighting,
+    WaterReflections,
+    DetailFoliage,
+    Textures,
+    EffectsGpu,
+    /// Legacy keys with no engine reader (`desired_fps`, `graphics_quality_preset`,
+    /// `texture_quality`, `sharpen_intensity`), kept in [`SETTINGS`] for `settings.ini`
+    /// compatibility and hidden from the F10 menu.
+    Hidden,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -265,6 +280,10 @@ pub struct Setting {
     /// An environment variable that sets the same thing and wins over
     /// the file.
     pub env: Option<&'static str>,
+    /// Graphics subsystem group for [`Page::Untested`] options.
+    pub group: Option<EngineGroup>,
+    /// Verified stock Xbox Series X choice text for [`Page::Untested`] options.
+    pub series_x: Option<&'static str>,
 }
 
 const fn c(text: &'static str, value: f64) -> Choice {
@@ -272,9 +291,17 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
-/// The title's quality levels (its enum table 0x146D70D18 also has
-/// Custom 4 and Special 5, which are not offered).
+/// The title's standard four quality levels (0..=3).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// Extended five-tier quality levels (0..=4) for subsystems such as volumetrics
+/// and water whose stock Xbox Series X level is `"max"` (`4.0`).
+const QUALITY_MAX: &[Choice] = &[
+    c("low", 0.0),
+    c("medium", 1.0),
+    c("high", 2.0),
+    c("ultra", 3.0),
+    c("max", 4.0),
+];
 const DRAW_SCALE: &[Choice] = &[
     c("20%", 0.20),
     c("30%", 0.30),
@@ -317,14 +344,51 @@ const FOV: &[Choice] = &[
 ];
 
 const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
-    Setting { key, page: Page::Picture, label, about, target: Target::Fov(view), choices: FOV, when: When::Now, env: None }
+    Setting {
+        key,
+        page: Page::Picture,
+        label,
+        about,
+        target: Target::Fov(view),
+        choices: FOV,
+        when: When::Now,
+        env: None,
+        group: None,
+        series_x: None,
+    }
 }
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
 
-const fn untested(
+#[allow(clippy::too_many_arguments)]
+const fn engine(
+    group: EngineGroup,
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    at: usize,
+    kind: Kind,
+    choices: &'static [Choice],
+    when: When,
+    series_x: &'static str,
+) -> Setting {
+    Setting {
+        key,
+        page: Page::Untested,
+        label,
+        about,
+        target: field(at, kind),
+        choices,
+        when,
+        env: None,
+        group: Some(group),
+        series_x: Some(series_x),
+    }
+}
+
+const fn engine_hidden(
     key: &'static str,
     label: &'static str,
     about: &'static str,
@@ -333,7 +397,18 @@ const fn untested(
     choices: &'static [Choice],
     when: When,
 ) -> Setting {
-    Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
+    Setting {
+        key,
+        page: Page::Untested,
+        label,
+        about,
+        target: field(at, kind),
+        choices,
+        when,
+        env: None,
+        group: Some(EngineGroup::Hidden),
+        series_x: None,
+    }
 }
 
 /// Every option, in the order of the file and the menu. Left out of the
@@ -359,6 +434,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_LANGUAGE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "resolution",
@@ -382,6 +459,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("KN_RESOLUTION"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "frame_rate",
@@ -395,6 +474,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("uncap", 0.0)],
         when: When::Now,
         env: Some("KN_FRAME_RATE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "upscaler",
@@ -405,6 +486,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Reset,
         env: Some("KN_UPSCALER"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "upscaler_mode",
@@ -421,6 +504,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("KN_UPSCALER_SCALE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "fsr_version",
@@ -431,6 +516,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("4", 4.0), c("3.1", 3.1)],
         when: When::Reset,
         env: Some("KN_FSR_VERSION"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "upscaler_sharpening",
@@ -453,6 +540,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_SHARPENING"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "exposure",
@@ -477,6 +566,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_EXPOSURE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "borderless",
@@ -487,6 +578,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("KN_BORDERLESS"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "ray_tracing",
@@ -497,6 +590,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_RT"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "frame_generation",
@@ -507,6 +602,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
         env: Some("KN_FRAME_GENERATION"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "frame_generator",
@@ -517,6 +614,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,
         env: Some("KN_FRAME_GENERATOR"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "reflex",
@@ -527,6 +626,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("KN_REFLEX"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "antilag2",
@@ -537,6 +638,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("KN_ANTILAG2"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "texture_detail",
@@ -552,6 +655,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_TEXTURE_DETAIL"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "stream_budget",
@@ -570,6 +675,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title's streaming pool and category budgets are sized once at startup"),
         env: Some("KN_STREAM_BUDGET"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "adaptive_lod",
@@ -586,6 +693,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_ADAPTIVE_LOD"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "draw_scale",
@@ -596,6 +705,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: DRAW_SCALE,
         when: When::Now,
         env: Some("KN_DRAW_SCALE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "crowd_density",
@@ -606,6 +717,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("KN_CROWD_DENSITY"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "traffic_density",
@@ -616,6 +729,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("KN_TRAFFIC_DENSITY"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "wave_mode",
@@ -630,6 +745,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("shaders are translated for the chosen wave width when the GPU device is created"),
         env: Some("KN_HOST_MAX_WAVE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "first_person",
@@ -640,6 +757,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_FIRST_PERSON"),
+        group: None,
+        series_x: None,
     },
     fov("fov_third_on_foot", "FOV: third person, on foot", "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdOnFoot),
     fov("fov_third_vehicle", "FOV: third person, vehicle", "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdVehicle),
@@ -654,6 +773,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "depth_of_field",
@@ -664,6 +785,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_DOF"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "vr_mode",
@@ -674,6 +797,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("immersive", 1.0), c("screen", 0.0)],
         when: When::Now,
         env: Some("KN_VR_MODE"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "vr_hud",
@@ -684,6 +809,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("panel", 1.0), c("world", 0.0)],
         when: When::Now,
         env: Some("KN_VR_HUD"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "darner_mouse",
@@ -694,6 +821,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_MNK"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "vr_head_look",
@@ -704,6 +833,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_VR_HEAD_LOOK"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "vr_hands",
@@ -714,6 +845,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_VR_HANDS"),
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "scaling_mode",
@@ -737,6 +870,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "taa",
@@ -748,6 +883,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
         when: When::Reset,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "motion_blur",
@@ -759,6 +896,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Reset,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "motion_blur_limit",
@@ -771,6 +910,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
         when: When::Now,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "motion_blur_scale",
@@ -781,6 +922,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
         when: When::Now,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "gamma",
@@ -800,6 +943,8 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: None,
+        group: None,
+        series_x: None,
     },
     Setting {
         key: "sync_interval",
@@ -811,88 +956,97 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+        group: None,
+        series_x: None,
     },
-    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
-    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
-    untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
-    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
-    untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
-    untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
-    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
-    untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
-    untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
-    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
-    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
-    untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
-    untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
-    untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
-    untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
-    untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
-    untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
-    untested("tex_lod_scale_mat_low", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_hd", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_orphan_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_lod", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("tex_lod_scale_slod1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
-    untested("tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
-    untested("tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
-    untested("tex_lod_scale_slod4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
-    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
-    untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
-    untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
-    untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
-    untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
-    untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
-    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
-    untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
-    untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
-    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
-    untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
-    untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
-    untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
-    untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
-    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
-    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
-    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
-    untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
-    untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
-    untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
-    untested("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
-    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
-    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
-    untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    // --- EngineGroup::Shadows ---
+    engine(EngineGroup::Shadows, "directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::Shadows, "local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::Shadows, "shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::Shadows, "directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now, "0"),
+    engine(EngineGroup::Shadows, "world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now, "0"),
+    engine(EngineGroup::Shadows, "shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::Shadows, "shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::Shadows, "shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::Shadows, "shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now, "off"),
+    engine(EngineGroup::Shadows, "shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::Shadows, "rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::Shadows, "rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::Shadows, "rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::Shadows, "rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::Shadows, "bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::Shadows, "global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset, "high"),
+    // --- EngineGroup::Lighting ---
+    engine(EngineGroup::Lighting, "lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::Lighting, "volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY_MAX, When::Now, "max"),
+    engine(EngineGroup::Lighting, "volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset, "medium"),
+    engine(EngineGroup::Lighting, "volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset, "off"),
+    engine(EngineGroup::Lighting, "alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::Lighting, "timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now, "medium"),
+    // --- EngineGroup::WaterReflections ---
+    engine(EngineGroup::WaterReflections, "water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY_MAX, When::Now, "max"),
+    engine(EngineGroup::WaterReflections, "water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::WaterReflections, "water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now, "512"),
+    engine(EngineGroup::WaterReflections, "water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now, "256"),
+    engine(EngineGroup::WaterReflections, "water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::WaterReflections, "water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::WaterReflections, "water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::WaterReflections, "water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now, "low"),
+    engine(EngineGroup::WaterReflections, "mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::WaterReflections, "reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::WaterReflections, "ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now, "2"),
+    // --- EngineGroup::DetailFoliage ---
+    engine(EngineGroup::DetailFoliage, "lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::DetailFoliage, "tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now, "off"),
+    engine(EngineGroup::DetailFoliage, "imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::DetailFoliage, "vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now, "0"),
+    engine(EngineGroup::DetailFoliage, "vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now, "2"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_hd", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_orphan_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_lod", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now, "2"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_slod1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now, "4"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now, "8"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now, "16"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_slod4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now, "32"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now, "0.25"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now, "0.5"),
+    engine(EngineGroup::DetailFoliage, "tex_lod_scale_mat_low", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
+    // --- EngineGroup::Textures ---
+    engine(EngineGroup::Textures, "texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::Textures, "max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now, "5"),
+    engine(EngineGroup::Textures, "vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now, "ultra"),
+    engine(EngineGroup::Textures, "ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now, "ultra"),
+    engine(EngineGroup::Textures, "ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now, "ultra"),
+    engine(EngineGroup::Textures, "weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::Textures, "decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset, "0"),
+    engine(EngineGroup::Textures, "manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now, "0"),
+    // --- EngineGroup::EffectsGpu ---
+    engine(EngineGroup::EffectsGpu, "particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::EffectsGpu, "tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::EffectsGpu, "decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::EffectsGpu, "deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset, "high"),
+    engine(EngineGroup::EffectsGpu, "pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::EffectsGpu, "damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::EffectsGpu, "lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now, "2"),
+    engine(EngineGroup::EffectsGpu, "subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset, "medium"),
+    engine(EngineGroup::EffectsGpu, "hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::EffectsGpu, "hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::EffectsGpu, "fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::EffectsGpu, "async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::EffectsGpu, "transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now, "on"),
+    engine(EngineGroup::EffectsGpu, "vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now, "off"),
+    engine(EngineGroup::EffectsGpu, "map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now, "off"),
+    // --- EngineGroup::Hidden (no-reader legacy keys preserved for settings.ini compatibility) ---
+    engine_hidden("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
+    engine_hidden("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    engine_hidden("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
+    engine_hidden("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
 ];
 
 #[cfg(test)]
@@ -998,5 +1152,90 @@ mod tests {
                 [("off", 0.0), ("on", 1.0)]
             );
         }
+    }
+
+    #[test]
+    fn volumetrics_and_water_quality_unlock_max_tier_at_four() {
+        for key in ["volumetrics_quality", "water_quality"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.page, Page::Untested);
+            assert_eq!(s.series_x, Some("max"));
+            assert_eq!(
+                s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+                [
+                    ("low", 0.0),
+                    ("medium", 1.0),
+                    ("high", 2.0),
+                    ("ultra", 3.0),
+                    ("max", 4.0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn every_engine_setting_has_valid_group_ordering_and_series_x_default() {
+        let group_rank = |g: EngineGroup| match g {
+            EngineGroup::Shadows => 0usize,
+            EngineGroup::Lighting => 1,
+            EngineGroup::WaterReflections => 2,
+            EngineGroup::DetailFoliage => 3,
+            EngineGroup::Textures => 4,
+            EngineGroup::EffectsGpu => 5,
+            EngineGroup::Hidden => 6,
+        };
+
+        let mut last_rank = 0usize;
+        let mut visible_count = 0usize;
+        let mut hidden_keys = Vec::new();
+
+        for s in SETTINGS {
+            if s.page != Page::Untested {
+                assert_eq!(s.group, None, "{} should not have an EngineGroup", s.key);
+                assert_eq!(s.series_x, None, "{} should not have a series_x default", s.key);
+                continue;
+            }
+            let group = s
+                .group
+                .unwrap_or_else(|| panic!("Page::Untested setting {} missing EngineGroup", s.key));
+            let rank = group_rank(group);
+            assert!(
+                rank >= last_rank,
+                "Page::Untested setting {} ({group:?}) is out of EngineGroup order",
+                s.key
+            );
+            last_rank = rank;
+
+            if group == EngineGroup::Hidden {
+                assert_eq!(
+                    s.series_x, None,
+                    "Hidden legacy setting {} should have series_x = None",
+                    s.key
+                );
+                hidden_keys.push(s.key);
+            } else {
+                visible_count += 1;
+                let sx = s.series_x.unwrap_or_else(|| {
+                    panic!("Visible engine setting {} missing series_x default", s.key)
+                });
+                assert!(
+                    s.choices.iter().any(|c| c.text == sx),
+                    "Engine setting {} series_x={sx:?} is not among its valid choices {:?}",
+                    s.key,
+                    s.choices.iter().map(|c| c.text).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        assert_eq!(visible_count, 77);
+        assert_eq!(
+            hidden_keys,
+            [
+                "desired_fps",
+                "graphics_quality_preset",
+                "texture_quality",
+                "sharpen_intensity",
+            ]
+        );
     }
 }
