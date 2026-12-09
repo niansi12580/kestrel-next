@@ -207,7 +207,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "kestrel-next"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "kn-core"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -239,11 +239,11 @@ dependencies = [
 
 [[package]]
 name = "kn-formats"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "kn-game"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "kn-core",
  "kn-formats",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "kn-gpu"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "kn-hle"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "blake3",
  "kn-core",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "kn-loader"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "kn-pe"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "object",
  "thiserror",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "kn-pipeline"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "kn-recomp"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "tracing",
  "windows-sys",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "kn-shader"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "blake3",
  "kn-tracy",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "kn-tracy"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

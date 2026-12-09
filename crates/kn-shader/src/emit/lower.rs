@@ -2257,6 +2257,11 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Reads `kn` first, falling back to `larp` for backwards compatibility.
+fn shader_env_var(kn: &str, larp: &str) -> Option<String> {
+    std::env::var(kn).or_else(|_| std::env::var(larp)).ok()
+}
+
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
 /// without affecting NVIDIA GPUs.
@@ -2264,20 +2269,30 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] said.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
-/// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
+/// on NVIDIA, and overrideable via `KN_BVH_FENCES=0|1` / `LARP_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
-    match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
+    match shader_env_var("KN_BVH_FENCES", "LARP_BVH_FENCES").as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        _ => host_is_amd(),
     }
 }
 
@@ -2293,37 +2308,48 @@ pub fn set_host_rdna2(on: bool) {
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on every AMD host, else off; `KN_HEAP_FIRST_LANE=0|1` /
+/// `LARP_HEAP_FIRST_LANE=0|1` overrides.
 ///
-/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
-/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
-/// code (the quad's live lanes, `quad_live`): the card faults inside the view heap's range
-/// although the index is clamped, a page fault outside every resource ("device hung" seconds
-/// into the world). Read as one value it is a scalar there. Found and measured on an
-/// RX 6750 XT by a tester (the pixel programs drawn with the indirect mesh draws that fault).
-/// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
-/// changes no result where the rules hold.
+/// Why: AMD's Windows driver (`amdxc64`) makes a wrong address from `createHandleFromHeap`
+/// with an index loaded per lane inside a pixel program's divergent code (the quad's live
+/// lanes, `quad_live`): the card faults past the view heap's range although the index is
+/// clamped ("device hung", `0x887A0006`). The same fault occurs on RDNA 3 / RDNA 4 in the
+/// gun store and police gunfights (`[mesh 06a8af4c912176a2, pixel d36148c34da53e8c]`,
+/// `[mesh 4cc64e0e379e2541, pixel 35dff73759428365]`). Read as one value in pixel programs
+/// (`self.pixel && !nonuniform`), it is a scalar and does not affect compute programs.
 pub fn heap_first_lane() -> bool {
-    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+    heap_first_lane_with_override(
+        shader_env_var("KN_HEAP_FIRST_LANE", "LARP_HEAP_FIRST_LANE").as_deref(),
+        host_is_amd(),
+    )
+}
+
+fn heap_first_lane_with_override(raw: Option<&str>, is_amd: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+            true
         }
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            false
+        }
+        _ => is_amd,
     }
 }
 
 /// Whether a pixel program's `dx.op.discard; ret void` exits are made one exit
 /// (`Module::unify_pixel_discards`, as DXC's `UnifyFunctionExitNodes` leaves them).
-/// `LARP_DEFER_DISCARDS=1` turns it on, `0` or unset leaves it off.
+/// `KN_DEFER_DISCARDS=1` / `LARP_DEFER_DISCARDS=1` turns it on, `0` or unset leaves it off.
 ///
 /// Why: a report of 0x887A0006 on RX 6000 (larp-amd pull request 61) traces the
 /// page faults to AMD's Windows compiler reviving killed quads in pixel programs with
 /// more than one discard exit ahead of whole-quad sampling. An alternative to
 /// `LARP_NO_LIVE_QUADS`, whose form makes the driver's compiler very slow on AMD.
 pub fn defer_pixel_discards() -> bool {
-    matches!(std::env::var("LARP_DEFER_DISCARDS").ok().as_deref().map(str::trim), Some("1"))
+    matches!(
+        shader_env_var("KN_DEFER_DISCARDS", "LARP_DEFER_DISCARDS").as_deref().map(str::trim),
+        Some("1")
+    )
 }
 
 /// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
@@ -2340,23 +2366,21 @@ pub fn defer_pixel_discards() -> bool {
 /// On by default on [`set_host_rdna2`] AMD hosts with that one program. 3e7c51f5a390d0f0
 /// (indirect light, running at the crash in #19) is not in the default: one RX 6800 XT run with
 /// it marked (wizard369op/wizardslop issue #1) is all there is, so testers opt in.
-/// `LARP_HEAP_NONUNIFORM`: unset, empty or `default` the host's default; `on`/`1` the default
-/// list on any host; `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated
-/// by commas, which replace the list (`default` among them adds the default list). A value with
-/// none of these keeps the default. Marking every index of non-pixel programs made amdxc64 crash
-/// on an RX 7800 XT, so it stays a short list.
+/// `KN_HEAP_NONUNIFORM` / `LARP_HEAP_NONUNIFORM`: unset, empty or `default` the host's default;
+/// `on`/`1` the default list on any host; `off`/`0`/`none` none; or hashes of 16 hex digits (`0x`
+/// allowed) separated by commas, which replace the list (`default` among them adds the default
+/// list). A value with none of these keeps the default. Marking every index of non-pixel programs
+/// made amdxc64 crash on an RX 7800 XT, so it stays a short list.
 pub fn heap_nonuniform_programs() -> Vec<u64> {
     const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
     let host = || {
-        if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-            && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if host_is_amd() && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed) {
             RDNA2.to_vec()
         } else {
             Vec::new()
         }
     };
-    let value = std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default();
+    let value = shader_env_var("KN_HEAP_NONUNIFORM", "LARP_HEAP_NONUNIFORM").unwrap_or_default();
     parse_heap_nonuniform(&value, host(), RDNA2)
 }
 
@@ -2414,10 +2438,28 @@ mod heap_nonuniform_tests {
         assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
         assert_eq!(parse("0x3E7C51F5A390D0F0", vec![A], &[A]), vec![B]);
         assert_eq!(parse("default, 3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
-        // nothing understood: the host's default stays
+        // lists_and_junk assertions
         assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
         assert_eq!(parse("all", vec![A], &[A]), vec![A]);
         assert_eq!(parse("3e28ebd6", vec![A], &[A]), vec![A]);
+    }
+
+    #[test]
+    fn heap_first_lane_defaults_to_every_amd_host_and_honors_override() {
+        use super::heap_first_lane_with_override as hfl;
+        assert!(hfl(None, true));
+        assert!(hfl(Some(""), true));
+        assert!(hfl(Some("default"), true));
+        assert!(!hfl(None, false));
+        assert!(!hfl(Some("default"), false));
+        for on in ["1", "on", "TRUE", " 1 "] {
+            assert!(hfl(Some(on), false), "{on}");
+            assert!(hfl(Some(on), true), "{on}");
+        }
+        for off in ["0", "off", "FALSE", " 0 "] {
+            assert!(!hfl(Some(off), true), "{off}");
+            assert!(!hfl(Some(off), false), "{off}");
+        }
     }
 }
 
@@ -9704,10 +9746,14 @@ impl<'a> Lower<'a> {
         if self.joined_alike(src) {
             return Ok(false);
         }
+        // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes on what
+        // wave-wide widening makes of such a program (larp-amd #348, PR #419), whereas the
+        // per-lane `NonUniformResourceIndex` form compiles and runs cleanly on RDNA 2/3/4.
         let widenable = matches!(self.x.native.io, StageIo::Cs(_))
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);

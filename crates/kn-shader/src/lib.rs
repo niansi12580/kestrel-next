@@ -55,6 +55,10 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "KN_BVH_FENCES",
+    "KN_DEFER_DISCARDS",
+    "KN_HEAP_FIRST_LANE",
+    "KN_HEAP_NONUNIFORM",
     "LARP_BVH_FENCES",
     "LARP_DEFER_DISCARDS",
     "LARP_HEAP_FIRST_LANE",
