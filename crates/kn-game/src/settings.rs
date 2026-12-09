@@ -98,6 +98,18 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`kn_hle::population`).
     TrafficDensity,
+    /// OpenXR headset presentation mode (`kn_gpu::vr::set_live_mode_immersive`):
+    /// 1 immersive 6DoF, 0 curved 3D cinema screen.
+    VrMode,
+    /// OpenXR immersive 6DoF hands and right-controller aiming (`kn_gpu::vr::set_live_hands`):
+    /// 0 off, 1 on.
+    VrHands,
+    /// OpenXR immersive 1:1 head-look camera tracking (`kn_gpu::vr::set_live_head_look`):
+    /// 0 off, 1 on.
+    VrHeadLook,
+    /// OpenXR immersive 3D HUD placement (`kn_gpu::vr::set_live_hud_panel`):
+    /// 1 floating panel, 0 in-world.
+    VrHud,
 }
 
 impl Target {
@@ -129,6 +141,9 @@ impl Target {
             Target::DepthOfField => Some("on"),
             Target::DarnerMouse => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::VrMode => Some("immersive"),
+            Target::VrHands | Target::VrHeadLook => Some("on"),
+            Target::VrHud => Some("panel"),
         }
     }
 
@@ -159,7 +174,11 @@ impl Target {
             | Target::DarnerMouse
             | Target::Language
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::VrMode
+            | Target::VrHands
+            | Target::VrHeadLook
+            | Target::VrHud => false,
         }
     }
 }
@@ -216,6 +235,8 @@ pub enum Page {
     /// Fields whose effect was read in the title's code, and the layer's
     /// own option.
     Picture,
+    /// Control and VR tracking options shown on the Controls tab.
+    Controls,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
 }
@@ -645,6 +666,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("KN_DOF"),
     },
     Setting {
+        key: "vr_mode",
+        page: Page::Picture,
+        label: "VR Display Mode",
+        about: "OpenXR headset presentation mode when VR is active (KN_VR=1): Immersive 6DoF full view, or a curved 3D Cinema Screen. Ctrl+F11 toggles live; F11 recenters.",
+        target: Target::VrMode,
+        choices: &[c("immersive", 1.0), c("screen", 0.0)],
+        when: When::Now,
+        env: Some("KN_VR_MODE"),
+    },
+    Setting {
+        key: "vr_hud",
+        page: Page::Picture,
+        label: "VR Floating 3D HUD",
+        about: "In immersive VR, places edge HUD widgets and full-screen menus onto a floating see-through 3D panel while keeping world markers on the scene (Floating Panel), or leaves all UI in-world (In-World).",
+        target: Target::VrHud,
+        choices: &[c("panel", 1.0), c("world", 0.0)],
+        when: When::Now,
+        env: Some("KN_VR_HUD"),
+    },
+    Setting {
         key: "darner_mouse",
         page: Page::Picture,
         label: "Mouse and keyboard (Darner)",
@@ -653,6 +694,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_MNK"),
+    },
+    Setting {
+        key: "vr_head_look",
+        page: Page::Controls,
+        label: "VR Head Look Tracking",
+        about: "In immersive VR, turns the gameplay camera 1:1 with headset yaw and pitch. Off leaves camera turning on the controller stick or mouse only. Game build 1.0.2.1 only.",
+        target: Target::VrHeadLook,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("KN_VR_HEAD_LOOK"),
+    },
+    Setting {
+        key: "vr_hands",
+        page: Page::Controls,
+        label: "VR 6DoF Hands & Controller Aim",
+        about: "In immersive first-person VR with motion controllers, poses the player's arms and weapon onto your 6DoF hands and aims shots along the right controller. Game build 1.0.2.1 only.",
+        target: Target::VrHands,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("KN_VR_HANDS"),
     },
     Setting {
         key: "scaling_mode",
@@ -890,5 +951,52 @@ mod tests {
         // Existing `lod_scale` key in `[untested]` must remain intact for settings.ini compatibility.
         let lod = SETTINGS.iter().find(|s| s.key == "lod_scale").expect("lod_scale");
         assert_eq!(lod.target, Target::Field { at: 0x524, kind: Kind::F32 });
+    }
+
+    #[test]
+    fn vr_live_settings_expose_expected_pages_envs_defaults_and_choices() {
+        let mode = SETTINGS.iter().find(|s| s.key == "vr_mode").expect("vr_mode");
+        assert_eq!(mode.page, Page::Picture);
+        assert_eq!(mode.label, "VR Display Mode");
+        assert_eq!(mode.target, Target::VrMode);
+        assert_eq!(mode.env, Some("KN_VR_MODE"));
+        assert_eq!(mode.when, When::Now);
+        assert_eq!(mode.target.layer_default(), Some("immersive"));
+        assert!(!mode.target.in_block());
+        assert_eq!(
+            mode.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("immersive", 1.0), ("screen", 0.0)]
+        );
+
+        let hud = SETTINGS.iter().find(|s| s.key == "vr_hud").expect("vr_hud");
+        assert_eq!(hud.page, Page::Picture);
+        assert_eq!(hud.label, "VR Floating 3D HUD");
+        assert_eq!(hud.target, Target::VrHud);
+        assert_eq!(hud.env, Some("KN_VR_HUD"));
+        assert_eq!(hud.when, When::Now);
+        assert_eq!(hud.target.layer_default(), Some("panel"));
+        assert!(!hud.target.in_block());
+        assert_eq!(
+            hud.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("panel", 1.0), ("world", 0.0)]
+        );
+
+        for (key, label, target, env) in [
+            ("vr_hands", "VR 6DoF Hands & Controller Aim", Target::VrHands, "KN_VR_HANDS"),
+            ("vr_head_look", "VR Head Look Tracking", Target::VrHeadLook, "KN_VR_HEAD_LOOK"),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.page, Page::Controls);
+            assert_eq!(s.label, label);
+            assert_eq!(s.target, target);
+            assert_eq!(s.env, Some(env));
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.target.layer_default(), Some("on"));
+            assert!(!s.target.in_block());
+            assert_eq!(
+                s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+                [("off", 0.0), ("on", 1.0)]
+            );
+        }
     }
 }

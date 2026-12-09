@@ -320,6 +320,11 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// What was asked for (`crate::host`).
+pub(crate) fn asked_count() -> u32 {
+    asked()
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
@@ -369,6 +374,12 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// The title's camera now, on the thread that records its upscaler
+/// dispatch (`crate::vr`).
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -614,6 +625,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    crate::vr::dispatched(list, title_list, d);
     if generated_each() == 0 && !crate::xefg::on() {
         return;
     }
@@ -674,6 +686,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
+    crate::vr::submitted(lists);
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
@@ -1664,7 +1677,7 @@ fn queue_shown(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let hudless = crate::hudless::presented(&shown.texture).map(|h| h.bare);
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;

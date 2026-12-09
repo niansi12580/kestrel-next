@@ -124,6 +124,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Enable OpenXR VR presentation (`KN_VR=1`).
+        #[arg(long)]
+        vr: bool,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
@@ -219,11 +222,18 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            vr,
             console,
             stream_budget,
             card_budget,
             title_args,
         } => {
+            if vr {
+                // SAFETY: set on the main thread before any worker threads or GPU/HLE init run.
+                unsafe {
+                    std::env::set_var("KN_VR", "1");
+                }
+            }
             if execute {
                 advisor::check();
                 mods::load_mfg();
@@ -234,6 +244,7 @@ fn main() -> Result<()> {
                 unimplemented,
                 strict,
                 execute,
+                vr,
                 console,
                 stream_budget,
                 card_budget,

@@ -13,6 +13,11 @@ param(
     [switch]$NoRecomp,
     [switch]$GpuDebug,
     [switch]$Gamepad,
+    [switch]$Vr,
+    [ValidateSet('', 'immersive', 'screen')]
+    [string]$VrMode = '',
+    [ValidateSet('', 'depth', 'hybrid', 'alternate', 'pairs')]
+    [string]$VrStereo = '',
     [string]$Resolution = '3840x2160',
     [ValidateSet('windowed', 'borderless', 'fullscreen')]
     [string]$DisplayMode = 'borderless',
@@ -72,7 +77,7 @@ foreach ($dir in $CacheDir, $TempDir, $DataDir, $LogsDir, $ModsDir) {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
 }
 
-if ((Test-Path -LiteralPath $UpdateExe) -and -not (Get-Process -Name 'kestrel-next', 'larp' -ErrorAction SilentlyContinue)) {
+if ((Test-Path -LiteralPath $UpdateExe) -and -not (Get-Process -Name 'kestrel-next' -ErrorAction SilentlyContinue)) {
     Move-Item -Force -LiteralPath $UpdateExe -Destination $ExePath
 }
 
@@ -84,9 +89,6 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 # Resolve game directory: parameter -> env -> game_dir.txt -> GUI folder picker
 if (-not $GameDir -and $env:KN_GAME_DIR) {
     $GameDir = $env:KN_GAME_DIR
-}
-if (-not $GameDir -and $env:LARP_GAME_DIR) {
-    $GameDir = $env:LARP_GAME_DIR
 }
 if (-not $GameDir -and (Test-Path -LiteralPath $GameDirFile)) {
     $GameDir = (Get-Content -LiteralPath $GameDirFile -Raw -Encoding UTF8).Trim()
@@ -172,7 +174,7 @@ try {
 
 $IsLowVramGpu = ($MaxVramMb -gt 0 -and $MaxVramMb -le 9200)
 if ($IsLowVramGpu) {
-    if ($effectiveConsole -eq 'series-x' -and $env:KN_FORCE_SERIES_X -ne '1' -and $env:LARP_FORCE_SERIES_X -ne '1') {
+    if ($effectiveConsole -eq 'series-x' -and $env:KN_FORCE_SERIES_X -ne '1') {
         Write-Host "  [8GB VRAM Guard] Detected $MaxVramMb MB GPU: auto-switching from Series X to Series S profile to prevent VRAM overflow." -ForegroundColor Yellow
         $effectiveConsole = 'series-s'
     } else {
@@ -249,12 +251,12 @@ if ($DetectedTitleId) {
     }
 }
 
-Get-ChildItem Env:KN_*, Env:LARP_*, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem Env:KN_*, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue | ForEach-Object {
     Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
 }
 
-$effectiveControls = if ($Gamepad -and -not $PSBoundParameters.ContainsKey('Controls')) { 'auto' } else { $Controls }
-$effectivePrompts  = if ($Gamepad -and -not $PSBoundParameters.ContainsKey('Prompts'))  { 'auto' } else { $Prompts }
+$effectiveControls = if (($Gamepad -or $Vr) -and -not $PSBoundParameters.ContainsKey('Controls')) { 'auto' } else { $Controls }
+$effectivePrompts  = if (($Gamepad -or $Vr) -and -not $PSBoundParameters.ContainsKey('Prompts'))  { 'auto' } else { $Prompts }
 
 $envVars = [ordered]@{
     KN_GAME_DIR            = $GameDir
@@ -288,6 +290,15 @@ if ($MouseSens)                          { $envVars['KN_MOUSE_SENS']       = $Mo
 if ($PSBoundParameters.ContainsKey('Resolution') -and $Resolution) {
     $envVars['KN_RESOLUTION'] = $Resolution
 }
+if ($Vr) {
+    $envVars['KN_VR'] = '1'
+    $OpenXrLoader = Join-Path $BinDir 'openxr_loader.dll'
+    if (-not (Test-Path -LiteralPath $OpenXrLoader)) {
+        Write-Host "  [VR] Note: $OpenXrLoader was not found; place openxr_loader.dll in bin\ for OpenXR headset output." -ForegroundColor Yellow
+    }
+}
+if ($VrMode)                             { $envVars['KN_VR_MODE']          = $VrMode }
+if ($VrStereo)                           { $envVars['KN_VR_STEREO']        = $VrStereo }
 
 foreach ($k in $envVars.Keys) {
     Set-Item -LiteralPath ("Env:" + $k) -Value $envVars[$k]
@@ -301,6 +312,9 @@ if ($Language) {
     $cliArgs.Add($Language)
 }
 $cliArgs.Add('run')
+if ($Vr) {
+    $cliArgs.Add('--vr')
+}
 $cliArgs.Add($TitleExe)
 $cliArgs.Add('--console')
 $cliArgs.Add($effectiveConsole)
@@ -320,9 +334,13 @@ $errLog = Join-Path $LogsDir "play-$stamp.log"
 $outLog = Join-Path $LogsDir "stdout-$stamp.log"
 $quotedArgs = ($cliArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
 
+$vrTag = if ($Vr) { ', VR=ON' } else { '' }
 Write-Host ''
-Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue)..." -ForegroundColor Cyan
+Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue$vrTag)..." -ForegroundColor Cyan
 Write-Host "  Hotkeys: F10 = Settings (Mouse/Keys) | F9 = Perf HUD | V / F7 = Camera & Cockpit | F8 = Veh Cam Center | F6 = Mouse Lock | [ / ] = Sens | Alt+Enter = Borderless"
+if ($Vr) {
+    Write-Host "  VR Keys: F11 = Recenter Headset View | Ctrl+F11 = Toggle Immersive 6DoF / 3D Cinema Screen | F10 = Live VR Settings" -ForegroundColor Green
+}
 Write-Host "  Log    : $errLog"
 Write-Host ''
 

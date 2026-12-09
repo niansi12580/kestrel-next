@@ -418,6 +418,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::VrMode => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "screen" => Some(0.0),
+            "1" | "immersive" => Some(1.0),
+            _ => None,
+        },
+        Target::VrHud => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "world" => Some(0.0),
+            "1" | "panel" => Some(1.0),
+            _ => None,
+        },
+        Target::VrHands | Target::VrHeadLook => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Fov(_) => text
@@ -529,6 +544,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::VrMode => kn_gpu::vr::set_live_mode_immersive(value.is_none_or(|v| v >= 0.5)),
+        Target::VrHands => kn_gpu::vr::set_live_hands(value.is_none_or(|v| v >= 0.5)),
+        Target::VrHeadLook => kn_gpu::vr::set_live_head_look(value.is_none_or(|v| v >= 0.5)),
+        Target::VrHud => kn_gpu::vr::set_live_hud_panel(value.is_none_or(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -550,6 +569,26 @@ pub fn display_choice(target: Target, text: &str) -> String {
             "4" => Some("menu.choice.fsr_4"),
             "3.1" => Some("menu.choice.fsr_3_1"),
             "auto" => Some("menu.choice.auto"),
+            _ => None,
+        };
+        if let Some(k) = key {
+            return kn_core::i18n::text(k).to_owned();
+        }
+    }
+    if target == Target::VrMode {
+        let key = match text {
+            "immersive" => Some("menu.choice.vr_immersive"),
+            "screen" => Some("menu.choice.vr_screen"),
+            _ => None,
+        };
+        if let Some(k) = key {
+            return kn_core::i18n::text(k).to_owned();
+        }
+    }
+    if target == Target::VrHud {
+        let key = match text {
+            "panel" => Some("menu.choice.vr_hud_panel"),
+            "world" => Some("menu.choice.vr_hud_world"),
             _ => None,
         };
         if let Some(k) = key {
@@ -618,6 +657,10 @@ fn ours_status(target: Target) -> String {
         | Target::DepthOfField
         | Target::DarnerMouse
         | Target::DrawScale
+        | Target::VrMode
+        | Target::VrHands
+        | Target::VrHeadLook
+        | Target::VrHud
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -725,7 +768,15 @@ pub fn load(path: PathBuf) {
         if o.def.key == "frame_rate" {
             sync_frame_rate_pacing(o.written(), false);
         }
-        if o.def.target != Target::Language || o.written().is_some() {
+        if !matches!(
+            o.def.target,
+            Target::Language
+                | Target::VrMode
+                | Target::VrHands
+                | Target::VrHeadLook
+                | Target::VrHud
+        ) || o.written().is_some()
+        {
             ours(o.def.target, o.written());
         }
     }
@@ -1096,7 +1147,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Language
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::VrMode
+            | Target::VrHands
+            | Target::VrHeadLook
+            | Target::VrHud => None,
         }
     }
 }
@@ -1147,7 +1202,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Language
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::VrMode
+            | Target::VrHands
+            | Target::VrHeadLook
+            | Target::VrHud => {}
         }
     }
 }
@@ -1703,5 +1762,43 @@ mod tests {
         assert!((crate::population::traffic() - 0.75).abs() < 1e-6);
         super::ours(Target::TrafficDensity, None);
         assert_eq!(crate::population::traffic(), 1.0);
+    }
+
+    #[test]
+    fn vr_settings_parse_and_localize_choices() {
+        let mode = SETTINGS.iter().find(|s| s.key == "vr_mode").expect("vr_mode");
+        assert_eq!(parse(mode, "default"), Some(None));
+        assert_eq!(parse(mode, "immersive"), Some(Some(0)));
+        assert_eq!(parse(mode, "screen"), Some(Some(1)));
+        assert_eq!(parse(mode, "1"), Some(Some(0)));
+        assert_eq!(parse(mode, "0"), Some(Some(1)));
+
+        let hud = SETTINGS.iter().find(|s| s.key == "vr_hud").expect("vr_hud");
+        assert_eq!(parse(hud, "default"), Some(None));
+        assert_eq!(parse(hud, "panel"), Some(Some(0)));
+        assert_eq!(parse(hud, "world"), Some(Some(1)));
+        assert_eq!(parse(hud, "1"), Some(Some(0)));
+        assert_eq!(parse(hud, "0"), Some(Some(1)));
+
+        for key in ["vr_hands", "vr_head_look"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(parse(s, "default"), Some(None));
+            assert_eq!(parse(s, "off"), Some(Some(0)));
+            assert_eq!(parse(s, "on"), Some(Some(1)));
+        }
+
+        let prev_lang = kn_core::i18n::language();
+        kn_core::i18n::set_language(Some("zh-CN"));
+        assert_eq!(display_choice(Target::VrMode, "immersive"), "沉浸 6DoF");
+        assert_eq!(display_choice(Target::VrMode, "screen"), "3D 巨幕");
+        assert_eq!(display_choice(Target::VrHud, "panel"), "悬浮面板");
+        assert_eq!(display_choice(Target::VrHud, "world"), "贴合画面");
+
+        kn_core::i18n::set_language(Some("en"));
+        assert_eq!(display_choice(Target::VrMode, "immersive"), "Immersive 6DoF");
+        assert_eq!(display_choice(Target::VrMode, "screen"), "3D Cinema Screen");
+        assert_eq!(display_choice(Target::VrHud, "panel"), "Floating Panel");
+        assert_eq!(display_choice(Target::VrHud, "world"), "In-World");
+        kn_core::i18n::set_language(Some(prev_lang));
     }
 }

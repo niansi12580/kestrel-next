@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -52,6 +52,8 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 opus-pure = "0.2.4"
+# OpenXR 1.0/1.1 dynamic runtime loader for optional PCVR output (`kn-gpu::vr`, `KN_VR=1`; MIT OR Apache-2.0).
+openxr = { version = "0.22.0", default-features = false, features = ["loaded"] }
 tempfile = "3.27.0"
 # Global allocator for kestrel-next (MIT; Microsoft mimalloc v3, no CRT malloc override).
 mimalloc = { version = "0.1.52", default-features = false }

@@ -23,9 +23,12 @@
 - **2x Supersampled Mouse-Driven Tactical Slate HUD, Live Crowd / Traffic / Draw-Distance / DoF Controls, Interactive World-Map Mouse Pan/Zoom, True Cockpit Camera, 4-Way FOV, Sniper Wheel Zoom & Smooth Steering（全鼠标直控三标签战术面板、实时人群/车流密度与零重编景深开关、大地图原生鼠标拖拽与光标锚点缩放、真驾驶舱骨骼视角、四档独立 FOV、滚轮变焦狙击镜与平滑转向）**
   - 2x supersampled `Microsoft YaHei UI` **3-Tab (`[Picture] [Controls] [Untested]`) `F10` Live Settings Menu with full Mouse Hover/Click/Scroll-Wheel Control**, **live `F10` Crowd Density (`0%–150%`), Traffic Density (`0%–150%`), Draw Distance Scale (`20%–150%`), and `Cache: NONE` Depth-of-Field (`DoF`) On/Off Toggle**, **native PC interactive world-map mouse controls (`LMB` / `MMB` raycast 1:1 drag-to-pan, cursor-pivoted scroll-wheel zoom, `LMB` click-to-waypoint, `RMB` back, `X1`/`X2` floor cycle)**, **native in-game Pause Menu `Settings -> Display` (`KESTREL DISPLAY`) integration**, **mouse-wheel & sweep navigation across native Pause/Frontend/Shop menus**, **true driver head-bone (`SKEL_Head`) first-person vehicle cockpit camera + `V`-key view-mode cycle + unlocked native Camera menu**, **4 independent live FOV sliders (`80°–120°`, 3P/1P on-foot & vehicle) + Vignette Off toggle**, **mouse-wheel sniper/marksman variable scope zoom + zoom-scaled scope mouse sensitivity**, **progressive `smooth_steering` keyboard `A/D` vehicle steering + `Ctrl` phone-put-away & `Tab + Q` item-wheel panel switch while driving + configurable vehicle camera auto-center delay (`F8` cycle) + Classic PC `W/S` aircraft throttle**, **automatic dynamic weather progression unlock** (`KN_WEATHER_FIX`), **console camera turn-speed clamp removal**, **`2 ms` (500 Hz) focused keyboard/mouse polling**, and **zero-reload live dynamic UI prompt switching (`KN_PROMPTS=auto`)**.
 
+- **Opt-In Native OpenXR 1.0/1.1 + D3D12 Stereoscopic 6DoF PCVR Suite (`--vr` / `KN_VR=1`, `Cache: NONE` Zero-Overhead Opt-In)（可选原生 OpenXR 双目立体 6DoF PCVR 套件：体感双手骨骼 IK、右手独立举枪瞄准、四种立体管线与悬浮 3D 透明界面）**
+  - Dynamic runtime `openxr_loader.dll` discovery (Quest 2/3/Pro via Link / Air Link / Virtual Desktop VDXR, Pico, Valve Index, Vive, Pimax, WMR — **zero overhead and 100% unchanged shader/PSO caches when off**), **4 stereoscopic 3D pipelines (`depth` single-pass depth synthesis, `hybrid` alternating true-eye camera with depth + prior-eye disocclusion fill, `alternate` AER, and `pairs` clock-frozen dual-eye sync)**, **true in-engine 6DoF head translation & headset-matched vertical FOV (`KN_VR_FOV=auto`) + `4096x2048` panorama memory fill + inter-frame camera motion prediction**, **first-person 6DoF two-bone dual-arm & wrist-watch skeleton IK (`arms.rs`) + decoupled right-controller weapon ray aiming (`aimtarget.rs`) + OpenXR motion-controller gamepad & haptics (`vrpad.rs`)**, **floating see-through 3D HUD/menu panel composited from pre-UI interface captures (`F11` recenter, `Ctrl+F11` `Immersive 6DoF <-> 3D Cinema Screen` toggle)**, **live bilingual `F10` VR settings**, and one-click **`start-kestrel-next-vr.cmd`** launcher.
+
 ---
 
-## Measured Runtime & Telemetry (`v0.10.0`) / 实测运行表现
+## Measured Runtime & Telemetry (`v0.11.0`) / 实测运行表现
 
 Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `88,537` listed pipelines), hybrid native **`Wave32/64`**, under **PortWatch Lab's standardized `2560x1440 -> 3840x2160` (`FSR 3.1.6 Quality`, No Frame Generation, Ray Tracing OFF)** baseline as well as **Hardware Ray Tracing ON (`DXR 1.1` Tier 1.1, live-toggleable `ON <-> OFF` in `F10`)**:
 
@@ -34,7 +37,7 @@ Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.
 
 ### PortWatch Lab Standardized Baseline (`2560x1440 -> 3840x2160`, `FSR 3.1.6 Quality`, No Frame Generation, Ray Tracing OFF)
 
-| Metric / 指标 | Measured Value / 实测数据 (`v0.10.0`, `1440p -> 4K`, No FG, RT OFF — `Ryzen 9 9900X` + `16 GB Single-Channel DDR5-6000` + `RX 7900 XTX`) |
+| Metric / 指标 | Measured Value / 实测数据 (`v0.11.0`, `1440p -> 4K`, No FG, RT OFF — `Ryzen 9 9900X` + `16 GB Single-Channel DDR5-6000` + `RX 7900 XTX`) |
 | :--- | :--- |
 | **Native Frame Rate (Real, No FG)** | **`34.9 FPS` avg** across PresentMon 75s open-world street benchmark (`2,611` frames; up to **`38.7–58.6 FPS` native** in light exterior/interiors) |
 | **Hardware Ray Tracing ON (`1440p -> 4K`, No FG)** | **`33.1 FPS` avg / `19.7 FPS` PresentMon 1% Low** (`2,480` frames / 74.9s; **`31.5 FPS` avg / `78.5 FPS` peak** across 47-min continuous `FSR 4.1.2` + `DXR 1.1` endurance play) |
@@ -78,12 +81,12 @@ Originally derived from open-source `GPL-3.0-or-later` community compatibility-l
 
 ### Using Prebuilt Release / 使用发行包（推荐普通玩家）
 1. Download `Kestrel-Next-v*-win64.zip` from [**Releases**](../../releases) and extract it to an SSD folder.
-2. Double-click **`start-kestrel-next.cmd`** — on first launch it will pop up a folder picker to select your game directory (and save it to `game_dir.txt` for one-click startup next time).
+2. Double-click **`start-kestrel-next.cmd`** (or **`start-kestrel-next-vr.cmd`** with SteamVR / Virtual Desktop / Quest Link running for OpenXR PCVR) — on first launch it will pop up a folder picker to select your game directory (and save it to `game_dir.txt` for one-click startup next time).
 
 ```powershell
-# Or pass -GameDir / -SeriesX from PowerShell:
+# Or pass -GameDir / -SeriesX / -Vr from PowerShell:
 .\start-kestrel-next.ps1 -GameDir "D:\Games\YourTitleFolder"
-.\start-kestrel-next.ps1 -SeriesX
+.\start-kestrel-next.ps1 -SeriesX -Vr -VrStereo hybrid
 ```
 
 ### Default PC Controls & In-Game Hotkeys / 默认键鼠按键与快捷键
@@ -104,6 +107,7 @@ Originally derived from open-source `GPL-3.0-or-later` community compatibility-l
 | **`F6`** | Toggle Mouse Cursor Capture（锁定/释放鼠标光标） |
 | **`[` / `]`** | Decrease / Increase 1:1 Mouse Sensitivity（实时微调鼠标灵敏度） |
 | **`Alt + Enter`** | Toggle Borderless / Windowed Mode（切换无边框全屏/窗口化） |
+| **`F11` · `Ctrl + F11` (VR Mode)** | Recenter 6DoF VR View (`F11`) · Switch `Immersive 6DoF <-> 3D Cinema Screen` (`Ctrl + F11`)（VR 视角回正 / 切换沉浸 6DoF 与 3D 巨幕） |
 
 ---
 

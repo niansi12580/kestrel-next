@@ -420,7 +420,15 @@ fn items_on_page(s: &State, page: usize) -> Vec<Item> {
             .filter(|&i| s.opts[i].def.page == Page::Picture)
             .map(Item::Opt)
             .collect(),
-        MenuTab::Controls => CONTROL_ITEMS.into_iter().map(Item::Control).collect(),
+        MenuTab::Controls => CONTROL_ITEMS
+            .into_iter()
+            .map(Item::Control)
+            .chain(
+                (0..s.opts.len())
+                    .filter(|&i| s.opts[i].def.page == Page::Controls)
+                    .map(Item::Opt),
+            )
+            .collect(),
         MenuTab::Untested => (0..s.opts.len())
             .filter(|&i| s.opts[i].def.page == Page::Untested)
             .map(Item::Opt)

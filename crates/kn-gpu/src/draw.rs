@@ -6931,7 +6931,42 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        // For VR: the texture the composite reads, as big as its target (the
+        // interface alone), looked for only when asked.
+        let interface = || -> Option<This> {
+            let shown = crate::resource::host_resource(target as This)?;
+            // SAFETY: a live texture.
+            let size = unsafe { shown.GetDesc() };
+            for stage in &p.stages {
+                for u in &stage.translated().used {
+                    let (RootType::Table, Some(Root::Table(table))) =
+                        (u.root, self.roots_ref(false).get(usize::from(u.slot)))
+                    else {
+                        continue;
+                    };
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let Some(View::Shader(r, _)) = crate::descriptor::view(handle) else {
+                        continue;
+                    };
+                    let r = r as This;
+                    if r.is_null() || r == target as This {
+                        continue;
+                    }
+                    let Some(t) = crate::resource::host_resource(r) else {
+                        continue;
+                    };
+                    // SAFETY: a live texture.
+                    let d = unsafe { t.GetDesc() };
+                    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && (d.Width, d.Height) == (size.Width, size.Height)
+                    {
+                        return Some(r);
+                    }
+                }
+            }
+            None
+        };
+        crate::hudless::before_target_draw(list, target as This, p, triangle, interface);
     }
 
     pub(crate) fn draw(

@@ -2450,8 +2450,16 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        // The high-performance adapter with enhanced barriers (#852).
-        let device = create_host_device()?;
+        // With VR output (`KN_VR=1`): on the adapter the headset's
+        // runtime renders on (`crate::vr`); else the high-performance adapter (#852).
+        let device = match crate::vr::adapter() {
+            Some(adapter) => {
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                device.ok_or_else(windows::core::Error::empty)?
+            }
+            None => create_host_device()?,
+        };
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -2519,6 +2527,9 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        // The headset's session submits to the graphics queue too, so that
+        // the present's copy of the picture and its draw are in order.
+        crate::vr::device_made(&device, &queue);
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -16032,7 +16043,15 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        // With VR output the picture goes through the copy below, which
+        // the layer's own frame generation would skip (`crate::vr`).
+        if crate::vr::active() && crate::dlssfg::asked_count() > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("VR: Kestrel-Next's frame generation is off while VR output is on"));
+        }
+        if !crate::vr::active()
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+        {
             crate::rt::on_present();
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -16115,7 +16134,10 @@ impl Host {
                 })
                 .flatten();
             let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+            // `crate::vr::record`, like the overlay, wants `back` in
+            // `COPY_DEST` and leaves it there.
+            let (to_overlay, to_present) =
+                present_back_end_transitions(state, overlay_shown || crate::vr::active());
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -16129,6 +16151,30 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            // The whole picture, panel and all, for the headset, and for its
+            // two eyes the colour without the interface: the copy taken in
+            // front of the interface's composite, or the first plane where
+            // the interface is a later one (`crate::vr`).
+            if crate::vr::active() {
+                let hudless = if crate::vr::stereo() && over.is_empty() {
+                    crate::hudless::presented(texture)
+                } else {
+                    None
+                };
+                let bare = match (&hudless, over.is_empty()) {
+                    (Some(copied), _) => crate::vr::Bare::Copied(&copied.bare, copied.interface.as_ref()),
+                    (None, false) => crate::vr::Bare::Plane(shown),
+                    (None, true) => crate::vr::Bare::None,
+                };
+                crate::vr::record(&self.device, list, &back, [width, height], format, bare);
+                if let Some(copied) = hudless {
+                    // Until the list that copies from them has run.
+                    retire(copied.bare);
+                    if let Some(interface) = copied.interface {
+                        retire(interface);
+                    }
+                }
+            }
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
@@ -16147,6 +16193,7 @@ impl Host {
                     0
                 }
             };
+            crate::vr::published();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {

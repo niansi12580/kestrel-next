@@ -1,5 +1,11 @@
-//! The title's depth of field, as its programs name it ([`PROGRAMS`]), and the
-//! runtime switch for the `depth_of_field` F10 / `settings.ini` option.
+//! The title's depth of field, as its programs name it ([`PROGRAMS`]), the
+//! runtime switch for the `depth_of_field` F10 / `settings.ini` option, and
+//! its removal in VR ([`crate::vr::depth_of_field_off`]): the compute
+//! composite ([`COMPOSITE`]) is replaced by one that writes the sharp picture
+//! through (`shaders/replace-vr`, read by `crate::shader_replace` only then),
+//! and the passes [`removed`] names are not run. The title's own
+//! `CS_SkipComposite` cannot stand in for it: its table is laid out otherwise,
+//! so run in the composite's place it reads other views than the picture.
 //!
 //! What the containers the title creates its pipelines with say
 //! (`pipeline::created`: the `PS_<name>_<hash>_Wrapped` each holds, and its
@@ -171,6 +177,18 @@ pub fn program(hash: &str) -> Option<&'static Program> {
     PROGRAMS.iter().find(|p| p.hash == hash)
 }
 
+/// The compute composite: the sharp picture blended toward its blurred
+/// copy, by a weight per pixel.
+pub const COMPOSITE: &str = "8bdf68156179f2a0";
+
+/// Whether a pass of this program is not run where the effect is taken out:
+/// the blurs (only the composites read what they make) and the pixel
+/// composites, which put the blur over the scene. The compute composite is
+/// replaced instead: it writes the picture the next pass reads.
+pub fn removed(hash: &str) -> bool {
+    program(hash).is_some_and(|p| p.role == Role::Blur || (p.role == Role::Composite && p.stage == "pixel"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +231,28 @@ mod tests {
             if matches!(p.role, Role::SkipComposite | Role::SkipPrefilter) {
                 assert_eq!(p.stage, "compute", "{}", p.name);
             }
+        }
+    }
+
+    /// Taken out in VR: the blurs and the pixel composites; the compute
+    /// composite replaced, and nothing else.
+    #[test]
+    fn what_is_taken_out() {
+        let gone: Vec<&str> = PROGRAMS.iter().filter(|p| removed(p.hash)).map(|p| p.name).collect();
+        assert_eq!(
+            gone,
+            [
+                "CS_SimpleMainBlur_84889d4c",
+                "CS_MainBlur_446b3af2",
+                "PS_MainBlur_63780026",
+                "PS_Composite_1c84c9be",
+                "PS_CompositeIndirectDrawBlend_b2bfd10d",
+            ]
+        );
+        assert_eq!(program(COMPOSITE).map(|p| (p.role, p.stage)), Some((Role::Composite, "compute")));
+        assert!(!removed(COMPOSITE));
+        for p in PROGRAMS.iter().filter(|p| p.role == Role::AwareResolve) {
+            assert!(!removed(p.hash), "{}", p.name);
         }
     }
 

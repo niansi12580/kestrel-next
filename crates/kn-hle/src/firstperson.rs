@@ -50,6 +50,14 @@ pub fn view_active() -> bool {
     }
 }
 
+/// First person, with the game camera on the player (not a cut scene, a
+/// loading scene that shows the player from outside, or cycled out to
+/// third-person via `V` / pad View): VR's hands and aim on the controllers
+/// apply then only.
+pub fn on_player() -> bool {
+    view_active() && crate::vehicle::camera_on_player()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,24 +68,29 @@ mod tests {
         set(false);
         assert!(!on());
         assert!(!view_active());
+        assert!(!on_player());
 
         set(true);
         assert!(on());
         assert!(view_active(), "falls back to option before view manager runs");
+        assert!(on_player());
 
         // Cycled out to third-person via V / pad View while option remains on.
         set_view_active(false);
         assert!(on());
         assert!(!view_active());
+        assert!(!on_player());
 
         // Cycled back into first-person.
         set_view_active(true);
         assert!(view_active());
+        assert!(on_player());
 
         // Turning option off via F7 / menu clears active state immediately.
         set(false);
         assert!(!on());
         assert!(!view_active());
+        assert!(!on_player());
         reset_view_tracking();
     }
 }

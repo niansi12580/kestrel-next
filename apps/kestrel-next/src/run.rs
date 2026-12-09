@@ -9,6 +9,7 @@ pub fn run(
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
+    vr: bool,
     console: Console,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
@@ -17,6 +18,13 @@ pub fn run(
     use std::sync::Arc;
     use kn_hle::{HleResolver, HostPolicy};
     use kn_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+    if vr {
+        // SAFETY: set at the very beginning of `run()` before any GPU/HLE initialization runs.
+        unsafe {
+            std::env::set_var("KN_VR", "1");
+        }
+    }
 
     // A title that relaunched itself: the old process must be gone first.
     kn_hle::modules::lifecycle::wait_for_previous();
@@ -150,22 +158,11 @@ pub fn run(
         use kn_game::prompts::{Style, hook::Mode};
         let prompts_env = kn_core::env_var("PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let auto_initial = || {
-            if kn_hle::modules::gameinput::playstation_pad_present() {
-                Style::PlayStation
-            } else if kn_hle::modules::gameinput::mnk::enabled()
-                || kn_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                Style::KeyCaps
-            } else {
-                Style::Xbox
-            }
-        };
         let mode = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(Mode::Fixed(Style::PlayStation)),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Mode::Fixed(Style::KeyCaps)),
-            _ => Some(Mode::Dynamic(auto_initial())),
+            _ => Some(Mode::Dynamic(auto_prompt_style())),
         };
         if let Some(mode) = mode {
             if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps)) {
@@ -536,5 +533,98 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("KN_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+fn pick_auto_prompt_style(
+    mode: kn_hle::modules::gameinput::mouse::ControlsMode,
+    mnk_setting_on: bool,
+    ps_pad: impl FnOnce() -> bool,
+    vr_pad: impl FnOnce() -> bool,
+) -> kn_game::prompts::Style {
+    use kn_game::prompts::Style;
+    use kn_hle::modules::gameinput::mouse::ControlsMode;
+
+    match mode {
+        ControlsMode::Mnk => Style::KeyCaps,
+        ControlsMode::Pad => {
+            if ps_pad() {
+                Style::PlayStation
+            } else {
+                Style::Xbox
+            }
+        }
+        ControlsMode::Auto => {
+            if ps_pad() {
+                Style::PlayStation
+            } else if vr_pad() {
+                Style::Xbox
+            } else if mnk_setting_on || mode != ControlsMode::Pad {
+                Style::KeyCaps
+            } else {
+                Style::Xbox
+            }
+        }
+    }
+}
+
+/// The initial prompt style `KN_PROMPTS=auto` picks at start: key caps when
+/// mouse & keyboard is explicitly asked for (`KN_CONTROLS=mnk`) or no controller
+/// is active, PlayStation symbols for a DualSense/DS4, else Xbox prompts. The
+/// VR headset's controllers (`KN_VR_CONTROLLERS`) act as an Xbox gamepad.
+fn auto_prompt_style() -> kn_game::prompts::Style {
+    use kn_hle::modules::gameinput::{self, mouse::ControlsMode};
+    let mode = gameinput::mouse::controls_mode();
+    let style = pick_auto_prompt_style(
+        mode,
+        gameinput::mnk::enabled(),
+        gameinput::playstation_pad_present,
+        kn_hle::vr::pad::wanted,
+    );
+    tracing::info!(
+        controls = match mode {
+            ControlsMode::Mnk => "mnk",
+            ControlsMode::Pad => "pad",
+            ControlsMode::Auto => "auto",
+        },
+        ?style,
+        "prompts: initial auto prompt style"
+    );
+    style
+}
+
+#[cfg(test)]
+mod prompt_style_tests {
+    use kn_game::prompts::Style;
+    use kn_hle::modules::gameinput::mouse::ControlsMode;
+
+    use super::pick_auto_prompt_style;
+
+    #[test]
+    fn vr_controllers_select_xbox_prompts_unless_mnk_is_forced_or_ps_pad_present() {
+        assert_eq!(
+            pick_auto_prompt_style(ControlsMode::Auto, false, || false, || true),
+            Style::Xbox
+        );
+        assert_eq!(
+            pick_auto_prompt_style(ControlsMode::Auto, true, || false, || true),
+            Style::Xbox
+        );
+        assert_eq!(
+            pick_auto_prompt_style(ControlsMode::Auto, false, || true, || true),
+            Style::PlayStation
+        );
+        assert_eq!(
+            pick_auto_prompt_style(ControlsMode::Mnk, false, || false, || true),
+            Style::KeyCaps
+        );
+        assert_eq!(
+            pick_auto_prompt_style(ControlsMode::Auto, false, || false, || false),
+            Style::KeyCaps
+        );
+        assert_eq!(
+            pick_auto_prompt_style(ControlsMode::Pad, false, || false, || false),
+            Style::Xbox
+        );
     }
 }

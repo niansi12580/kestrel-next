@@ -2030,6 +2030,7 @@ mod tests {
 
         // 4. Mouse Right-Stick override (`Alt` / camera-paused minigame) deflects
         //    analog (right_x, right_y) clamped to unit circle and resets on exit.
+        let _guard = lock(&MNK_GLOBAL_TEST_LOCK);
         let prev_cap = CAPTURED.swap(true, Ordering::SeqCst);
         STICK_DX.store(200, Ordering::SeqCst);
         STICK_DY.store(-200, Ordering::SeqCst);
@@ -2131,8 +2132,11 @@ mod tests {
         assert_eq!(eval(&[VK_TAB], VehicleSeat::Driver).buttons, LEFT_SHOULDER);
     }
 
+    static MNK_GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn driving_rmb_engages_precision_aim_without_triggering_lb_weapon_wheel() {
+        let _guard = lock(&MNK_GLOBAL_TEST_LOCK);
         let prev_cap = CAPTURED.swap(true, Ordering::SeqCst);
         let prev_latched = LATCHED.swap(1 << 2, Ordering::SeqCst); // RMB held
         let prev_swallowed = SWALLOWED.swap(0, Ordering::SeqCst);
@@ -2321,6 +2325,7 @@ mod tests {
 
         // Flying with Mouse1 claimed by `flight_fire`: LMB fires RB without bleeding into RT throttle,
         // while unclaimed RMB still drives LT.
+        let _guard = lock(&MNK_GLOBAL_TEST_LOCK);
         let prev_cap = CAPTURED.swap(true, Ordering::SeqCst);
         let prev_latched = LATCHED.swap((1 << 1) | (1 << 2), Ordering::SeqCst);
         let prev_swallowed = SWALLOWED.swap(0, Ordering::SeqCst);

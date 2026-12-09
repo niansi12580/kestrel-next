@@ -331,6 +331,12 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     if *STRETCH.get_or_init(|| kn_core::env_var("KN_STRETCH").is_ok_and(|v| v.trim() == "1")) {
         return None;
     }
+    // In VR the back buffer is what the headset is shown: bars there would be
+    // read as part of the picture (and widen nothing); the desktop mirror is
+    // stretched instead.
+    if crate::vr::active() {
+        return None;
+    }
     let win = crate::host::shown_client_size()?;
     aspect_viewport_for(buf, win)
 }

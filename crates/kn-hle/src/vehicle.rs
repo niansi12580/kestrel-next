@@ -276,6 +276,13 @@ pub(crate) unsafe fn install_checked(base: usize) {
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
     }
+    if crate::vr::enabled() {
+        crate::vr::predict_riding_from(|| seat() != Seat::None);
+        crate::vr::camera_on_player_from(camera_on_player);
+        if crate::vr::pad::wanted() {
+            crate::aimtarget::start(base);
+        }
+    }
     if AC_ATTEMPTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -504,6 +511,28 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
             (false, "gameplay")
         }
     }
+}
+
+/// Whether the title's camera is its gameplay one, on the local player: in
+/// play, and no other camera director (cut scene, script, cinematic)
+/// rendering. VR `immersive` shows the screen otherwise.
+pub fn camera_on_player() -> bool {
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    let base = BASE.load(Ordering::Acquire);
+    let (on, director) = if base == 0 {
+        (true, "unknown")
+    } else if !in_play(base) {
+        (false, "out_of_play")
+    } else {
+        // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals lie in `.data`.
+        let (other, director) = unsafe { cinematic_camera_active_in(base) };
+        (!other, director)
+    };
+    let code = 1 + u8::from(on);
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::info!(on, director, "VR: the game's camera director changed");
+    }
+    on
 }
 
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
@@ -757,6 +786,68 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     unsafe { equipped_weapon_hash_in(base) }
 }
 
+/// The local player's entity, while in play (with VR or a vehicle control on).
+pub fn local_player() -> Option<usize> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: a `.data` global of the image.
+    let player = unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() };
+    ptr_ok(player).then_some(player as usize)
+}
+
+/// In play: the local player's ECS components, by id (the address of one,
+/// if the player has it).
+pub(crate) fn player_components_in_play() -> Option<impl Fn(usize) -> Option<u64>> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the image's local player, pointer-checked.
+    let handle = unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        ((player + 0x9c) as *const u32).read_unaligned()
+    };
+    // SAFETY: as in `ped_comp`.
+    Some(move |comp| unsafe { ped_comp(base, handle, comp) })
+}
+
+/// Copies up to `len` bytes at `at` onto `out`, page by page, stopping at
+/// the first page that can't be read: the count copied.
+pub(crate) fn copy_out(at: u64, len: usize, out: &mut Vec<u8>) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0usize;
+    while done < len {
+        let from = at + done as u64;
+        let chunk = (0x1000 - (from as usize & 0xfff)).min(len - done);
+        let start = out.len();
+        out.resize(start + chunk, 0);
+        let mut got = 0usize;
+        // SAFETY: a copy from this process's own memory into `out`, which
+        // has room; an unreadable page fails the call instead of faulting.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                from as *const core::ffi::c_void,
+                out[start..].as_mut_ptr().cast(),
+                chunk,
+                &mut got,
+            )
+        };
+        if ok == 0 || got != chunk {
+            out.truncate(start);
+            break;
+        }
+        done += chunk;
+    }
+    done
+}
+
 /// Whether `weapon` (an [`equipped_weapon_hash`]) has a variable-zoom rifle scope.
 pub fn is_scoped_rifle(weapon: u32) -> bool {
     SCOPED_RIFLES.contains(&weapon)
@@ -907,5 +998,17 @@ mod tests {
         assert!(is_scoped_rifle(0x05fc_3c11));
         assert!(is_scoped_rifle(0xc734_385a));
         assert!(!is_scoped_rifle(WEAPON_UNARMED_HASH));
+    }
+
+    #[test]
+    fn copy_out_reads_valid_pages_and_stops_at_unmapped_addresses() {
+        let src: Vec<u8> = (0..5000).map(|i| (i & 0xff) as u8).collect();
+        let mut dst = Vec::new();
+        assert_eq!(copy_out(src.as_ptr() as u64, src.len(), &mut dst), src.len());
+        assert_eq!(dst, src);
+
+        let mut bad = Vec::new();
+        assert_eq!(copy_out(0, 64, &mut bad), 0);
+        assert!(bad.is_empty());
     }
 }

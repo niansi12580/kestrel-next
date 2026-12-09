@@ -161,6 +161,26 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.choice.fsr_4" => Some("FSR 4 (画质优先)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1 (高帧率模式)"),
             "menu.default.fsr_version" => Some("自动：支持显卡优先 FSR 4.1.2，否则 3.1.6"),
+            "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
+            "menu.choice.vr_screen" => Some("3D 巨幕"),
+            "menu.choice.vr_hud_panel" => Some("悬浮面板"),
+            "menu.choice.vr_hud_world" => Some("贴合画面"),
+            "setting.vr_mode.label" => Some("VR 显示模式"),
+            "setting.vr_mode.about" => {
+                Some("OpenXR 头显呈现模式（需开启 KN_VR=1）：“沉浸 6DoF”提供全视角立体与头部追踪，“3D 巨幕”在虚拟弧形影院巨幕上呈现立体画面。Ctrl+F11 可实时切换，F11 重新居中。")
+            }
+            "setting.vr_hands.label" => Some("VR 体感双手与独立举枪"),
+            "setting.vr_hands.about" => {
+                Some("在沉浸 VR 第一人称且启用体感手柄时，角色双手与持枪姿态实时跟随 6DoF 手柄，射击弹道与准星沿右手柄指向发射。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.vr_head_look.label" => Some("VR 头部视角追踪"),
+            "setting.vr_head_look.about" => {
+                Some("在沉浸 VR 模式下，头显偏航与俯仰 1:1 驱动游戏镜头转向。设为“关”时仅由摇杆或鼠标控制镜头转向。仅支持游戏版本 1.0.2.1。")
+            }
+            "setting.vr_hud.label" => Some("VR 悬浮 3D 界面"),
+            "setting.vr_hud.about" => {
+                Some("沉浸 VR 下的界面显示方式：“悬浮面板”将屏幕边缘 HUD 与全屏菜单分离至身前透明悬浮立体面板（世界标记保留在场景中）；“贴合画面”将全部界面保留在场景深度平面。")
+            }
             "setting.fov_third_on_foot.label" => Some("视野 (FOV)：第三人称徒步"),
             "setting.fov_third_on_foot.about" => {
                 Some("徒步第三人称镜头的 16:9 水平视野角度（80 至 120 度）。“默认”保持游戏原生视野。仅支持游戏版本 1.0.2.1。")
@@ -277,6 +297,26 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.choice.fsr_4" => Some("FSR 4 (畫質優先)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1 (高幀率模式)"),
             "menu.default.fsr_version" => Some("自動：支援顯示卡優先 FSR 4.1.2，否則 3.1.6"),
+            "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
+            "menu.choice.vr_screen" => Some("3D 巨幕"),
+            "menu.choice.vr_hud_panel" => Some("懸浮面板"),
+            "menu.choice.vr_hud_world" => Some("貼合畫面"),
+            "setting.vr_mode.label" => Some("VR 顯示模式"),
+            "setting.vr_mode.about" => {
+                Some("OpenXR 頭顯呈現模式（需開啟 KN_VR=1）：「沉浸 6DoF」提供全視角立體與頭部追蹤，「3D 巨幕」在虛擬弧形劇院巨幕上呈現立體畫面。Ctrl+F11 可即時切換，F11 重新置中。")
+            }
+            "setting.vr_hands.label" => Some("VR 體感雙手與獨立舉槍"),
+            "setting.vr_hands.about" => {
+                Some("在沉浸 VR 第一人稱且啟用體感手把時，角色雙手與持槍姿態即時跟隨 6DoF 手把，射擊彈道與準星沿右手把指向發射。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.vr_head_look.label" => Some("VR 頭部視角追蹤"),
+            "setting.vr_head_look.about" => {
+                Some("在沉浸 VR 模式下，頭顯偏航與俯仰 1:1 驅動遊戲鏡頭轉向。設為「關」時僅由搖桿或滑鼠控制鏡頭轉向。僅支援遊戲版本 1.0.2.1。")
+            }
+            "setting.vr_hud.label" => Some("VR 懸浮 3D 介面"),
+            "setting.vr_hud.about" => {
+                Some("沉浸 VR 下的介面顯示方式：「懸浮面板」將螢幕邊緣 HUD 與全螢幕選單分離至身前透明懸浮立體面板（世界標記保留在場景中）；「貼合畫面」將全部介面保留在場景深度平面。")
+            }
             "setting.fov_third_on_foot.label" => Some("視野 (FOV)：第三人稱徒步"),
             "setting.fov_third_on_foot.about" => {
                 Some("徒步第三人稱鏡頭的 16:9 水平視野角度（80 至 120 度）。「預設」保持遊戲原生視野。僅支援遊戲版本 1.0.2.1。")
@@ -393,6 +433,26 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.choice.fsr_4" => Some("FSR 4 (Quality)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1 (High-FPS Mode)"),
             "menu.default.fsr_version" => Some("Auto: FSR 4.1.2 on supported GPUs, else 3.1.6"),
+            "menu.choice.vr_immersive" => Some("Immersive 6DoF"),
+            "menu.choice.vr_screen" => Some("3D Cinema Screen"),
+            "menu.choice.vr_hud_panel" => Some("Floating Panel"),
+            "menu.choice.vr_hud_world" => Some("In-World"),
+            "setting.vr_mode.label" => Some("VR Display Mode"),
+            "setting.vr_mode.about" => {
+                Some("OpenXR headset presentation mode when VR is active (KN_VR=1): Immersive 6DoF full view, or a curved 3D Cinema Screen. Ctrl+F11 toggles live; F11 recenters.")
+            }
+            "setting.vr_hands.label" => Some("VR 6DoF Hands & Controller Aim"),
+            "setting.vr_hands.about" => {
+                Some("In immersive first-person VR with motion controllers, poses the player's arms and weapon onto your 6DoF hands and aims shots along the right controller. Game build 1.0.2.1 only.")
+            }
+            "setting.vr_head_look.label" => Some("VR Head Look Tracking"),
+            "setting.vr_head_look.about" => {
+                Some("In immersive VR, turns the gameplay camera 1:1 with headset yaw and pitch. Off leaves camera turning on the controller stick or mouse only. Game build 1.0.2.1 only.")
+            }
+            "setting.vr_hud.label" => Some("VR Floating 3D HUD"),
+            "setting.vr_hud.about" => {
+                Some("In immersive VR, places edge HUD widgets and full-screen menus onto a floating see-through 3D panel while keeping world markers on the scene (Floating Panel), or leaves all UI in-world (In-World).")
+            }
             "setting.fov_third_on_foot.label" => Some("FOV: third person, on foot"),
             "setting.fov_third_on_foot.about" => {
                 Some("Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only.")
@@ -756,6 +816,55 @@ mod tests {
             let zh_val = lookup_in(zh, key).unwrap_or_else(|| panic!("missing zh-CN key {key}"));
             assert!(!en_val.is_empty() && !zh_val.is_empty(), "empty value for {key}");
             assert_ne!(en_val, zh_val, "zh-CN fell back to English for {key}");
+        }
+    }
+
+    #[test]
+    fn vr_settings_and_choices_resolve_in_simplified_traditional_chinese_and_english() {
+        let zh_cn = CATALOGS.iter().find(|c| c.tag == "zh-CN").expect("zh-CN catalog");
+        let zh_tw = CATALOGS.iter().find(|c| c.tag == "zh-TW").expect("zh-TW catalog");
+        let en = &CATALOGS[ENGLISH];
+
+        assert_eq!(lookup_in(zh_cn, "setting.vr_mode.label"), Some("VR 显示模式"));
+        assert_eq!(lookup_in(en, "setting.vr_mode.label"), Some("VR Display Mode"));
+        assert_eq!(lookup_in(zh_cn, "menu.choice.vr_immersive"), Some("沉浸 6DoF"));
+        assert_eq!(lookup_in(en, "menu.choice.vr_immersive"), Some("Immersive 6DoF"));
+        assert_eq!(lookup_in(zh_cn, "menu.choice.vr_screen"), Some("3D 巨幕"));
+        assert_eq!(lookup_in(en, "menu.choice.vr_screen"), Some("3D Cinema Screen"));
+
+        assert_eq!(lookup_in(zh_cn, "setting.vr_hands.label"), Some("VR 体感双手与独立举枪"));
+        assert_eq!(lookup_in(en, "setting.vr_hands.label"), Some("VR 6DoF Hands & Controller Aim"));
+
+        assert_eq!(lookup_in(zh_cn, "setting.vr_head_look.label"), Some("VR 头部视角追踪"));
+        assert_eq!(lookup_in(en, "setting.vr_head_look.label"), Some("VR Head Look Tracking"));
+
+        assert_eq!(lookup_in(zh_cn, "setting.vr_hud.label"), Some("VR 悬浮 3D 界面"));
+        assert_eq!(lookup_in(en, "setting.vr_hud.label"), Some("VR Floating 3D HUD"));
+        assert_eq!(lookup_in(zh_cn, "menu.choice.vr_hud_panel"), Some("悬浮面板"));
+        assert_eq!(lookup_in(en, "menu.choice.vr_hud_panel"), Some("Floating Panel"));
+        assert_eq!(lookup_in(zh_cn, "menu.choice.vr_hud_world"), Some("贴合画面"));
+        assert_eq!(lookup_in(en, "menu.choice.vr_hud_world"), Some("In-World"));
+
+        for key in [
+            "menu.choice.vr_immersive",
+            "menu.choice.vr_screen",
+            "menu.choice.vr_hud_panel",
+            "menu.choice.vr_hud_world",
+            "setting.vr_mode.label",
+            "setting.vr_mode.about",
+            "setting.vr_hands.label",
+            "setting.vr_hands.about",
+            "setting.vr_head_look.label",
+            "setting.vr_head_look.about",
+            "setting.vr_hud.label",
+            "setting.vr_hud.about",
+        ] {
+            let en_val = lookup_in(en, key).unwrap_or_else(|| panic!("missing en key {key}"));
+            let cn_val = lookup_in(zh_cn, key).unwrap_or_else(|| panic!("missing zh-CN key {key}"));
+            let tw_val = lookup_in(zh_tw, key).unwrap_or_else(|| panic!("missing zh-TW key {key}"));
+            assert!(!en_val.is_empty() && !cn_val.is_empty() && !tw_val.is_empty(), "empty value for {key}");
+            assert_ne!(en_val, cn_val, "zh-CN fell back to English for {key}");
+            assert_ne!(en_val, tw_val, "zh-TW fell back to English for {key}");
         }
     }
 }

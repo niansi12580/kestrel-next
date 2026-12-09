@@ -157,7 +157,7 @@ fn now_us() -> u64 {
 }
 
 pub fn active() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    mnk::native_mouse_allowed() && BASE.load(Ordering::Acquire) != 0
 }
 
 /// Refreshes the cached radial-wheel state from the input poll thread.
@@ -241,6 +241,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // The headset's turn (`KN_VR_MODE=immersive`), one to one.
+    if let Some((dh, dp)) = crate::vr::take_head_look(block as usize) {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: as for the mouse below.
+            unsafe { add_look(block, dh, dp, dh.abs() + dp.abs() > 1e-5) };
+        });
+    }
+
     if !mnk::native_mouse_enabled()
         || cached_radial_wheel_active()
         || mnk::mouse_right_stick_override_active()
@@ -256,7 +264,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     crate::vehicle::note_mouse_motion();
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let aim_scale = if mnk::driver_aim_held() { 0.60 } else { 1.0 };
         let sens = crate::modules::gameinput::mouse::apply_scope_sensitivity(
             mnk::mouse_sensitivity() * aim_scale,
@@ -291,12 +298,32 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+            add_look(block, dh, dp, true);
+        }
+    });
+}
+
+/// Adds `(dh, dp)` radians to the look deltas of `block`, and marks it
+/// looked at lately, as a stick that moved (when `mark_looked` holds).
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` whose callee just filled
+/// `+0x00..+0x38`, and the hook is installed ([`BASE`]).
+unsafe fn add_look(block: u64, dh: f32, dp: f32, mark_looked: bool) {
+    if !(dh.is_finite() && dp.is_finite()) {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the caller's promise; `base + ENGINE_TIME_MS` lies inside
+    // mapped `.data`.
+    unsafe {
+        let heading_ptr = (block as *mut u8).cast::<f32>();
+        let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
+        let cur_h = heading_ptr.read_unaligned();
+        let cur_p = pitch_ptr.read_unaligned();
+        heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
+        pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+        if mark_looked && base != 0 {
             // The block's "looked lately" fields, as a stick that moved.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8)
@@ -309,7 +336,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
                 .write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
         }
-    });
+    }
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
@@ -370,11 +397,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = READ_BASE.load(Ordering::Acquire);
     if base == 0 || !gameplay_live_at(base) {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
@@ -710,7 +737,7 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     // (also with mouse and keyboard off at the start: the F10 menu may turn it on; the hook
-    // acts only while it is on, `look_returned`)
+    // acts only while it is on or VR head-look is active, `look_returned`)
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
@@ -720,12 +747,19 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
+    if crate::vr::enabled() {
+        // VR immersive: the title's full-screen select overlay on the
+        // interface panel whole.
+        crate::vr::whole_interface_from(is_radial_wheel_active);
+    }
     // SAFETY: `LOOK_PULL_PROLOGUE` confirmed build 1.0.2.1 and no title thread runs yet.
     unsafe {
         crate::mapmouse::install(base);
         crate::vehicle::install_checked(base);
     }
-    if !mnk::native_mouse_allowed() {
+    let mouse = mnk::native_mouse_allowed();
+    let head = crate::vr::enabled();
+    if !mouse && !head {
         tracing::info!("mouse and keyboard: native mouse camera off (KN_NATIVE_MOUSE=0)");
         return;
     }
@@ -744,7 +778,9 @@ pub unsafe fn install(base: usize) {
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             sens = mnk::mouse_sensitivity(),
             invert_y = mnk::mouse_invert_y(),
-            "mouse and keyboard: native mouse camera hook installed (let go on menus; F6 toggles; [ and ] sensitivity)"
+            mouse,
+            headset = head,
+            "mouse and keyboard: native look camera hook installed (let go on menus; F6 toggles; [ and ] sensitivity)"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);

@@ -196,6 +196,21 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
+    // `shaders/replace-vr`: programs replaced only in VR (the depth of
+    // field's composite, `crates/kn-gpu/src/dof.rs`), compiled into the
+    // folder's `vr` subfolder, which the layer reads over the folder then
+    // (`shader_replace::read_vr`). Sources only, each with both heap layouts.
+    let vr_sources = shaders.join("replace-vr");
+    let mut vr_files: Vec<PathBuf> = std::fs::read_dir(&vr_sources)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    vr_files.sort();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -244,6 +259,38 @@ fn replacements() {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+        }
+    }
+    for path in &vr_files {
+        let Some(name) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".hlsl"))
+        else {
+            failed.push(format!(
+                "{}: shaders/replace-vr holds only <16 hex digits>.<stage>.hlsl",
+                path.display()
+            ));
+            continue;
+        };
+        let Some(profile) = profile(name) else {
+            failed.push(format!(
+                "{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl",
+                path.display()
+            ));
+            continue;
+        };
+        let from = modified(path);
+        for (dir, heap_size) in [
+            (out.join("vr"), 1_000_000),
+            (out.join("vr").join("heap-2097152"), 2_097_152),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((path.as_path(), to, profile, Some(heap_size), "-O3"));
         }
     }
     if !jobs.is_empty() {

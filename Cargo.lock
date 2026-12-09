@@ -207,7 +207,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "kestrel-next"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "kn-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -239,11 +239,11 @@ dependencies = [
 
 [[package]]
 name = "kn-formats"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "kn-game"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "kn-core",
  "kn-formats",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "kn-gpu"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -267,6 +267,7 @@ dependencies = [
  "kn-pipeline",
  "kn-shader",
  "kn-tracy",
+ "openxr",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -278,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "kn-hle"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "kn-core",
@@ -296,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "kn-loader"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -311,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "kn-pe"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "object",
  "thiserror",
@@ -319,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "kn-pipeline"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -330,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "kn-recomp"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "tracing",
  "windows-sys",
@@ -338,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "kn-shader"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "kn-tracy",
@@ -353,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "kn-tracy"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -371,6 +372,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "libmimalloc-sys"
@@ -453,6 +464,26 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openxr"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53770c8f7d3f185bcb577b78f2ed8e33bbf7cdf5cd57fb68b5ec0b4117b79de6"
+dependencies = [
+ "libc",
+ "libloading",
+ "openxr-sys",
+]
+
+[[package]]
+name = "openxr-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "febb5d50cee7b964b69d5b7a810ed9620fc64f41382ffefe05434754c7a48877"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "opus-pure"

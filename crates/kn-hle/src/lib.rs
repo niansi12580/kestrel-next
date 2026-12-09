@@ -28,6 +28,8 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod aimtarget;
+pub mod arms;
 pub mod firstperson;
 pub mod fov;
 mod host;
@@ -49,6 +51,7 @@ pub use kn_gpu::cardmem;
 pub use kn_gpu::cardzones;
 pub use kn_gpu::dlss;
 pub use kn_gpu::dlssfg;
+pub use kn_gpu::vr;
 pub use kn_gpu::ffx;
 pub use kn_gpu::fsr;
 pub use kn_gpu::sharpen;
