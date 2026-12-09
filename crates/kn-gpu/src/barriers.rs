@@ -97,6 +97,7 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -227,7 +228,13 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
-        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_DISPLAYED => {
+            if access == ACCESS_NO_ACCESS {
+                (LAYOUT_COMMON, access, sync)
+            } else {
+                (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL | (sync & SYNC_SPLIT))
+            }
+        }
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)

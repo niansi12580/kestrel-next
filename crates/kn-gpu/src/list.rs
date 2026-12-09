@@ -1986,12 +1986,14 @@ extern "system" fn clear_dsv(
     crate::passrec::clear(list, record.resource as usize, || {
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
+    let Some(dsv) = host.dsv(texture, record.depth_desc().as_ref()) else {
+        return;
+    };
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list

@@ -1684,11 +1684,13 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         } else {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
+            let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
             Some(layer::hand_out_loaded(&layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
+                row_prefix_len: (rows * words * 4) as usize,
             }))
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
@@ -2250,6 +2252,12 @@ static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
 
+/// The number of rows and words per row encoded in the title's width.
+fn row_dimensions(width: u16) -> (u32, u32) {
+    let shift = 8 - (width & 7);
+    (u32::from(width) >> shift, 1 << shift)
+}
+
 /// In place of `tex_rows_u32_read_from_memory_q(object)` 0x14404D770: the
 /// rows of dwords an archetype extension object keeps ({+0x20 capacity,
 /// +0x24 count, +0x28 rows of {count, count, values}}), read once per
@@ -2395,6 +2403,9 @@ extern "system" fn rows_from_memory(object: u64) {
 /// resource object, whose content the title's lists may have changed) is
 /// said by the layer and the title is stopped here.
 fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
+    if let Some(bytes) = layer::placed_row_prefix(handle, len) {
+        return bytes;
+    }
     if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
         && bytes.len() >= len
     {

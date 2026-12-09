@@ -2708,11 +2708,11 @@ impl State {
                 // targets.
                 // shortcut: a view without a description or a format has no
                 // null view to stand for it and is left out, as before.
-                let null = record
-                    .desc()
-                    .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                let desc = record.desc();
+                if !record.resource.is_null()
+                    || desc.is_some_and(|d| d.Format.0 != 0 || d.ViewDimension.0 != 0)
+                {
+                    rtvs.push(host.rtv(rtvs.len() as u32, None, desc.as_ref()));
                 }
                 continue;
             };
@@ -2725,11 +2725,12 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            let handle = host.dsv(texture, record.depth_desc().as_ref())?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(handle)
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.

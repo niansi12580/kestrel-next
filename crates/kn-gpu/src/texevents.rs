@@ -544,6 +544,24 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: 0,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
@@ -735,6 +753,9 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// High-water byte span (`shape.size`) of entries inserted into [`entries`],
+    /// bounding the backward range scan in [`Registry::meeting`].
+    max_size: u64,
 }
 
 impl Registry {
@@ -795,8 +816,15 @@ impl Registry {
 
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        let look_from = start.saturating_sub(self.max_size);
+        let before = self
+            .entries
+            .range(look_from..start)
+            .filter(|(a, e)| e.shape.meets(**a, start, end))
+            .map(|(a, _)| *a);
+        before
+            .chain(self.entries.range(start..end).map(|(a, _)| *a))
+            .collect()
     }
 }
 
@@ -1520,6 +1548,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            r.max_size = r.max_size.max(shape.size as u64);
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -2707,6 +2736,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        r.max_size = r.max_size.max(entry.shape.size as u64);
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
@@ -2748,6 +2778,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
             entry.hosted.leave();
             return false;
         };
+        r.max_size = r.max_size.max(entry.shape.size as u64);
         std::mem::replace(shown, entry).hosted.leave();
         add(HANDLE_SENT, 1);
         true
@@ -2789,7 +2820,11 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
-        if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
+        if r
+            .entries
+            .range(start.saturating_sub(r.max_size)..start)
+            .any(|(a, e)| e.shape.meets(*a, start, end))
+        {
             add(OVERLAP_LEFT, 1);
         }
         let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
@@ -5321,5 +5356,63 @@ mod tests {
             let cap = read.borrow().capacity();
             assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
         });
+    }
+
+    #[test]
+    fn registry_meeting_finds_enclosing_entry_across_smaller_intervening_entry() {
+        let mut big_desc = [0u32; 14];
+        big_desc[0] = 3; // Texture2D
+        big_desc[4] = 256;
+        big_desc[6] = 256;
+        big_desc[7] = 1 | (1 << 16);
+        big_desc[8] = 28; // R8G8B8A8_UNORM (256 KiB)
+        big_desc[9] = 1;
+
+        let mut small_desc = big_desc;
+        small_desc[4] = 16;
+        small_desc[6] = 16; // 16x16 RGBA8
+
+        let big_shape = handle_shape(&big_desc, 0).expect("big shape");
+        let small_shape = handle_shape(&small_desc, 0).expect("small shape");
+        assert!(big_shape.size >= 0x4_0000);
+        assert!(small_shape.size < 0x1_0000);
+
+        let mut r = Registry::default();
+        r.max_size = (big_shape.size as u64).max(small_shape.size as u64);
+        r.entries.insert(
+            0x10_0000,
+            Entry {
+                key: big_desc,
+                first: 0,
+                serial: 1,
+                kind: 0,
+                shape: big_shape,
+                hosted: test_hosted(),
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            },
+        );
+        r.entries.insert(
+            0x11_0000,
+            Entry {
+                key: small_desc,
+                first: 0,
+                serial: 2,
+                kind: 0,
+                shape: small_shape,
+                hosted: test_hosted(),
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            },
+        );
+
+        // Write at 0x13_0000..0x13_1000 sits past the small entry's end, but still
+        // inside the enclosing 256 KiB entry at 0x10_0000..0x14_0000.
+        let hit = r.meeting(0x13_0000, 0x13_1000);
+        assert_eq!(hit, vec![0x10_0000]);
     }
 }

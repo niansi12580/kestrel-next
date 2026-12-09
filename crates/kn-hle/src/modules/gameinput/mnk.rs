@@ -1210,15 +1210,23 @@ extern "system" fn mnk_window_proc(
                 _ => {}
             }
         }
-    } else if enabled() && message == wm::WM_MOUSEWHEEL && mouse_captured() {
-        let delta = ((wparam >> 16) as u16) as i16;
-        let signed = if super::mouse::wheel_invert() {
-            -i32::from(delta)
-        } else {
-            i32::from(delta)
-        };
-        MNK_WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
-        return 0;
+    } else if enabled() {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+        if message == wm::WM_MOUSEWHEEL {
+            if mousehook::is_map_active() && crate::mapmouse::enabled() {
+                return 0;
+            }
+            if mouse_captured() {
+                let delta = ((wparam >> 16) as u16) as i16;
+                let signed = if super::mouse::wheel_invert() {
+                    -i32::from(delta)
+                } else {
+                    i32::from(delta)
+                };
+                MNK_WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                return 0;
+            }
+        }
     }
 
     // SAFETY: forwards to the previous window procedure stored at `register_raw_mouse`.
@@ -1447,6 +1455,9 @@ pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
     };
     if down {
         LATCHED.fetch_or(bit, Ordering::Relaxed);
+        if !mouse_captured() {
+            SWALLOWED.fetch_or(bit, Ordering::Relaxed);
+        }
     } else {
         LATCHED.fetch_and(!bit, Ordering::Relaxed);
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
@@ -1463,6 +1474,7 @@ pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
 pub(crate) fn on_focus_lost() {
     LATCHED.store(0, Ordering::Relaxed);
     DRIVER_AIMING.store(false, Ordering::Relaxed);
+    crate::mapmouse::on_focus_lost();
     apply_capture(false);
 }
 
@@ -1616,8 +1628,10 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let wheel_open = mousehook::cached_radial_wheel_active();
     let game_menu_open =
         !settings_open && !map_open && !wheel_open && mousehook::is_game_menu_active();
-    let release_for_ui =
-        settings_open || map_open || (mousehook::is_menu_or_paused() && !game_menu_open);
+    let release_for_map = map_open && !crate::mapmouse::wheel_only();
+    let release_for_ui = settings_open
+        || release_for_map
+        || (mousehook::is_menu_or_paused() && !game_menu_open && !map_open);
     let active_capture = USER_WANTS.load(Ordering::Relaxed) && focused() && !release_for_ui;
     apply_capture(active_capture);
 
@@ -1719,8 +1733,36 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         && !map_open;
     let left_x = super::mouse::filter_vehicle_steering(k.left_x, steer_active);
 
+    let mut buttons = k.buttons | m.buttons | wheel_btns;
+    let mut left_trigger = left_trigger;
+    let mut right_trigger = right_trigger;
+    if map_open {
+        let map_pad = crate::mapmouse::pad();
+        if map_pad.a {
+            buttons |= A;
+        }
+        if map_pad.b {
+            buttons |= B;
+        }
+        if map_pad.x {
+            buttons |= X;
+        }
+        if map_pad.left_shoulder {
+            buttons |= LEFT_SHOULDER;
+        }
+        if map_pad.right_shoulder {
+            buttons |= RIGHT_SHOULDER;
+        }
+        if map_pad.left_trigger {
+            left_trigger = 1.0;
+        }
+        if map_pad.right_trigger {
+            right_trigger = 1.0;
+        }
+    }
+
     PadState {
-        buttons: k.buttons | m.buttons | wheel_btns,
+        buttons,
         left_trigger,
         right_trigger,
         left_x,

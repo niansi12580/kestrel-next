@@ -38,6 +38,7 @@ fn host_gpu_failed(what: &str) -> ! {
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     kn_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+    kn_gpu::seed_amd_no_live_quads(&dir);
     kn_gpu::shader_cache::use_shader_cache(dir);
 }
 

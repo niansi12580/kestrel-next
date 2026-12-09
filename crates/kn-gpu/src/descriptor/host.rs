@@ -567,7 +567,8 @@ impl HostHeap {
             // the draw of PS_DecorationBlend, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
             // title's hold a plain sampler.
-            let size = count.max(SAMPLERS);
+            let count = count.min(SAMPLERS);
+            let size = SAMPLERS;
             match make(size) {
                 Ok(heap) => {
                     // SAFETY: a live heap; slots inside it.

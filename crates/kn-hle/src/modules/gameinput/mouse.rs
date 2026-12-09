@@ -1041,7 +1041,9 @@ pub fn handle_window_message(
     }
 
     let menu_open = crate::settings::is_open();
-    if menu_open {
+    let map_open = !menu_open && mousehook::is_map_active();
+    let release_ui = menu_open || (map_open && !crate::mapmouse::wheel_only());
+    if release_ui {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
@@ -1054,16 +1056,21 @@ pub fn handle_window_message(
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
+    if !menu_open {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+    }
 
     match message {
         wm::WM_KILLFOCUS => {
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
             false
@@ -1089,6 +1096,7 @@ pub fn handle_window_message(
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed)
+                && !(map_open && !crate::mapmouse::wheel_only())
                 && (controls_mode() == ControlsMode::Mnk
                     || !super::HOST_PAD_USED.load(Ordering::Relaxed))
             {
@@ -1156,6 +1164,9 @@ pub fn handle_window_message(
             if menu_open {
                 let delta = ((wparam >> 16) as u16) as i16;
                 crate::settings::on_mouse_wheel(i32::from(delta));
+                return true;
+            }
+            if map_open && crate::mapmouse::enabled() {
                 return true;
             }
             if CAPTURED.load(Ordering::Relaxed) {
@@ -1933,6 +1944,31 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
         (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+    }
+
+    if map_open {
+        let map_pad = crate::mapmouse::pad();
+        if map_pad.a {
+            buttons |= A;
+        }
+        if map_pad.b {
+            buttons |= B;
+        }
+        if map_pad.x {
+            buttons |= X;
+        }
+        if map_pad.left_shoulder {
+            buttons |= LEFT_SHOULDER;
+        }
+        if map_pad.right_shoulder {
+            buttons |= RIGHT_SHOULDER;
+        }
+        if map_pad.left_trigger {
+            left_trigger = 1.0;
+        }
+        if map_pad.right_trigger {
+            right_trigger = 1.0;
+        }
     }
 
     PadState {

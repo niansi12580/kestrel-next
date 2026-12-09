@@ -58,25 +58,11 @@ const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
-const MAP_INPUT_HANDLER_VTABLE: usize = 0x061b_ae50;
-const MAP_UPDATE_ENTRY: usize = 0x0232_2ea0;
-const MAP_UPDATE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
-const MAP_BIND_INPUT: usize = 0x0232_3df0;
-const MAP_BIND_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
-const MAP_UNBIND_INPUT: usize = 0x0232_2a20;
-const MAP_UNBIND_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
-const MAP_UNBIND_CHECK: [u8; 10] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x83, 0x79, 0x48, 0x00];
-const MAP_DTOR_ENTRY: usize = 0x0232_2dc0;
-const MAP_DTOR_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
-const MAP_UPDATE_STALE_US: u64 = 250_000;
-
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once its bytes are known to be build 1.0.2.1 (for the read-only checks).
 static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
-static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
-static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
 /// Cached radial-wheel flag refreshed on the input poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -494,138 +480,10 @@ pub fn is_game_menu_active() -> bool {
     false
 }
 
-unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
-    if !ptr_ok(holder) {
-        return None;
-    }
-    // SAFETY: a validated widget holder (`+0x10` holds `fwuiWidget*`).
-    let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
-    ptr_ok(w).then_some(w)
-}
-
-unsafe fn is_widget_visible(w: u64) -> bool {
-    if !ptr_ok(w) {
-        return false;
-    }
-    // SAFETY: a validated `fwuiWidget*`: vtable pointer and visibility bytes.
-    unsafe {
-        let vtbl = (w as *const u64).read_unaligned();
-        if !ptr_ok(vtbl) {
-            return false;
-        }
-        let flags = ((w + 0x148) as *const u32).read_unaligned();
-        (flags & 0x400) == 0
-            && ((w + 0x153) as *const u8).read() == 1
-            && ((w + 0x155) as *const u8).read() == 1
-    }
-}
-
-unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
-    if base == 0 || !ptr_ok(handler) {
-        return false;
-    }
-    // SAFETY: pointer-validated; vtable, active byte (`+0x3c`) and live input binding (`+0x48`).
-    unsafe {
-        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
-            return false;
-        }
-        if ((handler + 0x3c) as *const u8).read() == 0 {
-            return false;
-        }
-        ptr_ok(((handler + 0x48) as *const u64).read_unaligned())
-    }
-}
-
 /// Whether the title's interactive world map is open and updating (and the
 /// F10 settings overlay is closed).
 pub fn is_map_active() -> bool {
-    let base = READ_BASE.load(Ordering::Acquire);
-    if base == 0 || crate::settings::is_open() {
-        return false;
-    }
-    let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
-    let last = LAST_MAP_UPDATE_US.load(Ordering::Acquire);
-    let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
-    // SAFETY: `READ_BASE` is set only for build 1.0.2.1; pointers validated before each read.
-    unsafe {
-        if !recent || !is_map_handler_bound(base, handler) {
-            return false;
-        }
-        let Some(map_cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
-        else {
-            return false;
-        };
-        is_widget_visible(map_cam)
-            && ptr_ok(((map_cam + 0x1c0) as *const u64).read_unaligned())
-    }
-}
-
-fn forget_map() {
-    LIVE_MAP_HANDLER.store(0, Ordering::Release);
-    LAST_MAP_UPDATE_US.store(0, Ordering::Release);
-}
-
-unsafe extern "C" fn map_update_or_bind_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers.
-    let handler = unsafe { (*regs).rcx };
-    let base = READ_BASE.load(Ordering::Acquire);
-    if base == 0 || !ptr_ok(handler) {
-        return;
-    }
-    // SAFETY: pointer-validated; vtable checked before binding.
-    unsafe {
-        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
-            return;
-        }
-        if is_map_handler_bound(base, handler) {
-            LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
-            LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
-        } else if LIVE_MAP_HANDLER.load(Ordering::Relaxed) == handler as usize {
-            forget_map();
-        }
-    }
-}
-
-unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers.
-    let handler = unsafe { (*regs).rcx as usize };
-    if handler != 0 && LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
-        forget_map();
-    }
-}
-
-unsafe fn install_map_observers(base: usize) {
-    if bytes(base, MAP_UPDATE_ENTRY, MAP_UPDATE_PROLOGUE.len()) != MAP_UPDATE_PROLOGUE
-        || bytes(base, MAP_BIND_INPUT, MAP_BIND_PROLOGUE.len()) != MAP_BIND_PROLOGUE
-        || bytes(base, MAP_DTOR_ENTRY, MAP_DTOR_PROLOGUE.len()) != MAP_DTOR_PROLOGUE
-    {
-        return;
-    }
-    // SAFETY: caller verified `base` is mapped and no title thread runs yet; `hook_entry` checks prologues.
-    unsafe {
-        let _ = callhook::hook_entry(
-            base + MAP_UPDATE_ENTRY,
-            &MAP_UPDATE_PROLOGUE,
-            map_update_or_bind_entered,
-        );
-        let _ = callhook::hook_entry(
-            base + MAP_BIND_INPUT,
-            &MAP_BIND_PROLOGUE,
-            map_update_or_bind_entered,
-        );
-        if bytes(base, MAP_UNBIND_INPUT, MAP_UNBIND_CHECK.len()) == MAP_UNBIND_CHECK {
-            let _ = callhook::hook_entry(
-                base + MAP_UNBIND_INPUT,
-                &MAP_UNBIND_PROLOGUE,
-                map_unbind_or_dtor_entered,
-            );
-        }
-        let _ = callhook::hook_entry(
-            base + MAP_DTOR_ENTRY,
-            &MAP_DTOR_PROLOGUE,
-            map_unbind_or_dtor_entered,
-        );
-    }
+    crate::mapmouse::is_map_active()
 }
 
 /// An entity's component from a `(stride, map, pools)` table.
@@ -864,7 +722,7 @@ pub unsafe fn install(base: usize) {
     READ_BASE.store(base, Ordering::Release);
     // SAFETY: `LOOK_PULL_PROLOGUE` confirmed build 1.0.2.1 and no title thread runs yet.
     unsafe {
-        install_map_observers(base);
+        crate::mapmouse::install(base);
         crate::vehicle::install_checked(base);
     }
     if !mnk::native_mouse_allowed() {

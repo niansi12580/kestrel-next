@@ -25,7 +25,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// `ID3D12Device15`.
@@ -104,6 +104,46 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+fn element_view_end(first: u64, count: u32, element: u64) -> Option<u64> {
+    first.checked_add(u64::from(count))?.checked_mul(element)
+}
+
+fn null_buffer_srv_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut null = *desc;
+    // SAFETY: the caller's view is a buffer's.
+    let mut buf = unsafe { desc.Anonymous.Buffer };
+    buf.FirstElement = 0;
+    buf.NumElements = 1;
+    if null.Format == DXGI_FORMAT_UNKNOWN
+        && buf.StructureByteStride == 0
+        && (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) == 0
+    {
+        null.Format = DXGI_FORMAT_R32_FLOAT;
+    }
+    null.Anonymous.Buffer = buf;
+    null
+}
+
+fn byte_offset_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> Option<Desc> {
+    if element == 0 {
+        return None;
+    }
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let offset = view.FirstElement.checked_mul(element)?;
+    let size = u64::from(view.NumElements).checked_mul(element)?;
+    offset.checked_add(size)?;
+    Some(Desc {
+        format: desc.Format,
+        dimension: BYTE_OFFSET,
+        mapping: desc.Shader4ComponentMapping,
+        offset,
+        size,
+        stride: view.StructureByteStride,
+        flags: view.Flags,
+    })
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -123,20 +163,21 @@ pub(crate) fn srv(
         // It is made a null view instead, said once.
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
-        let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
-        if element > 0 && end > LIMIT {
+        let end = element_view_end(view.FirstElement, view.NumElements, element);
+        if element > 0 && end.is_none_or(|e| e > LIMIT) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
-                    end = format_args!("{end:#x}"),
+                    end = ?end,
                     first = view.FirstElement,
                     count = view.NumElements,
                     element,
                     "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
                 );
             });
-            // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None, Some(desc), at) };
+            let null_desc = null_buffer_srv_desc(desc);
+            // SAFETY: a sanitized null view of the same kind into a slot of a heap of ours.
+            unsafe { device.CreateShaderResourceView(None, Some(&null_desc), at) };
             crate::shows::wrote(at, None, "as a null buffer view");
             return;
         }
@@ -145,16 +186,23 @@ pub(crate) fn srv(
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return;
     };
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
-    let by_bytes = Desc {
-        format: desc.Format,
-        dimension: BYTE_OFFSET,
-        mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
-        stride: view.StructureByteStride,
-        flags: view.Flags,
+    let Some(by_bytes) = byte_offset_desc(desc, element) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                first = view.FirstElement,
+                count = view.NumElements,
+                element,
+                "buffer view by byte offset overflowed 64-bit byte bounds: made null (said once)"
+            );
+        });
+        let null_desc = null_buffer_srv_desc(desc);
+        // SAFETY: a sanitized null view into a slot of a heap of ours.
+        unsafe { device.CreateShaderResourceView(None, Some(&null_desc), at) };
+        crate::shows::wrote(at, None, "as a null buffer view");
+        return;
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
@@ -174,5 +222,63 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+    fn make_buffer_srv(
+        format: DXGI_FORMAT,
+        first: u64,
+        count: u32,
+        stride: u32,
+        raw: bool,
+    ) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: stride,
+                    Flags: if raw {
+                        D3D12_BUFFER_SRV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_SRV_FLAG_NONE
+                    },
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn byte_offset_desc_rejects_overflow_and_computes_exact_64bit_spans() {
+        let valid = make_buffer_srv(DXGI_FORMAT_R32_TYPELESS, 0x1_0000_0000, 64, 0, true);
+        let d = byte_offset_desc(&valid, 4).expect("64-bit byte offset should succeed");
+        assert_eq!(d.offset, 0x4_0000_0000);
+        assert_eq!(d.size, 256);
+
+        let overflow_mul = make_buffer_srv(DXGI_FORMAT_UNKNOWN, u64::MAX / 8 + 2, 4, 16, false);
+        assert!(byte_offset_desc(&overflow_mul, 16).is_none());
+
+        let overflow_end = make_buffer_srv(DXGI_FORMAT_R32_FLOAT, u64::MAX / 4, 4, 0, false);
+        assert!(byte_offset_desc(&overflow_end, 4).is_none());
+        assert!(element_view_end(u64::MAX, 1, 4).is_none());
+    }
+
+    #[test]
+    fn null_buffer_srv_desc_clamps_out_of_range_offsets_to_single_element_zero() {
+        let huge = make_buffer_srv(DXGI_FORMAT_R32_TYPELESS, 0x2_0000_0000, 0x1000, 0, true);
+        let null = null_buffer_srv_desc(&huge);
+        let buf = unsafe { null.Anonymous.Buffer };
+        assert_eq!(buf.FirstElement, 0);
+        assert_eq!(buf.NumElements, 1);
+        assert_eq!(null.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(buf.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
     }
 }

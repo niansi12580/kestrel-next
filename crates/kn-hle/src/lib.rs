@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 pub mod firstperson;
 pub mod fov;
 mod host;
+pub mod mapmouse;
 pub mod modules;
 pub mod mousehook;
 mod registry;
@@ -113,4 +114,16 @@ impl ImportResolver for HleResolver {
             None => Resolution::Missing,
         }
     }
+}
+
+/// Logs and aborts when an `after_stub` hook (`mapmouse`, `vehicle`, `mousehook`)
+/// runs on a thread with no pending call frame recorded on its thread-local stack.
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = format!(
+        "kestrel-next: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        std::thread::current().name().unwrap_or("?")
+    );
+    tracing::error!("{text}");
+    kn_loader::log_crash(&text);
+    std::process::abort();
 }
