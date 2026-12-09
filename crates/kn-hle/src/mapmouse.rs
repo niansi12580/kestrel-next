@@ -166,6 +166,7 @@ static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// Set once the mouse moves or clicks on the open map.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RELEASE_CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
@@ -712,6 +713,13 @@ struct Held {
     dragged: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureOp {
+    None,
+    Set,
+    Release,
+}
+
 #[derive(Debug)]
 struct Ui {
     on_map: bool,
@@ -738,25 +746,20 @@ impl Ui {
         }
     }
 
-    fn release_win_capture(&mut self) {
+    /// Marks Win32 capture for release without calling `ReleaseCapture` under `UI`'s lock
+    /// (`ReleaseCapture` synchronously dispatches `WM_CAPTURECHANGED` on the window thread).
+    fn take_release_capture(&mut self) -> CaptureOp {
         if self.win_capture {
             self.win_capture = false;
-            // SAFETY: releases Win32 drag capture on the window thread if held.
-            unsafe {
-                let _ = km::ReleaseCapture();
-            }
+            CaptureOp::Release
+        } else {
+            CaptureOp::None
         }
-    }
-
-    fn clear_drags(&mut self) {
-        self.lmb = None;
-        self.mmb = None;
-        self.release_win_capture();
     }
 
     /// Drops stale held state if `WM_MOUSEMOVE`'s `wparam` reports the button
     /// was already released outside our message stream.
-    fn reconcile_button_mask(&mut self, wparam: usize) {
+    fn reconcile_button_mask(&mut self, wparam: usize) -> CaptureOp {
         if self.lmb.is_some() && (wparam & MK_LBUTTON_MASK) == 0 {
             self.lmb = None;
         }
@@ -764,7 +767,9 @@ impl Ui {
             self.mmb = None;
         }
         if self.lmb.is_none() && self.mmb.is_none() {
-            self.release_win_capture();
+            self.take_release_capture()
+        } else {
+            CaptureOp::None
         }
     }
 
@@ -777,20 +782,17 @@ impl Ui {
         });
     }
 
-    fn sync(&mut self, on_map: bool) -> bool {
+    fn sync(&mut self, on_map: bool, down_buttons: (bool, bool, bool)) -> (bool, CaptureOp) {
+        let mut cap = CaptureOp::None;
         if on_map != self.on_map {
-            self.release_win_capture();
+            cap = self.take_release_capture();
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
-                // SAFETY: plain key state queries.
-                let down = |vk: u16| unsafe { km::GetAsyncKeyState(i32::from(vk)) < 0 };
-                self.swallow_lmb = down(0x01);
-                self.swallow_rmb = down(0x02);
-                self.swallow_mmb = down(0x04);
+                (self.swallow_lmb, self.swallow_rmb, self.swallow_mmb) = down_buttons;
             }
         }
-        on_map
+        (on_map, cap)
     }
 
     fn moved(&mut self, x: i32, y: i32, norm: [f32; 2]) -> Option<(i32, i32, [f32; 2])> {
@@ -818,6 +820,9 @@ impl Ui {
 }
 
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
+    if hwnd.is_null() {
+        return None;
+    }
     let mut rect = RECT::default();
     // SAFETY: plain query on a live window.
     if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
@@ -851,122 +856,220 @@ fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     }
 }
 
+fn async_mouse_buttons_down() -> (bool, bool, bool) {
+    // SAFETY: plain Win32 key-state queries.
+    unsafe {
+        (
+            km::GetAsyncKeyState(0x01) < 0,
+            km::GetAsyncKeyState(0x02) < 0,
+            km::GetAsyncKeyState(0x04) < 0,
+        )
+    }
+}
+
+/// Pure lock-isolated message state machine returning any deferred Win32 capture operation
+/// so `SetCapture` / `ReleaseCapture` (which synchronously dispatch `WM_CAPTURECHANGED` to
+/// `WndProc`) never execute while `UI` or `DRAG_STEP` is held.
+fn process_message_state(
+    can_capture_hwnd: bool,
+    on_map_now: bool,
+    down_buttons: (bool, bool, bool),
+    pre_norm: Option<[f32; 2]>,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    now: u64,
+) -> CaptureOp {
+    let (x, y) = (
+        (lparam & 0xffff) as i16 as i32,
+        ((lparam >> 16) & 0xffff) as i16 as i32,
+    );
+    let mut cap_op;
+    let mut clear_drag_step = false;
+    let mut queued_drag = None;
+
+    {
+        let mut ui = lock(&UI);
+        let (active, sync_cap) = ui.sync(on_map_now, down_buttons);
+        cap_op = sync_cap;
+        if !active {
+            if cap_op == CaptureOp::Release {
+                clear_drag_step = true;
+            }
+        } else {
+            match message {
+                wm::WM_CANCELMODE | wm::WM_CAPTURECHANGED => {
+                    ui.lmb = None;
+                    ui.mmb = None;
+                    ui.win_capture = false;
+                    clear_drag_step = true;
+                }
+                wm::WM_MOUSEMOVE => {
+                    if !wheel_only() {
+                        let rec_cap = ui.reconcile_button_mask(wparam);
+                        if rec_cap != CaptureOp::None {
+                            cap_op = rec_cap;
+                        }
+                        if let Some(norm) = pre_norm {
+                            CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
+                            CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+                            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                            if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
+                                && (dx != 0 || dy != 0)
+                            {
+                                queued_drag = Some((dx, dy, prev_norm, norm));
+                            }
+                        }
+                    }
+                }
+                wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN if !wheel_only() => {
+                    let norm = pre_norm.unwrap_or_else(cursor_norm);
+                    CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
+                    CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+                    CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                    let held = Some(Held {
+                        origin: (x, y),
+                        last: (x, y),
+                        last_norm: norm,
+                        dragged: false,
+                    });
+                    let accepted = if message == wm::WM_LBUTTONDOWN {
+                        if !ui.swallow_lmb {
+                            ui.lmb = held;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if !ui.swallow_mmb {
+                        ui.mmb = held;
+                        true
+                    } else {
+                        false
+                    };
+                    if accepted && !ui.win_capture && can_capture_hwnd {
+                        ui.win_capture = true;
+                        cap_op = CaptureOp::Set;
+                    }
+                }
+                wm::WM_LBUTTONUP if !wheel_only() => {
+                    ui.swallow_lmb = false;
+                    if let Some(held) = ui.lmb.take()
+                        && !held.dragged
+                    {
+                        ui.push(Press::A, now);
+                    }
+                    if ui.lmb.is_none() && ui.mmb.is_none() {
+                        let rel = ui.take_release_capture();
+                        if rel != CaptureOp::None {
+                            cap_op = rel;
+                        }
+                    }
+                }
+                wm::WM_MBUTTONUP if !wheel_only() => {
+                    ui.swallow_mmb = false;
+                    if let Some(held) = ui.mmb.take()
+                        && !held.dragged
+                    {
+                        ui.push(Press::X, now);
+                    }
+                    if ui.lmb.is_none() && ui.mmb.is_none() {
+                        let rel = ui.take_release_capture();
+                        if rel != CaptureOp::None {
+                            cap_op = rel;
+                        }
+                    }
+                }
+                wm::WM_RBUTTONDOWN if !wheel_only() => {
+                    if !ui.swallow_rmb {
+                        ui.push(Press::B, now);
+                    }
+                }
+                wm::WM_RBUTTONUP if !wheel_only() => ui.swallow_rmb = false,
+                wm::WM_XBUTTONDOWN if !wheel_only() => match (wparam >> 16) & 0xffff {
+                    1 => ui.push(Press::LeftShoulder, now),
+                    2 => ui.push(Press::RightShoulder, now),
+                    _ => {}
+                },
+                wm::WM_MOUSEWHEEL => {
+                    let delta = wheel_delta(wparam, *WHEEL_INVERT);
+                    let only_wheel = *MODE == MapMouse::Wheel;
+                    if !only_wheel {
+                        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                    }
+                    if ZOOM_OK.load(Ordering::Relaxed) && !only_wheel {
+                        WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+                    } else if let Some(press) = wheel_press(delta) {
+                        ui.push(press, now);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if clear_drag_step {
+        *lock(&DRAG_STEP) = None;
+    }
+    if let Some((dx, dy, prev_norm, norm)) = queued_drag {
+        queue_drag(dx, dy, prev_norm, norm);
+    }
+    cap_op
+}
+
 /// Observes Win32 mouse messages on the title window while the world map is open.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if !enabled() || !INTERACTIVE_HOOKED.load(Ordering::Relaxed) {
         return;
     }
-    let mut ui = lock(&UI);
-    if !ui.sync(is_map_active()) {
-        return;
+    if RELEASE_CAPTURE_PENDING.swap(false, Ordering::AcqRel) {
+        // SAFETY: window thread with zero locks held; synchronous `WM_CAPTURECHANGED` is safe.
+        unsafe {
+            let _ = km::ReleaseCapture();
+        }
     }
+    let on_map_now = is_map_active();
+    let down_buttons = if on_map_now {
+        async_mouse_buttons_down()
+    } else {
+        (false, false, false)
+    };
     let (x, y) = (
         (lparam & 0xffff) as i16 as i32,
         ((lparam >> 16) & 0xffff) as i16 as i32,
     );
-    let now = now_us();
-    match message {
-        wm::WM_CANCELMODE | wm::WM_CAPTURECHANGED => {
-            ui.lmb = None;
-            ui.mmb = None;
-            ui.win_capture = false;
-            *lock(&DRAG_STEP) = None;
-        }
-        wm::WM_MOUSEMOVE => {
-            if wheel_only() {
-                return;
-            }
-            ui.reconcile_button_mask(wparam);
-            let Some(norm) = client_norm(hwnd, x, y) else {
-                return;
-            };
-            CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
-            CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-            if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
-                && (dx != 0 || dy != 0)
-            {
-                queue_drag(dx, dy, prev_norm, norm);
-            }
-        }
-        wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN if !wheel_only() => {
-            let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
-            CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
-            CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-            let held = Some(Held {
-                origin: (x, y),
-                last: (x, y),
-                last_norm: norm,
-                dragged: false,
-            });
-            let accepted = if message == wm::WM_LBUTTONDOWN {
-                if !ui.swallow_lmb {
-                    ui.lmb = held;
-                    true
-                } else {
-                    false
-                }
-            } else if !ui.swallow_mmb {
-                ui.mmb = held;
-                true
-            } else {
-                false
-            };
-            if accepted && !ui.win_capture && !hwnd.is_null() {
-                // SAFETY: captures mouse drag messages on the window thread until button-up.
-                unsafe {
-                    km::SetCapture(hwnd);
-                }
-                ui.win_capture = true;
-            }
-        }
-        wm::WM_LBUTTONUP if !wheel_only() => {
-            ui.swallow_lmb = false;
-            if let Some(held) = ui.lmb.take()
-                && !held.dragged
-            {
-                ui.push(Press::A, now);
-            }
-            if ui.lmb.is_none() && ui.mmb.is_none() {
-                ui.release_win_capture();
-            }
-        }
-        wm::WM_MBUTTONUP if !wheel_only() => {
-            ui.swallow_mmb = false;
-            if let Some(held) = ui.mmb.take()
-                && !held.dragged
-            {
-                ui.push(Press::X, now);
-            }
-            if ui.lmb.is_none() && ui.mmb.is_none() {
-                ui.release_win_capture();
-            }
-        }
-        wm::WM_RBUTTONDOWN if !wheel_only() => {
-            if !ui.swallow_rmb {
-                ui.push(Press::B, now);
-            }
-        }
-        wm::WM_RBUTTONUP if !wheel_only() => ui.swallow_rmb = false,
-        wm::WM_XBUTTONDOWN if !wheel_only() => match (wparam >> 16) & 0xffff {
-            1 => ui.push(Press::LeftShoulder, now),
-            2 => ui.push(Press::RightShoulder, now),
-            _ => {}
+    let pre_norm = if on_map_now
+        && matches!(
+            message,
+            wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN
+        )
+    {
+        client_norm(hwnd, x, y)
+    } else {
+        None
+    };
+
+    let cap_op = process_message_state(
+        !hwnd.is_null(),
+        on_map_now,
+        down_buttons,
+        pre_norm,
+        message,
+        wparam,
+        lparam,
+        now_us(),
+    );
+
+    // Execute Win32 capture changes strictly AFTER `UI` and `DRAG_STEP` are unlocked,
+    // because `SetCapture` / `ReleaseCapture` synchronously re-enter `WndProc` with
+    // `WM_CAPTURECHANGED` on the same thread.
+    match cap_op {
+        CaptureOp::None => {}
+        CaptureOp::Set => unsafe {
+            km::SetCapture(hwnd);
         },
-        wm::WM_MOUSEWHEEL => {
-            let delta = wheel_delta(wparam, *WHEEL_INVERT);
-            let only_wheel = *MODE == MapMouse::Wheel;
-            if !only_wheel {
-                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-            }
-            if ZOOM_OK.load(Ordering::Relaxed) && !only_wheel {
-                WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if let Some(press) = wheel_press(delta) {
-                ui.push(press, now);
-            }
-        }
-        _ => {}
+        CaptureOp::Release => unsafe {
+            let _ = km::ReleaseCapture();
+        },
     }
 }
 
@@ -985,13 +1088,22 @@ fn wheel_press(delta: i32) -> Option<Press> {
 
 /// Clears held map-mouse drags and queued deltas when the window loses focus.
 pub(crate) fn on_focus_lost() {
-    let mut ui = lock(&UI);
-    let on_map = ui.on_map;
-    ui.clear_drags();
-    *ui = Ui::new();
-    ui.on_map = on_map;
+    let cap_op = {
+        let mut ui = lock(&UI);
+        let on_map = ui.on_map;
+        let cap = ui.take_release_capture();
+        *ui = Ui::new();
+        ui.on_map = on_map;
+        cap
+    };
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
+    if cap_op == CaptureOp::Release {
+        // SAFETY: `on_focus_lost` runs on the window thread with all locks dropped.
+        unsafe {
+            let _ = km::ReleaseCapture();
+        }
+    }
 }
 
 /// Drains one input poll's active map button/trigger pulses.
@@ -1000,26 +1112,39 @@ pub(crate) fn pad() -> MapPad {
     if !enabled() || !INTERACTIVE_HOOKED.load(Ordering::Relaxed) {
         return pad;
     }
-    let mut ui = lock(&UI);
-    if !ui.sync(is_map_active()) {
-        return pad;
-    }
-    let now = now_us();
-    ui.pulses.retain(|p| {
-        let age = now.saturating_sub(p.start_us);
-        age < PULSE_MAX_US && (age < PULSE_MIN_US || p.polls < PULSE_MIN_POLLS)
-    });
-    for p in &mut ui.pulses {
-        p.polls += 1;
-        match p.press {
-            Press::A => pad.a = true,
-            Press::B => pad.b = true,
-            Press::X => pad.x = true,
-            Press::LeftShoulder => pad.left_shoulder = true,
-            Press::RightShoulder => pad.right_shoulder = true,
-            Press::LeftTrigger => pad.left_trigger = true,
-            Press::RightTrigger => pad.right_trigger = true,
+    let on_map_now = is_map_active();
+    let down_buttons = if on_map_now {
+        async_mouse_buttons_down()
+    } else {
+        (false, false, false)
+    };
+    let (active, cap_op) = {
+        let mut ui = lock(&UI);
+        let (active, cap_op) = ui.sync(on_map_now, down_buttons);
+        if active {
+            let now = now_us();
+            ui.pulses.retain(|p| {
+                let age = now.saturating_sub(p.start_us);
+                age < PULSE_MAX_US && (age < PULSE_MIN_US || p.polls < PULSE_MIN_POLLS)
+            });
+            for p in &mut ui.pulses {
+                p.polls += 1;
+                match p.press {
+                    Press::A => pad.a = true,
+                    Press::B => pad.b = true,
+                    Press::X => pad.x = true,
+                    Press::LeftShoulder => pad.left_shoulder = true,
+                    Press::RightShoulder => pad.right_shoulder = true,
+                    Press::LeftTrigger => pad.left_trigger = true,
+                    Press::RightTrigger => pad.right_trigger = true,
+                }
+            }
         }
+        (active, cap_op)
+    };
+    if !active && cap_op == CaptureOp::Release {
+        *lock(&DRAG_STEP) = None;
+        RELEASE_CAPTURE_PENDING.store(true, Ordering::Release);
     }
     pad
 }
@@ -1196,16 +1321,97 @@ mod tests {
     #[test]
     fn released_button_mask_clears_stale_drag_on_mousemove() {
         let mut ui = Ui::new();
+        ui.win_capture = true;
         ui.lmb = Some(Held {
             origin: (50, 50),
             last: (70, 50),
             last_norm: [0.4, 0.5],
             dragged: true,
         });
-        ui.reconcile_button_mask(MK_LBUTTON_MASK);
+        assert_eq!(ui.reconcile_button_mask(MK_LBUTTON_MASK), CaptureOp::None);
         assert!(ui.lmb.is_some());
-        ui.reconcile_button_mask(0);
+        assert_eq!(ui.reconcile_button_mask(0), CaptureOp::Release);
         assert!(ui.lmb.is_none());
+        assert!(!ui.win_capture);
+    }
+
+    #[test]
+    fn synchronous_reentrant_capturechanged_on_release_or_mousemove_never_deadlocks() {
+        // Simulates Win32 `SetCapture` / `ReleaseCapture` synchronously re-entering
+        // `WndProc` -> `process_message_state(WM_CAPTURECHANGED)` on the same thread.
+        let dispatch_with_reentrant_win32 =
+            |on_map: bool, pre_norm: Option<[f32; 2]>, msg: u32, wparam: usize, x: i16, y: i16| {
+                let lparam = ((y as u16 as isize) << 16) | (x as u16 as isize);
+                let op = process_message_state(
+                    true,
+                    on_map,
+                    (false, false, false),
+                    pre_norm,
+                    msg,
+                    wparam,
+                    lparam,
+                    1_000,
+                );
+                if matches!(op, CaptureOp::Set | CaptureOp::Release) {
+                    // Must acquire `UI` and `DRAG_STEP` cleanly on the same thread without deadlocking.
+                    assert!(UI.try_lock().is_ok(), "UI mutex must not be held across SetCapture/ReleaseCapture");
+                    assert!(
+                        DRAG_STEP.try_lock().is_ok(),
+                        "DRAG_STEP mutex must not be held across SetCapture/ReleaseCapture"
+                    );
+                    if op == CaptureOp::Release {
+                        let nested = process_message_state(
+                            true,
+                            on_map,
+                            (false, false, false),
+                            None,
+                            wm::WM_CAPTURECHANGED,
+                            0,
+                            0,
+                            1_001,
+                        );
+                        assert_eq!(nested, CaptureOp::None);
+                    }
+                }
+                op
+            };
+
+        // 1. LMB drag -> LMB release -> synchronous WM_CAPTURECHANGED.
+        *lock(&UI) = Ui::new();
+        *lock(&DRAG_STEP) = None;
+        assert_eq!(
+            dispatch_with_reentrant_win32(true, Some([0.4, 0.4]), wm::WM_LBUTTONDOWN, MK_LBUTTON_MASK, 100, 100),
+            CaptureOp::Set
+        );
+        assert_eq!(
+            dispatch_with_reentrant_win32(true, Some([0.5, 0.5]), wm::WM_MOUSEMOVE, MK_LBUTTON_MASK, 120, 120),
+            CaptureOp::None
+        );
+        assert!(lock(&DRAG_STEP).is_some());
+        assert_eq!(
+            dispatch_with_reentrant_win32(true, None, wm::WM_LBUTTONUP, 0, 120, 120),
+            CaptureOp::Release
+        );
+
+        // 2. Missed button-up outside window -> WM_MOUSEMOVE with wparam=0 -> synchronous WM_CAPTURECHANGED.
+        assert_eq!(
+            dispatch_with_reentrant_win32(true, Some([0.5, 0.5]), wm::WM_LBUTTONDOWN, MK_LBUTTON_MASK, 120, 120),
+            CaptureOp::Set
+        );
+        assert_eq!(
+            dispatch_with_reentrant_win32(true, Some([0.6, 0.6]), wm::WM_MOUSEMOVE, 0, 140, 140),
+            CaptureOp::Release
+        );
+
+        // 3. Map closing while button still held -> synchronous WM_CAPTURECHANGED.
+        assert_eq!(
+            dispatch_with_reentrant_win32(true, Some([0.5, 0.5]), wm::WM_MBUTTONDOWN, MK_MBUTTON_MASK, 100, 100),
+            CaptureOp::Set
+        );
+        assert_eq!(
+            dispatch_with_reentrant_win32(false, None, wm::WM_MOUSEMOVE, 0, 100, 100),
+            CaptureOp::Release
+        );
     }
 
     #[test]

@@ -25,7 +25,7 @@
 
 ---
 
-## Measured Runtime & Telemetry (`v0.9.4`) / 实测运行表现
+## Measured Runtime & Telemetry (`v0.9.5`) / 实测运行表现
 
 Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.rpf` corpus; `88,537` listed pipelines), hybrid native **`Wave32/64`**, under **PortWatch Lab's standardized `2560x1440 -> 3840x2160` (`FSR 3.1.6 Quality`, No Frame Generation, Ray Tracing OFF)** baseline as well as **Hardware Ray Tracing ON (`DXR 1.1` Tier 1.1, live-toggleable `ON <-> OFF` in `F10`)**:
 
@@ -34,7 +34,7 @@ Measured on a retail open-world Xbox Series X|S title (`26,503`-record `shaders.
 
 ### PortWatch Lab Standardized Baseline (`2560x1440 -> 3840x2160`, `FSR 3.1.6 Quality`, No Frame Generation, Ray Tracing OFF)
 
-| Metric / 指标 | Measured Value / 实测数据 (`v0.9.4`, `1440p -> 4K`, No FG, RT OFF — `Ryzen 9 9900X` + `16 GB Single-Channel DDR5-6000` + `RX 7900 XTX`) |
+| Metric / 指标 | Measured Value / 实测数据 (`v0.9.5`, `1440p -> 4K`, No FG, RT OFF — `Ryzen 9 9900X` + `16 GB Single-Channel DDR5-6000` + `RX 7900 XTX`) |
 | :--- | :--- |
 | **Native Frame Rate (Real, No FG)** | **`34.9 FPS` avg** across PresentMon 75s open-world street benchmark (`2,611` frames; up to **`38.7–58.6 FPS` native** in light exterior/interiors) |
 | **Hardware Ray Tracing ON (`1440p -> 4K`, No FG)** | **`33.1 FPS` avg / `19.7 FPS` PresentMon 1% Low** (`2,480` frames / 74.9s; **`31.5 FPS` avg / `78.5 FPS` peak** across 47-min continuous `FSR 4.1.2` + `DXR 1.1` endurance play) |
