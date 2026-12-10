@@ -3221,6 +3221,7 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
         return;
     };
     kn_hle::settings::lod_scale_at(base + r.scale);
+    kn_hle::settings::lod_metres_at(base + r.metres);
     if kn_hle::settings::live() {
         return;
     }

@@ -187,13 +187,24 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/kestrel-next` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Where the title keeps the LOD metres global (`+0x6b520b0`) derived from
+/// `lod_scale` (`clamp(scale, 0.0, 1.0) * 950.0 + 50.0` at `+0x5edebc0`).
+static LOD_METRES_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
-/// Dynamic multiplier (`0.50..=1.0`, as `f32` bits) driven by `adaptive_lod` (`1.0 / dist_scale`).
-static ADAPTIVE_LOD_FACTOR_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-/// Tracks whether `adaptive_lod` reduced `LOD_SCALE_AT` below `1.0` so returning to `1.0`
-/// restores stock `1.0` cleanly even when `lod_scale` is left at `default`.
-static ADAPTIVE_LOD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Desired quantized clutter/grass tier (`0..=6`) driven by `adaptive_lod`
+/// (`small_cull_threshold` + `grass_lod`; `lod_scale` is never touched by
+/// `adaptive_lod` so 3D tree meshes and distant tree impostors maintain 100%
+/// cross-fade overlap).
+static ADAPTIVE_WANT_TIER: AtomicU8 = AtomicU8::new(0);
+/// Tier currently committed into the title's settings block (`0..=6`).
+static ADAPTIVE_APPLIED_TIER: AtomicU8 = AtomicU8::new(0);
+/// True when `adaptive_lod` was turned `off` (`dist_scale == 1.0`), bypassing
+/// the inter-tier cooldown so stock `1.0` restores on the very next frame.
+static ADAPTIVE_SNAP_OFF: AtomicBool = AtomicBool::new(false);
+/// Per-frame `asking()` cooldown (`0..=45`, ~1.5 s at 30 FPS) preventing rapid
+/// settings-block commits across tier boundaries.
+static ADAPTIVE_COOLDOWN_ASKS: AtomicU8 = AtomicU8::new(0);
 /// Where the title keeps `g_frame_reset_request` in the image (`0` until
 /// `apps/kestrel-next` `hooks.rs` `upscaler_mode` installed it), so live `F10`
 /// changes to `fsr_version` trigger the same frame reset as `upscaler` /
@@ -775,6 +786,10 @@ pub fn load(path: PathBuf) {
     }
     APPLIED.store(false, Ordering::Release);
     LAST_FSR_OVERRIDE.store(u8::MAX, Ordering::Release);
+    ADAPTIVE_WANT_TIER.store(0, Ordering::Release);
+    ADAPTIVE_APPLIED_TIER.store(0, Ordering::Release);
+    ADAPTIVE_SNAP_OFF.store(false, Ordering::Release);
+    ADAPTIVE_COOLDOWN_ASKS.store(0, Ordering::Relaxed);
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.key == "frame_rate" {
@@ -940,6 +955,27 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
+/// Where the title keeps its world LOD metres global (`+0x6b520b0`), in the
+/// image (`kn_game::hooks::LodScale`).
+pub fn lod_metres_at(at: usize) {
+    LOD_METRES_AT.store(at, Ordering::Relaxed);
+}
+
+/// Exact formula of the title's `+0x5edebc0` helper called by
+/// `frame_settings_mgr_apply` (`+0x224361f`) right after writing `lod_scale`:
+/// `clamp(lod_scale, 0.0, 1.0) * 950.0 + 50.0`.
+#[inline]
+fn lod_metres_bits(scale_bits: u32) -> u32 {
+    if scale_bits == 0 {
+        return 0;
+    }
+    let s = f32::from_bits(scale_bits);
+    if !s.is_finite() {
+        return 0;
+    }
+    (s.clamp(0.0, 1.0) * 950.0 + 50.0).to_bits()
+}
+
 /// Where the title keeps `g_frame_reset_request`, in the image
 /// (`kn_game::hooks::UpscalerMode`).
 pub fn reset_request_at(at: usize) {
@@ -1007,52 +1043,69 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
-/// asked for is put back whenever the title has replaced it (its LOD
-/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
-/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
-///
-/// Called at the entry of the settings manager update's condition, which
-/// the title asks every frame in the world, so the correction lands before
-/// the next frame; from a thread's loop when that condition is not watched
-/// (no hook of it in this build).
-/// Updates the live `adaptive_lod` distance divisor (`1.0..=2.20` -> world detail factor
-/// `0.50..=1.00`), applied directly to the title's `LOD_SCALE_AT` global every frame by
-/// [`lod_scale_once`].
-pub fn set_adaptive_lod_dist_scale(dist_scale: f32) {
-    let factor = (1.0 / dist_scale.clamp(1.0, 2.20)).clamp(0.50, 1.0);
-    ADAPTIVE_LOD_FACTOR_BITS.store(factor.to_bits(), Ordering::Relaxed);
+/// Quantizes `dist_scale` (`1.0..=2.20`) into 7 discrete clutter/grass tiers
+/// (`0..=6`, centers `1.00, 1.20, ..., 2.20`) with a `±0.03` deadband around
+/// the midpoint (`±0.13` around `prev_tier`'s center) so frame-time jitter
+/// never oscillates across a tier boundary. Values `<= 1.01` always snap to `0`.
+#[inline]
+pub fn adaptive_tier_with_hysteresis(dist_scale: f32, prev_tier: u8) -> u8 {
+    if !dist_scale.is_finite() || dist_scale <= 1.01 {
+        return 0;
+    }
+    let d = dist_scale.clamp(1.0, 2.20);
+    let prev = prev_tier.min(6);
+    let prev_center = 1.0 + 0.20 * f32::from(prev);
+    if (d - prev_center).abs() <= 0.13 {
+        prev
+    } else {
+        (((d - 1.0) * 5.0).round() as u8).min(6)
+    }
 }
 
+#[inline]
+fn adaptive_grass_factor(tier: u8) -> f64 {
+    (1.0 - f64::from(tier.min(6)) * 0.10).clamp(0.40, 1.0)
+}
+
+#[inline]
+fn adaptive_small_cull_add(tier: u8) -> f64 {
+    f64::from(tier.min(6)) * 0.45
+}
+
+/// Updates the live `adaptive_lod` clutter/grass tier (`0..=6`) from
+/// `dist_scale` (`1.0..=2.20`). Drives `small_cull_threshold` (`+0.00..+2.70`)
+/// and `grass_lod` (`1.00..0.40x`) via [`asking`] (`When::Now`) without ever
+/// lowering `lod_scale`, preserving 100% 3D-mesh-to-impostor cross-fade overlap
+/// on trees, buildings, and SLOD hierarchies.
+pub fn set_adaptive_lod_dist_scale(dist_scale: f32) {
+    let prev = ADAPTIVE_WANT_TIER.load(Ordering::Relaxed);
+    let next = adaptive_tier_with_hysteresis(dist_scale, prev);
+    if !dist_scale.is_finite() || dist_scale <= 1.001 {
+        ADAPTIVE_SNAP_OFF.store(true, Ordering::Release);
+    }
+    if next != prev {
+        ADAPTIVE_WANT_TIER.store(next, Ordering::Release);
+    }
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` (or
+/// `draw_scale`) option explicitly asked for is put back whenever the title
+/// has replaced it (its LOD start-up stores 1.0 at +0x1df504d, a subsystem init
+/// 0.0 at +0x5c7c855, and the per-frame consumer divides by it). Leaves the
+/// title's stock `1.0` (`1000.0 m`) untouched whenever `LOD_WANT == 0`.
 pub fn lod_scale_once() {
-    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
-    if at == 0 {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    if want == 0 {
         return;
     }
-    let base_bits = LOD_WANT.load(Ordering::Relaxed);
-    let factor = f32::from_bits(ADAPTIVE_LOD_FACTOR_BITS.load(Ordering::Relaxed)).clamp(0.50, 1.0);
-    if factor < 0.999 {
-        ADAPTIVE_LOD_ACTIVE.store(true, Ordering::Relaxed);
-        let base = if base_bits != 0 {
-            f32::from_bits(base_bits)
-        } else {
-            1.0
-        };
-        let effective = (base * factor).clamp(0.25, 4.0);
-        let _ = lod_hold(effective.to_bits(), at);
-        return;
-    }
-    if ADAPTIVE_LOD_ACTIVE.swap(false, Ordering::Relaxed) && base_bits == 0 {
-        let _ = lod_hold(1.0f32.to_bits(), at);
-        return;
-    }
-    let Some(was) = lod_hold(base_bits, at) else {
+    let _ = lod_hold(lod_metres_bits(want), LOD_METRES_AT.load(Ordering::Relaxed));
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
     if lod_say(&LOD_SAID) {
         tracing::info!(
             "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
-            f32::from_bits(base_bits),
+            f32::from_bits(want),
             f32::from_bits(was)
         );
     }
@@ -1280,6 +1333,10 @@ fn is_draw_scale_controlled(key: &str) -> bool {
     matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
 
+fn is_adaptive_lod_controlled(key: &str) -> bool {
+    matches!(key, "grass_lod" | "small_cull_threshold")
+}
+
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
     opts.iter()
         .find(|o| o.def.target == Target::DrawScale)
@@ -1292,7 +1349,29 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+#[cfg(test)]
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    // SAFETY: delegated to caller.
+    unsafe { apply_draw_scale_with_adaptive(block, opts, scale, 0) };
+}
+
+/// Applies explicit `draw_scale` (`scale`) together with quantized `adaptive_lod`
+/// (`adaptive_tier` `0..=6`) to un-overridden fields in `block`.
+///
+/// `adaptive_tier` scales **only** `small_cull_threshold` (`+0.00..+2.70`, read by
+/// all 7 viewport cullers for small screen-space props without impostors) and
+/// `grass_lod` (`1.00..0.40x`), leaving `lod_scale` (`0x524` / `0x0A15_E200`) 100%
+/// untouched so 3D tree meshes and distant tree impostors maintain their full
+/// artist-authored cross-fade overlap band.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale_with_adaptive(
+    block: *mut u8,
+    opts: &[Opt],
+    scale: Option<f64>,
+    adaptive_tier: u8,
+) {
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
             continue;
@@ -1300,42 +1379,42 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         let Some(base) = o.title else {
             continue;
         };
-        let val = match scale {
-            None => base,
-            Some(s) => match o.def.key {
-                "lod_scale" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
-                    }
+        let val = match o.def.key {
+            "lod_scale" => match scale {
+                Some(s) if base > 0.0 => (base * s).clamp(0.15, 4.0),
+                _ => base,
+            },
+            "grass_lod" => {
+                let factor = scale.unwrap_or(1.0) * adaptive_grass_factor(adaptive_tier);
+                if (scale.is_some() || adaptive_tier > 0) && base > 0.0 {
+                    (base * factor).clamp(0.10, 4.0)
+                } else {
+                    base
                 }
-                "grass_lod" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.10, 4.0)
-                    } else {
-                        base
-                    }
-                }
-                "small_cull_threshold" => {
-                    if s < 1.0 {
+            }
+            "small_cull_threshold" => {
+                let from_draw = match scale {
+                    Some(s) if s < 1.0 => {
                         if base > 0.0 {
                             (base / s).min(4.0)
                         } else {
                             ((1.0 - s) * 2.5).clamp(0.0, 4.0)
                         }
-                    } else {
-                        base
                     }
+                    _ => base,
+                };
+                if adaptive_tier > 0 {
+                    (from_draw + adaptive_small_cull_add(adaptive_tier)).min(4.0)
+                } else {
+                    from_draw
                 }
-                _ => base,
-            },
+            }
+            _ => base,
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
         if o.def.key == LOD_KEY {
-            // Hold only finite positive values: a base <= 0 is left unscaled above,
-            // and the engine consumer divides by the held global.
+            // Hold only finite positive values asked for by `draw_scale` (never by `adaptive_lod`).
             lod_want(scale.map(|_| val).filter(|v| v.is_finite() && *v > 0.0));
         }
     }
@@ -1357,6 +1436,8 @@ pub unsafe fn applying(block: *mut u8) {
     let external_upscaler = kn_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let draw_scale = draw_scale_value(&s.opts);
+    let had_adaptive = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire) > 0;
+    let adaptive_tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
@@ -1371,10 +1452,10 @@ pub unsafe fn applying(block: *mut u8) {
         };
         match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
             None => {
-                if first
-                    || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
-                {
+                let preserve_title = (draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                    || ((had_adaptive || adaptive_tier > 0)
+                        && is_adaptive_lod_controlled(o.def.key));
+                if first || o.title.is_none() || !preserve_title {
                     o.title = Some(was);
                 }
             }
@@ -1400,10 +1481,11 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
-    if let Some(scale) = draw_scale {
+    ADAPTIVE_APPLIED_TIER.store(adaptive_tier, Ordering::Release);
+    if draw_scale.is_some() || had_adaptive || adaptive_tier > 0 {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
-        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
-        if first {
+        unsafe { apply_draw_scale_with_adaptive(block, &s.opts, draw_scale, adaptive_tier) };
+        if first && let Some(scale) = draw_scale {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
@@ -1458,7 +1540,29 @@ pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let queued = QUEUED.load(Ordering::Acquire);
+    let adaptive_due = if APPLIED.load(Ordering::Acquire) {
+        let want = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+        let applied = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
+        if want == applied {
+            ADAPTIVE_COOLDOWN_ASKS.store(0, Ordering::Relaxed);
+            false
+        } else if want == 0 && ADAPTIVE_SNAP_OFF.load(Ordering::Acquire) {
+            ADAPTIVE_COOLDOWN_ASKS.store(0, Ordering::Relaxed);
+            true
+        } else {
+            let rem = ADAPTIVE_COOLDOWN_ASKS.load(Ordering::Relaxed);
+            if rem > 0 {
+                ADAPTIVE_COOLDOWN_ASKS.store(rem - 1, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        }
+    } else {
+        false
+    };
+    if !queued && !adaptive_due {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1522,14 +1626,27 @@ pub unsafe fn asking(manager: usize) {
             }
         }
     }
+    let want_tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+    let prev_tier = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
+    let adaptive_changed = if adaptive_due && want_tier != prev_tier {
+        recalc_draw_scale = true;
+        Some((prev_tier, want_tier))
+    } else {
+        None
+    };
     if recalc_draw_scale {
         let scale = draw_scale_value(&s.opts);
         // SAFETY: our copy, BLOCK_SIZE bytes.
-        unsafe { apply_draw_scale(block, &s.opts, scale) };
+        unsafe { apply_draw_scale_with_adaptive(block, &s.opts, scale, want_tier) };
     }
     QUEUED.store(false, Ordering::Release);
+    if adaptive_changed.is_some() {
+        ADAPTIVE_APPLIED_TIER.store(want_tier, Ordering::Release);
+        ADAPTIVE_SNAP_OFF.store(false, Ordering::Release);
+        ADAPTIVE_COOLDOWN_ASKS.store(45, Ordering::Relaxed);
+    }
     drop(guard);
-    if given.is_empty() {
+    if given.is_empty() && adaptive_changed.is_none() {
         return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
@@ -1543,16 +1660,25 @@ pub unsafe fn asking(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
-    println!(
-        "settings       given at once to the title's settings manager ({}): {}{}",
-        thread(),
-        given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
-        }
-    );
+    if !given.is_empty() {
+        println!(
+            "settings       given at once to the title's settings manager ({}): {}{}",
+            thread(),
+            given.join(", "),
+            if changed & 1 != 0 {
+                ""
+            } else {
+                "; it took no change"
+            }
+        );
+    } else if let Some((from, to)) = adaptive_changed {
+        tracing::debug!(
+            from_tier = from,
+            to_tier = to,
+            changed = (changed & 1 != 0),
+            "adaptive_lod: updated small_cull_threshold & grass_lod tier"
+        );
+    }
     drop(copy);
 }
 
@@ -1865,5 +1991,59 @@ mod tests {
         assert_eq!(display_choice(Target::VrHud, "panel"), "Floating Panel");
         assert_eq!(display_choice(Target::VrHud, "world"), "In-World");
         kn_core::i18n::set_language(Some(prev_lang));
+    }
+
+    #[test]
+    fn adaptive_lod_scales_clutter_and_grass_without_touching_tree_lod_scale() {
+        // Hysteresis holds steady across ±0.12 jitter and snaps cleanly to 0 at <= 1.01.
+        assert_eq!(adaptive_tier_with_hysteresis(1.00, 0), 0);
+        assert_eq!(adaptive_tier_with_hysteresis(1.12, 0), 0);
+        assert_eq!(adaptive_tier_with_hysteresis(1.15, 0), 1);
+        assert_eq!(adaptive_tier_with_hysteresis(1.32, 1), 1);
+        assert_eq!(adaptive_tier_with_hysteresis(1.34, 1), 2);
+        assert_eq!(adaptive_tier_with_hysteresis(1.28, 2), 2);
+        assert_eq!(adaptive_tier_with_hysteresis(2.20, 2), 6);
+        assert_eq!(adaptive_tier_with_hysteresis(1.00, 6), 0);
+
+        // LOD metres helper matches title +0x5edebc0: clamp(scale, 0.0, 1.0) * 950.0 + 50.0.
+        assert_eq!(f32::from_bits(lod_metres_bits(1.0f32.to_bits())), 1000.0);
+        assert_eq!(f32::from_bits(lod_metres_bits(0.5f32.to_bits())), 525.0);
+        assert_eq!(f32::from_bits(lod_metres_bits(2.0f32.to_bits())), 1000.0);
+
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let lod_def = find("lod_scale");
+        let grass_def = find("grass_lod");
+        let cull_def = find("small_cull_threshold");
+
+        let opts = vec![
+            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+            Opt { def: grass_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+            Opt { def: cull_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+        ];
+
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+
+        unsafe {
+            put(block, lod_def.target, 1.0);
+            put(block, grass_def.target, 1.0);
+            put(block, cull_def.target, 1.0);
+
+            // Max adaptive tier (6): small_cull_threshold rises 1.0 -> 3.7, grass_lod drops 1.0 -> 0.4,
+            // while lod_scale stays strictly 1.0 so tree 3D-to-impostor overlap is 100% preserved.
+            apply_draw_scale_with_adaptive(block, &opts, None, 6);
+            assert!((get(block, lod_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert!((get(block, grass_def.target).unwrap() - 0.4).abs() < 1e-6);
+            assert!((get(block, cull_def.target).unwrap() - 3.7).abs() < 1e-6);
+            assert_eq!(opts[0].title, Some(1.0));
+            assert_eq!(opts[1].title, Some(1.0));
+            assert_eq!(opts[2].title, Some(1.0));
+
+            // Returning to tier 0 restores grass_lod and small_cull_threshold to 1.0.
+            apply_draw_scale_with_adaptive(block, &opts, None, 0);
+            assert!((get(block, lod_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert!((get(block, grass_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
+        }
     }
 }

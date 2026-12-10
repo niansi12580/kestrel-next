@@ -14579,8 +14579,16 @@ pub fn adaptive_lod_status() -> String {
         return String::new();
     }
     let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
-    let world_factor = (1.0 / scale).clamp(0.50, 1.0);
-    format!("target {target} FPS · world detail {world_factor:.2}x (distant scale {scale:.2}x)")
+    let tier = if scale <= 1.01 {
+        0u8
+    } else {
+        (((scale.clamp(1.0, 2.20) - 1.0) * 5.0).round() as u8).min(6)
+    };
+    let cull_add = f32::from(tier) * 0.45;
+    let grass_factor = (1.0 - f32::from(tier) * 0.10).clamp(0.40, 1.0);
+    format!(
+        "target {target} FPS · clutter tier {tier}/6 (small cull +{cull_add:.2}, grass {grass_factor:.2}x, trees 1.00x)"
+    )
 }
 
 fn step_adaptive_lod(frame_us: u32, frame_draws: u64) {
@@ -14879,11 +14887,20 @@ impl Meter {
             let alod_target = ADAPTIVE_LOD_TARGET_FPS.load(Ordering::Relaxed);
             if alod_target > 0 {
                 let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
-                let world_factor = (1.0 / scale).clamp(0.50, 1.0);
+                let tier = if scale <= 1.01 {
+                    0u8
+                } else {
+                    (((scale.clamp(1.0, 2.20) - 1.0) * 5.0).round() as u8).min(6)
+                };
+                let cull_add = f32::from(tier) * 0.45;
+                let grass_factor = (1.0 - f32::from(tier) * 0.10).clamp(0.40, 1.0);
                 tracing::info!(
                     target_fps = alod_target,
                     native_fps = format_args!("{fps:.1}"),
-                    world_lod_factor = format_args!("{world_factor:.2}"),
+                    tier,
+                    small_cull_add = format_args!("+{cull_add:.2}"),
+                    grass_factor = format_args!("{grass_factor:.2}"),
+                    tree_lod_factor = "1.00",
                     dist_scale = format_args!("{scale:.2}"),
                     "adaptive_lod: active"
                 );
