@@ -642,10 +642,37 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Replacements transpiled directly from the translator's BYTES_IN_HEAP-aware
+/// and half-view-aware DXIL (pure uniform `t252`/`t253`/CBV load hoisting with
+/// bit-identical arithmetic) preserve the translation's exact `half_views` and
+/// `slot_views` fast paths. Set `KN_OPT_SHADER_PACK=0` to disable them for A/B
+/// comparison against stock `kn-shader` output.
+const PRESERVE_TRANSLATION_VIEWS: &[&str] = &[
+    "2dc364df5d3278b8",
+    "456f02b52910aabc",
+    "776d835da5ffa646",
+    "87df99711607dd60",
+];
+
+fn opt_shader_pack_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        kn_core::env_var("KN_OPT_SHADER_PACK").map_or(true, |v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if PRESERVE_TRANSLATION_VIEWS.contains(&hash) && !opt_shader_pack_enabled() {
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -678,16 +705,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
-    // Replacements transpiled directly from the translator's BYTES_IN_HEAP-aware
-    // and half-view-aware DXIL preserve the translation's exact `half_views` and
-    // `slot_views` fast paths (avoiding extra per-draw TableSrv descriptor staging).
-    const PRESERVE_TRANSLATION_VIEWS: &[&str] = &[
-        "2dc364df5d3278b8",
-        "456f02b52910aabc",
-        "776d835da5ffa646",
-        "87df99711607dd60",
-        "f8425d3c03df62a0",
-    ];
     if !PRESERVE_TRANSLATION_VIEWS.contains(&hash) {
         // The replacement's own code says how it reads its views: no place is
         // shown an unsigned twin for it (`crate::halves`).

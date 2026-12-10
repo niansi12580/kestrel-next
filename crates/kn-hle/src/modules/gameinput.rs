@@ -33,6 +33,28 @@ mod sdl;
 mod stats;
 mod vrpad;
 
+/// Global gamepad vibration intensity multiplier (`0.0..=1.0`, stored as `f32` bits).
+static RUMBLE_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// Set when `set_rumble_scale(0.0)` is applied so the rumble worker zeroes active motors immediately.
+static RUMBLE_FLUSH_ZERO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Current controller rumble intensity multiplier (`0.0..=1.0`).
+pub fn rumble_scale() -> f32 {
+    f32::from_bits(RUMBLE_SCALE_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
+/// Sets the live controller vibration intensity multiplier (`0.0..=1.0`).
+pub fn set_rumble_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 };
+    RUMBLE_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    if clamped <= 0.001 {
+        RUMBLE_FLUSH_ZERO.store(true, Ordering::Release);
+        if playstation::enabled() {
+            playstation::set_levels(0.0, 0.0);
+        }
+    }
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
@@ -927,9 +949,12 @@ impl Hub {
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad.
     fn rumble(&self) {
+        let flush_zero = RUMBLE_FLUSH_ZERO.swap(false, Ordering::AcqRel);
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
+            if flush_zero {
+                (lock(&self.rumbler))(slot, 0, 0);
+            } else if wanted & RUMBLE_SET != 0 {
                 (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
             }
         }
@@ -1540,6 +1565,13 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    let scale = rumble_scale();
+    let (low, high, left_trigger, right_trigger) = (
+        low * scale,
+        high * scale,
+        left_trigger * scale,
+        right_trigger * scale,
+    );
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }

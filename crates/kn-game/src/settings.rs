@@ -84,6 +84,9 @@ pub enum Target {
     DepthOfField,
     /// Mouse and keyboard as in Darner (`kn_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
+    /// Controller vibration intensity multiplier (`kn_hle` `gameinput::set_rumble_scale`):
+    /// 0.0 off to 1.0 (100%).
+    RumbleStrength,
     /// Display language for the layer's menu, overlay and advisor
     /// (`kn_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -121,7 +124,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("quality"),
-            Target::FsrVersion => Some("FSR 4.1.2 where supported, else FSR 3.1.6"),
+            Target::FsrVersion => Some("FSR 4.1.2 on RDNA 4, else FSR 3.1.6"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
@@ -140,6 +143,7 @@ impl Target {
             Target::Vignette => Some("on"),
             Target::DepthOfField => Some("on"),
             Target::DarnerMouse => Some("off"),
+            Target::RumbleStrength => Some("100%"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::VrMode => Some("immersive"),
             Target::VrHands | Target::VrHeadLook => Some("on"),
@@ -172,6 +176,7 @@ impl Target {
             | Target::Vignette
             | Target::DepthOfField
             | Target::DarnerMouse
+            | Target::RumbleStrength
             | Target::Language
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -585,7 +590,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_tracing",
         page: Page::Picture,
         label: "Hardware ray tracing (DXR 1.1)",
-        about: "Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off drops ray-query dispatches and pauses per-frame BVH builds (and skips allocating host BVH pools when started off).",
+        about: "Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off drops ray-query dispatches and pauses BVH builds (note: Series X mode relies on hardware RTGI for shadowed bounce lighting; launch with -SeriesS for non-RT GI if turning RT off).",
         target: Target::RayTracing,
         choices: SWITCH,
         when: When::Now,
@@ -682,14 +687,17 @@ pub const SETTINGS: &[Setting] = &[
         key: "adaptive_lod",
         page: Page::Picture,
         label: "Adaptive CPU LOD",
-        about: "Smoothly scales only faraway clutter LODs when CPU draw-call spikes pull native FPS below the chosen target, keeping close-up geometry and hero models at 100% detail. Off leaves draw distances untouched.",
+        about: "Pre-emptively scales only faraway small clutter and grass LODs when CPU draw spikes approach the target native FPS (keeping 3D trees and hero geometry at 100%). 33/36 fps targets add headroom for 2x Frame Generation so brief dips stay above 60 FG FPS.",
         target: Target::AdaptiveLod,
         choices: &[
             c("off", 0.0),
             c("20 fps", 20.0),
             c("25 fps", 25.0),
             c("30 fps", 30.0),
+            c("33 fps", 33.0),
+            c("36 fps", 36.0),
             c("45 fps", 45.0),
+            c("60 fps", 60.0),
         ],
         when: When::Now,
         env: Some("KN_ADAPTIVE_LOD"),
@@ -821,6 +829,24 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("KN_MNK"),
+        group: None,
+        series_x: None,
+    },
+    Setting {
+        key: "rumble_strength",
+        page: Page::Controls,
+        label: "Controller vibration",
+        about: "Scales gamepad rumble and DualSense trigger motor intensity live (off to 100%).",
+        target: Target::RumbleStrength,
+        choices: &[
+            c("off", 0.0),
+            c("25%", 0.25),
+            c("50%", 0.50),
+            c("75%", 0.75),
+            c("100%", 1.0),
+        ],
+        when: When::Now,
+        env: Some("KN_RUMBLE"),
         group: None,
         series_x: None,
     },

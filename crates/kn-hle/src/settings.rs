@@ -455,19 +455,34 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::RumbleStrength => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => Some(0.0),
+            t if t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") => Some(1.0),
+            t => parse_scale_env(t, 0.0, 1.0).or_else(|| {
+                let pct = t.parse::<f64>().ok()?;
+                (pct.is_finite() && (1.0..=100.0).contains(&pct)).then_some(pct / 100.0)
+            }),
+        },
         Target::Fov(_) => text
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|v| (60.0..=150.0).contains(v)),
-        Target::AdaptiveLod => match text.trim() {
-            "0" | "off" | "OFF" => Some(0.0),
-            "20" => Some(20.0),
-            "25" => Some(25.0),
-            "30" => Some(30.0),
-            "45" => Some(45.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
+        Target::AdaptiveLod => {
+            let t = text.trim();
+            if t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
+                Some(0.0)
+            } else {
+                let num = t
+                    .strip_suffix("fps")
+                    .or_else(|| t.strip_suffix("FPS"))
+                    .unwrap_or(t)
+                    .trim();
+                num.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (15.0..=120.0).contains(v))
+            }
+        }
         Target::WaveMode => match text.trim() {
             "0" => Some(0.0),
             "32" => Some(32.0),
@@ -563,6 +578,9 @@ fn ours(target: Target, value: Option<f64>) {
             kn_gpu::dof::set_off(!on);
         }
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::RumbleStrength => {
+            crate::modules::gameinput::set_rumble_scale(value.unwrap_or(1.0) as f32);
+        }
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::VrMode => kn_gpu::vr::set_live_mode_immersive(value.is_none_or(|v| v >= 0.5)),
@@ -679,6 +697,7 @@ fn ours_status(target: Target) -> String {
         | Target::Vignette
         | Target::DepthOfField
         | Target::DarnerMouse
+        | Target::RumbleStrength
         | Target::DrawScale
         | Target::VrMode
         | Target::VrHands
@@ -1262,6 +1281,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::DepthOfField
             | Target::DarnerMouse
+            | Target::RumbleStrength
             | Target::Language
             | Target::DrawScale
             | Target::CrowdDensity
@@ -1317,6 +1337,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::DepthOfField
             | Target::DarnerMouse
+            | Target::RumbleStrength
             | Target::Language
             | Target::DrawScale
             | Target::CrowdDensity

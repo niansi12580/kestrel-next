@@ -46,6 +46,8 @@ param(
     [string]$FastList = '',
     [ValidateSet('', '0', '1')]
     [string]$BarrierCoalesce = '',
+    [ValidateSet('', '0', '1')]
+    [string]$ShaderPack = '',
     [string]$LogFilter = 'info'
 )
 
@@ -239,6 +241,38 @@ if ($DetectedTitleId) {
     $SettingsIni = Join-Path $TitleDataDir 'settings.ini'
     $defaultRt = if ($Rt -ne 'auto') { $Rt } elseif ($effectiveConsole -eq 'series-x') { 'on' } else { 'off' }
     if (-not (Test-Path -LiteralPath $SettingsIni)) {
+        $seedRes = $Resolution
+        if (-not $PSBoundParameters.ContainsKey('Resolution')) {
+            try {
+                if (-not ('KnNativeDisplay' -as [type])) {
+                    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class KnNativeDisplay {
+    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("gdi32.dll")]  public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+}
+'@ -ErrorAction SilentlyContinue
+                }
+                $hdc = [KnNativeDisplay]::GetDC([IntPtr]::Zero)
+                if ($hdc -ne [IntPtr]::Zero) {
+                    $pw = [KnNativeDisplay]::GetDeviceCaps($hdc, 118)
+                    $ph = [KnNativeDisplay]::GetDeviceCaps($hdc, 117)
+                    [void][KnNativeDisplay]::ReleaseDC([IntPtr]::Zero, $hdc)
+                    $exact = "${pw}x${ph}"
+                    if ($exact -in @('3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720')) {
+                        $seedRes = $exact
+                    } elseif ($ph -ge 2000) {
+                        $seedRes = '3840x2160'
+                    } elseif ($ph -ge 1350) {
+                        $seedRes = '2560x1440'
+                    } elseif ($ph -ge 1000) {
+                        $seedRes = '1920x1080'
+                    }
+                }
+            } catch {}
+        }
         $hasDlssDll   = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
         $hasDlssFgDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlssg.dll')
         $upMode       = 'quality'
@@ -246,33 +280,37 @@ if ($DetectedTitleId) {
             $fgGen  = if ($hasDlssFgDll) { 'frame_generator = dlss' } else { 'frame_generator = default' }
             $seedIni = @(
                 '[picture]',
-                "resolution = $Resolution",
+                "resolution = $seedRes",
                 'frame_rate = uncap',
                 'borderless = on',
                 'upscaler = dlss',
                 "upscaler_mode = $upMode",
+                'upscaler_sharpening = 0.2',
                 'frame_generation = off',
                 $fgGen,
                 "ray_tracing = $defaultRt",
                 'reflex = on',
                 'texture_detail = auto',
                 'stream_budget = auto',
+                'motion_blur = off',
                 'darner_mouse = on',
                 ''
             ) -join "`n"
         } else {
             $seedIni = @(
                 '[picture]',
-                "resolution = $Resolution",
+                "resolution = $seedRes",
                 'frame_rate = uncap',
                 'borderless = on',
                 'upscaler = fsr',
                 "upscaler_mode = $upMode",
+                'upscaler_sharpening = 0.2',
                 'frame_generation = off',
                 'frame_generator = fsr',
                 "ray_tracing = $defaultRt",
                 'texture_detail = auto',
                 'stream_budget = auto',
+                'motion_blur = off',
                 'darner_mouse = on',
                 ''
             ) -join "`n"
@@ -344,6 +382,7 @@ if ($ProfileGpu) {
 }
 if ($FastList -ne '')                    { $envVars['KN_FAST_LIST']            = $FastList }
 if ($BarrierCoalesce -ne '')             { $envVars['KN_OPT_BARRIER_COALESCE'] = $BarrierCoalesce }
+if ($ShaderPack -ne '')                  { $envVars['KN_OPT_SHADER_PACK']      = $ShaderPack }
 
 foreach ($k in $envVars.Keys) {
     Set-Item -LiteralPath ("Env:" + $k) -Value $envVars[$k]
@@ -384,8 +423,9 @@ $profTag = if ($ProfileCpu) { ', PROFILE_CPU=ON' } else { '' }
 $gpuTag  = if ($ProfileGpu) { ', PROFILE_GPU=ON' } else { '' }
 $listTag = if ($FastList -ne '') { ", FAST_LIST=$FastList" } else { '' }
 $barTag  = if ($BarrierCoalesce -ne '') { ", BARRIER_COALESCE=$BarrierCoalesce" } else { '' }
+$shdTag  = if ($ShaderPack -ne '') { ", SHADER_PACK=$ShaderPack" } else { '' }
 Write-Host ''
-Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue$vrTag$profTag$gpuTag$listTag$barTag)..." -ForegroundColor Cyan
+Write-Host "  Starting Kestrel-Next ($effectiveConsole, RECOMP=$recompValue$vrTag$profTag$gpuTag$listTag$barTag$shdTag)..." -ForegroundColor Cyan
 Write-Host "  Hotkeys: F10 = Settings (Mouse/Keys) | F9 = Perf HUD | V / F7 = Camera & Cockpit | F8 = Veh Cam Center | F6 = Mouse Lock | [ / ] = Sens | Alt+Enter = Borderless"
 if ($Vr) {
     Write-Host "  VR Keys: F11 = Recenter Headset View | Ctrl+F11 = Toggle Immersive 6DoF / 3D Cinema Screen | F10 = Live VR Settings" -ForegroundColor Green

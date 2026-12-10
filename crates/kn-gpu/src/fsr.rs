@@ -140,8 +140,9 @@ static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
 static LIVE_VERSION_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
-/// Sets the live F10 FSR version override (`None` = auto newest FSR 4.1.2,
-/// `Some("3.1")` or `Some("3")` = FSR 3.1.6 Max-FPS mode, `Some("4")` = FSR 4).
+/// Sets the live F10 FSR version override (`None` = auto: FSR 4.1.2 on RDNA 4
+/// hardware FP8, FSR 3.1.6 on RDNA 1/2/3 and non-RDNA4 GPUs; `Some("3.1")` or
+/// `Some("3")` = FSR 3.1.6, `Some("4")` = FSR 4.1.2).
 pub fn set_version_override(choice: Option<&str>) {
     let next = choice
         .map(str::trim)
@@ -150,11 +151,60 @@ pub fn set_version_override(choice: Option<&str>) {
     *LIVE_VERSION_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
+/// Desired upscaler major/minor prefix (`"4"` on RDNA 4, `"3.1"` on RDNA 1/2/3
+/// and non-RDNA4 GPUs when no explicit env or F10 override is set).
+pub(crate) fn desired_upscale_prefix(
+    env_override: Option<&str>,
+    live_override: Option<&str>,
+    generation: Option<crate::amdgen::AmdGen>,
+) -> &'static str {
+    let explicit = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto"))
+        .or_else(|| {
+            live_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto"))
+        });
+    if let Some(want) = explicit {
+        if want.starts_with('4') {
+            return "4";
+        }
+        if want.starts_with('3') {
+            return "3.1";
+        }
+        if want.starts_with('2') {
+            return "2";
+        }
+    }
+    match generation {
+        Some(crate::amdgen::AmdGen::Rdna4) => "4",
+        _ => "3.1",
+    }
+}
+
 /// The FSR version that answers: the one the last context made runs, else
-/// the newest the runtime offers (the one it picks).
+/// the version `auto` (or the active override) selects from the runtime.
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| {
+        if !ready() {
+            return None;
+        }
+        let env_ov = kn_core::env_var("KN_FSR_VERSION").ok();
+        let live_ov = LIVE_VERSION_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let want = desired_upscale_prefix(
+            env_ov.as_deref(),
+            live_ov.as_deref(),
+            crate::host::host_amd_gen(),
+        );
+        let versions = ffx::versions(ffx::CREATE_UPSCALE);
+        versions
+            .iter()
+            .find(|(_, name)| name == want || name.starts_with(&format!("{want}.")))
+            .or_else(|| versions.first())
+            .map(|v| v.1.clone())
+    })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -259,22 +309,28 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = kn_core::env_var("KN_FSR_VERSION")
+    let env_ov = kn_core::env_var("KN_FSR_VERSION")
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| LIVE_VERSION_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
+        .filter(|s| !s.is_empty());
+    let live_ov = LIVE_VERSION_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let host_gen = crate::host::host_amd_gen();
+    let want_prefix = desired_upscale_prefix(env_ov.as_deref(), live_ov.as_deref(), host_gen);
+    let mut override_desc = ffx::versions(ffx::CREATE_UPSCALE)
+        .into_iter()
+        .find(|(_, name)| name == want_prefix || name.starts_with(&format!("{want_prefix}.")))
+        .map(|(id, name)| {
+            tracing::info!(
+                requested = env_ov.as_deref().or(live_ov.as_deref()).unwrap_or("auto"),
+                amd_gen = ?host_gen,
+                selected = %name,
+                id = format_args!("{id:#x}"),
+                "FSR: selecting upscaler version"
+            );
+            ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: id,
+            }
         });
     if let Some(ref mut ov) = override_desc {
         if version.is_some() {

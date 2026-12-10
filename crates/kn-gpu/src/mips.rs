@@ -1621,6 +1621,39 @@ struct Store {
     looked: u64,
 }
 
+static KEPT_BYTES_ATOMIC: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free mirror of [`Store::kept_bytes`] so [`crate::cardmem`] can subtract
+/// disposable kept-mip cache bytes without acquiring `MIPS` under `LOOK`.
+pub(crate) fn kept_bytes_fast() -> u64 {
+    KEPT_BYTES_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Default ceiling on kept unstreamed mip textures when `KN_KEPT_MIPS_MB` is
+/// unset, preventing disposable LRU cache from hoarding 15–25+ GB of VRAM on
+/// 16–32 GB GPUs and tripping VRAM pressure watermarks.
+pub(crate) const fn default_kept_cap_for_budget(budget: u64) -> u64 {
+    if budget <= (9 << 30) {
+        512 << 20
+    } else if budget <= (15 << 30) {
+        1_536 << 20
+    } else {
+        3_072 << 20
+    }
+}
+
+#[inline]
+fn add_kept_bytes(slot: &mut u64, delta: u64) {
+    *slot = slot.saturating_add(delta);
+    KEPT_BYTES_ATOMIC.store(*slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn sub_kept_bytes(slot: &mut u64, delta: u64) {
+    *slot = slot.saturating_sub(delta);
+    KEPT_BYTES_ATOMIC.store(*slot, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
@@ -1644,7 +1677,7 @@ impl Store {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            sub_kept_bytes(&mut self.kept_bytes, s.bytes);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1664,8 +1697,9 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            let (since, s_bytes) = (s.since, s.bytes);
+            self.kept.remove(&since);
+            sub_kept_bytes(&mut self.kept_bytes, s_bytes);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1688,7 +1722,7 @@ impl Store {
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
+        add_kept_bytes(&mut self.kept_bytes, bytes);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1715,14 +1749,14 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        // `KN_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
-        // free space says (it counts every pool's holes, which a texture of
-        // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
-            while self.kept_bytes > cap {
-                if self.drop_oldest(frame).is_none() {
-                    break;
-                }
+        // `KN_KEPT_MIPS_MB` (or `default_kept_cap_for_budget` when unset): no
+        // more than that kept, whatever the heaps' free space says (it counts
+        // every pool's holes, which a texture of another size does not fit:
+        // #889, and prevents hoarding 15-25+ GB of stale mips on big GPUs).
+        let cap = kept_cap().unwrap_or_else(|| default_kept_cap_for_budget(f.budget));
+        while self.kept_bytes > cap {
+            if self.drop_oldest(frame).is_none() {
+                break;
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1743,7 +1777,7 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        sub_kept_bytes(&mut self.kept_bytes, s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1773,7 +1807,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{default_kept_cap_for_budget, parse_kept_cap};
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -1785,6 +1819,14 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn default_kept_cap_bounds_vram_hoarding_by_budget_tier() {
+        assert_eq!(default_kept_cap_for_budget(7 << 30), 512 << 20);
+        assert_eq!(default_kept_cap_for_budget(13 << 30), 1_536 << 20);
+        assert_eq!(default_kept_cap_for_budget(22 << 30), 3_072 << 20);
+        assert_eq!(default_kept_cap_for_budget(30 << 30), 3_072 << 20);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

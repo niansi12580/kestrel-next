@@ -14602,10 +14602,12 @@ fn step_adaptive_lod(frame_us: u32, frame_draws: u64) {
     let target_us = 1_000_000.0 / (target as f32);
     let ratio = (frame_us as f32) / target_us;
     let cur = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
-    let next = if ratio > 1.04 {
-        (cur + ((ratio - 1.0) * 0.12).min(0.08)).min(2.20)
-    } else if ratio < 0.92 {
-        (cur - ((1.0 - ratio) * 0.08).min(0.05)).max(1.0)
+    let next = if ratio > 1.03 {
+        (cur + ((ratio - 1.0) * 0.16).min(0.10)).min(2.20)
+    } else if ratio > 0.97 {
+        (cur + ((ratio - 0.97) * 0.10).min(0.03)).min(2.20)
+    } else if ratio < 0.90 {
+        (cur - ((0.92 - ratio) * 0.08).min(0.05)).max(1.0)
     } else {
         cur
     };

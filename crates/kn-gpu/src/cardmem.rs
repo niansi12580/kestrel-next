@@ -173,11 +173,13 @@ fn look() -> (Option<Figures>, u64) {
             add(LOOKS_OVER, 1);
         }
         if f.budget > 0 {
-            let pct = f.used.saturating_mul(100) / f.budget;
+            let non_cache_used = f.used.saturating_sub(crate::mips::kept_bytes_fast());
+            let pct = non_cache_used.saturating_mul(100) / f.budget;
             LAST_VRAM_PCT.store(pct, Relaxed);
             let cur = AUTO_DROP_LEVEL.load(Relaxed) as u32;
             let streak = AUTO_DROP_STREAK.load(Relaxed) as u32;
-            let (next, next_streak) = advance_auto_texture_drop(cur, streak, f.used, f.budget);
+            let (next, next_streak) =
+                advance_auto_texture_drop(cur, streak, non_cache_used, f.budget);
             AUTO_DROP_STREAK.store(u64::from(next_streak), Relaxed);
             if next != cur {
                 AUTO_DROP_LEVEL.store(u64::from(next), Relaxed);
@@ -186,6 +188,7 @@ fn look() -> (Option<Figures>, u64) {
                         from = cur,
                         to = next,
                         used_mb = f.used >> 20,
+                        non_cache_mb = non_cache_used >> 20,
                         budget_mb = f.budget >> 20,
                         vram_pct = pct,
                         "card memory: dynamic VRAM governor adjusted streamed texture mip drop"

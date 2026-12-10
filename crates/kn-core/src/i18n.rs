@@ -160,7 +160,17 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限帧率"),
             "menu.choice.fsr_4" => Some("FSR 4.1.2 (画质优先)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1.6 (高帧率模式)"),
-            "menu.default.fsr_version" => Some("自动 (优先 4.1.2)"),
+            "menu.default.fsr_version" => Some("自动 (RDNA 4 用 4.1.2，其余 3.1.6)"),
+            "setting.rumble_strength.label" => Some("手柄震动强度"),
+            "setting.rumble_strength.about" => {
+                Some("实时缩放手柄握把与 DualSense 扳机马达震动强度（关闭至 100%），无需重启立即生效。")
+            }
+            "setting.ray_tracing.about" => {
+                Some("实时 DXR 1.1 加速结构遍历与每帧 BVH 构建开关。注意：Series X 模式依赖硬件 RTGI 提供背光面间接反弹光照，若要关闭光追建议启动时加 -SeriesS 参数切换非光追全局光照。")
+            }
+            "setting.adaptive_lod.about" => {
+                Some("当 CPU 绘制峰值逼近目标原生帧率时，提前平滑缩减远景细碎杂物与草丛密度（树木与近景模型始终保持 100%）。33/36 fps 档位专为 2x 帧生成预留余量，防止瞬时波动跌破 60 帧。")
+            }
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
             "menu.choice.vr_hud_panel" => Some("悬浮面板"),
@@ -510,7 +520,17 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("不限幀率"),
             "menu.choice.fsr_4" => Some("FSR 4.1.2 (畫質優先)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1.6 (高幀率模式)"),
-            "menu.default.fsr_version" => Some("自動 (優先 4.1.2)"),
+            "menu.default.fsr_version" => Some("自動 (RDNA 4 用 4.1.2，其餘 3.1.6)"),
+            "setting.rumble_strength.label" => Some("手把震動強度"),
+            "setting.rumble_strength.about" => {
+                Some("即時縮放手把握把與 DualSense 扳機馬達震動強度（關閉至 100%），無需重啟立即生效。")
+            }
+            "setting.ray_tracing.about" => {
+                Some("即時 DXR 1.1 加速結構遍歷與每幀 BVH 建置開關。注意：Series X 模式依賴硬體 RTGI 提供背光面間接反彈光照，若要關閉光追建議啟動時加 -SeriesS 參數切換非光追全域光照。")
+            }
+            "setting.adaptive_lod.about" => {
+                Some("當 CPU 繪製峰值逼近目標原生幀率時，提前平滑縮減遠景細碎雜物與草叢密度（樹木與近景模型始終保持 100%）。33/36 fps 檔位專為 2x 幀生成預留餘量，防止瞬時波動跌破 60 幀。")
+            }
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
             "menu.choice.vr_hud_panel" => Some("懸浮面板"),
@@ -683,7 +703,17 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.choice.uncap" | "menu.choice.unlimited" => Some("Uncapped"),
             "menu.choice.fsr_4" => Some("FSR 4.1.2 (Quality)"),
             "menu.choice.fsr_3_1" => Some("FSR 3.1.6 (High-FPS Mode)"),
-            "menu.default.fsr_version" => Some("Auto (prefer 4.1.2)"),
+            "menu.default.fsr_version" => Some("Auto (4.1.2 on RDNA 4, else 3.1.6)"),
+            "setting.rumble_strength.label" => Some("Controller vibration"),
+            "setting.rumble_strength.about" => {
+                Some("Scales gamepad rumble and DualSense trigger motor intensity live (off to 100%).")
+            }
+            "setting.ray_tracing.about" => {
+                Some("Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off pauses ray-query dispatches and BVH builds (note: Series X mode relies on hardware RTGI for shadowed bounce lighting; launch with -SeriesS for non-RT GI if turning RT off).")
+            }
+            "setting.adaptive_lod.about" => {
+                Some("Pre-emptively scales only faraway small clutter and grass LODs when CPU draw spikes approach the target native FPS (keeping 3D trees and hero geometry at 100%). 33/36 fps targets add headroom for 2x Frame Generation so brief dips stay above 60 FG FPS.")
+            }
             "menu.choice.vr_immersive" => Some("Immersive 6DoF"),
             "menu.choice.vr_screen" => Some("3D Cinema Screen"),
             "menu.choice.vr_hud_panel" => Some("Floating Panel"),

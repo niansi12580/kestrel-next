@@ -105,9 +105,14 @@ pub(crate) struct Shadow {
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
-    /// (write-combined, over the bus): the CPU writes it and must not read
-    /// it ([`WINDOW_MAPPED_MOST`]).
+    /// (write-combined, over the bus): CPU reads must use non-temporal
+    /// streaming cache-line loads (`wc_stream_copy` / `wc_stream_eq`), and
+    /// written windows migrate to `WRITE_BACK` `L0` once idle.
     mapped: bool,
+    /// Set once when a shader write (`Shadow::writing`) targets a `mapped`
+    /// window so `let_go_idle` retires it promptly and `loose` recreates
+    /// future windows at `start` in `WRITE_BACK` `shared_buffer`.
+    written_mapped: std::sync::atomic::AtomicBool,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
@@ -351,12 +356,19 @@ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 /// writes to them (each makes the CPU read the copy over the bus).
 pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Window base addresses (`Shadow::start`) that have ever received shader
+/// UAV writes while mapped in write-combined VRAM. Retiring an idle written
+/// window and recreating it in `WRITE_BACK` `shared_buffer` keeps subsequent
+/// CPU snapshot/compare/merge traffic in cached system RAM.
+static WRITTEN_WINDOW_STARTS: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
 /// Bytes the CPU read from copies mapped in the card's memory (`data` of a
 /// copy with `mapped`, write-combined over the bus) since the last
 /// frame-rate line, by caller: a snapshot of a declared range (0), the
 /// compare of the relay's landing and of a waited-for submission (1,
-/// `find_all`), unused (2), the relay's merge (3), diagnostics (4:
-/// `cpu_side`).
+/// `find_all`), synchronous `copy_back_with` staging (2), the relay's merge
+/// (3), diagnostics (4: `cpu_side`).
 pub(crate) static MAPPED_READ: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Counts `bytes` read by the CPU from a mapped copy, for `caller` of
@@ -978,8 +990,8 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 const WIDE_JOB: usize = 1 << 20;
 
 /// The snapshots noted while a submission is prepared
-/// (from, to, bytes), taken by [`take_snapshots`].
-static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+/// (from, to, bytes, is_mapped), taken by [`take_snapshots`].
+static SNAPS: Mutex<Vec<(usize, usize, usize, bool)>> = Mutex::new(Vec::new());
 
 /// When a submission's refreshes are done and before its lists go to the
 /// card: takes the snapshots [`Shadow::writing`] noted.
@@ -1056,29 +1068,181 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-/// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn wc_stream_copy_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    if len == 0 {
+        return;
+    }
+    unsafe {
+        _mm_mfence();
+        let peel32 = ((32 - ((src as usize) & 31)) & 31).min(len);
+        if peel32 > 0 {
+            std::ptr::copy_nonoverlapping(src, dst, peel32);
+            src = src.add(peel32);
+            dst = dst.add(peel32);
+            len -= peel32;
+        }
+        if len >= 32 && ((src as usize) & 63) != 0 {
+            let v = _mm256_stream_load_si256(src.cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+            len -= 32;
+        }
+        while len >= 64 {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let v1 = _mm256_stream_load_si256(src.add(32).cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
+            src = src.add(64);
+            dst = dst.add(64);
+            len -= 64;
+        }
+        if len >= 32 {
+            let v = _mm256_stream_load_si256(src.cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+            len -= 32;
+        }
+        if len > 0 {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
+        _mm_mfence();
+    }
+}
+
+/// Copies `len` bytes from write-combined PCIe memory `src` into write-back
+/// system RAM `dst` using 64-byte cache-line burst `VMOVNTDQA` streaming
+/// loads when AVX2 is available (avoiding ~30-50 MB/s uncached `MOV` stalls).
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for
+/// writes of `len` bytes, and the ranges must not overlap.
+unsafe fn wc_stream_copy(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { wc_stream_copy_avx2(src, dst, len) };
+        return;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn wc_stream_eq_avx2(mut src: *const u8, mut old: *const u8, mut len: usize) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm_mfence, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_stream_load_si256,
+    };
+
+    if len == 0 {
+        return true;
+    }
+    unsafe {
+        _mm_mfence();
+        let peel32 = ((32 - ((src as usize) & 31)) & 31).min(len);
+        if peel32 > 0 {
+            if std::slice::from_raw_parts(src, peel32) != std::slice::from_raw_parts(old, peel32) {
+                _mm_mfence();
+                return false;
+            }
+            src = src.add(peel32);
+            old = old.add(peel32);
+            len -= peel32;
+        }
+        if len >= 32 && ((src as usize) & 63) != 0 {
+            let v = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let w = _mm256_loadu_si256(old.cast::<__m256i>());
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, w)) as u32) != u32::MAX {
+                _mm_mfence();
+                return false;
+            }
+            src = src.add(32);
+            old = old.add(32);
+            len -= 32;
+        }
+        while len >= 64 {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let v1 = _mm256_stream_load_si256(src.add(32).cast::<__m256i>());
+            let w0 = _mm256_loadu_si256(old.cast::<__m256i>());
+            let w1 = _mm256_loadu_si256(old.add(32).cast::<__m256i>());
+            let both = _mm256_and_si256(_mm256_cmpeq_epi8(v0, w0), _mm256_cmpeq_epi8(v1, w1));
+            if (_mm256_movemask_epi8(both) as u32) != u32::MAX {
+                _mm_mfence();
+                return false;
+            }
+            src = src.add(64);
+            old = old.add(64);
+            len -= 64;
+        }
+        if len >= 32 {
+            let v = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let w = _mm256_loadu_si256(old.cast::<__m256i>());
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, w)) as u32) != u32::MAX {
+                _mm_mfence();
+                return false;
+            }
+            src = src.add(32);
+            old = old.add(32);
+            len -= 32;
+        }
+        let eq = if len > 0 {
+            std::slice::from_raw_parts(src, len) == std::slice::from_raw_parts(old, len)
+        } else {
+            true
+        };
+        _mm_mfence();
+        eq
+    }
+}
+
+/// Compares `len` bytes in write-combined PCIe memory `wc_src` against
+/// write-back snapshot `wb_old` using 64-byte cache-line burst `VMOVNTDQA`
+/// streaming loads when AVX2 is available.
+///
+/// # Safety
+/// Both `wc_src` and `wb_old` must be valid for reads of `len` bytes.
+unsafe fn wc_stream_eq(wc_src: *const u8, wb_old: *const u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { wc_stream_eq_avx2(wc_src, wb_old, len) };
+    }
+    unsafe { std::slice::from_raw_parts(wc_src, len) == std::slice::from_raw_parts(wb_old, len) }
+}
+
+/// `copies` (from, to, bytes, is_mapped) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
-fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+fn copy_jobs(copies: Vec<(usize, usize, usize, bool)>) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut group: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut bytes = 0;
-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
+    let flush = |group: &mut Vec<(usize, usize, usize, bool)>, jobs: &mut Vec<Job>| {
         let group = std::mem::take(group);
         if !group.is_empty() {
             jobs.push(Box::new(move || {
-                for (src, dst, len) in group {
+                for (src, dst, len, is_mapped) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe {
+                        if is_mapped {
+                            wc_stream_copy(src as *const u8, dst as *mut u8, len);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+                        }
+                    }
                 }
             }));
         }
     };
-    for (src, dst, len) in copies {
+    for (src, dst, len, is_mapped) in copies {
         let mut at = 0;
         while at < len {
             let n = (WIDE_JOB - bytes).min(len - at);
-            group.push((src + at, dst + at, n));
+            group.push((src + at, dst + at, n, is_mapped));
             at += n;
             bytes += n;
             if bytes >= WIDE_JOB {
@@ -1107,13 +1271,20 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => (
+                    shadow.data as usize,
+                    before.as_ptr() as usize,
+                    shadow.start as usize,
+                    from,
+                    to,
+                    shadow.mapped,
+                ),
                 None => {
                     if from < to {
                         let id = shadow.id;
                         race(4, || format!("copy {id}: compare of {address:#x}..{end:#x} found no snapshot"));
                     }
-                    (0, 0, 0, 0, 0)
+                    (0, 0, 0, 0, 0, false)
                 }
             }
         })
@@ -1122,17 +1293,18 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
-/// are, the title address the copy starts at, offsets from and to): the
+/// are, the title address the copy starts at, offsets from and to, whether
+/// the copy is write-combined mapped VRAM): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize, bool)>) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
     // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    type Part = (usize, usize, usize, usize, usize, bool, usize, usize);
     let found: Arc<Mutex<Found>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
@@ -1145,7 +1317,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         let found = found.clone();
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
+            for (data, before, start, from, to, is_mapped, which, place) in group {
                 let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
@@ -1154,13 +1326,18 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     // (which holds the copy's bytes at the copy's offsets);
                     // nothing writes either while a submission's results
                     // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
+                    let differs = if is_mapped {
+                        unsafe { !wc_stream_eq((data + at) as *const u8, (before + at) as *const u8, n) }
+                    } else {
+                        let (now, old) = unsafe {
+                            (
+                                std::slice::from_raw_parts((data + at) as *const u8, n),
+                                std::slice::from_raw_parts((before + at) as *const u8, n),
+                            )
+                        };
+                        now != old
                     };
-                    if now != old {
+                    if differs {
                         pieces.push((at, n));
                     }
                     at += n;
@@ -1171,7 +1348,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }));
     };
     let count = scans.len();
-    for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
+    for (which, (data, before, start, from, to, is_mapped)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
@@ -1183,7 +1360,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, is_mapped, which, place));
             bytes += next - at;
             place += 1;
             at = next;
@@ -1598,10 +1775,13 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
-                // kept.
+                // kept. A write-combined `mapped` window that received shader
+                // UAV writes retires as soon as nothing holds its `Arc` or
+                // host buffer so future asks recreate it in `WRITE_BACK` `L0`.
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && (s.written_mapped.load(Ordering::Relaxed)
+                        || crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES))
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -1980,6 +2160,7 @@ impl Shadow {
             seen: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
+            written_mapped: std::sync::atomic::AtomicBool::new(false),
             owned: false,
             taken: false,
             pieces: false,
@@ -2324,6 +2505,12 @@ impl Shadow {
         }
         if self.mapped {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
+            if self.window && !self.written_mapped.swap(true, Ordering::Relaxed) {
+                WRITTEN_WINDOW_STARTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.start);
+            }
         }
         let range = (address, address + len);
         let mut pending = locked(&self.pending, 2);
@@ -2409,7 +2596,13 @@ impl Shadow {
         SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        let is_mapped = self.mapped;
+        snaps.extend(
+            parts
+                .into_iter()
+                .filter(|&(from, to)| from < to)
+                .map(|(from, to)| (data + from, at + from, to - from, is_mapped)),
+        );
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
@@ -2457,17 +2650,40 @@ impl Shadow {
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
             let (mut title, mut runs) = (Vec::new(), Vec::new());
+            let mut wc_staging: Vec<u8> = Vec::new();
             for (at, n) in differing {
-                // SAFETY: inside the mapping; only the submitting thread
-                // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
-                    continue;
-                };
-                // Only the runs the GPU changed ([`merge_piece`]).
-                written += store_runs(start + at + first, &title, &runs);
+                if self.mapped {
+                    mapped_read(2, n);
+                    wc_staging.clear();
+                    wc_staging.reserve(n);
+                    // SAFETY: stream-copy write-combined BAR memory once into
+                    // cached system RAM so `first_difference`, `last_difference`,
+                    // and `merge_piece` never issue uncached PCIe reads.
+                    unsafe {
+                        wc_stream_copy(self.data.add(at), wc_staging.as_mut_ptr(), n);
+                        wc_staging.set_len(n);
+                    }
+                    let Some(first) = back_piece(&mut wc_staging[..n], old, &mut title, &mut runs, read) else {
+                        continue;
+                    };
+                    // SAFETY: write the merged `[first..=last]` stretch (`title`)
+                    // back into the WC mapping (WC stores combine at full bus speed).
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(title.as_ptr(), self.data.add(at + first), title.len());
+                    }
+                    written += store_runs(start + at + first, &title, &runs);
+                } else {
+                    // SAFETY: inside the mapping; only the submitting thread
+                    // writes it.
+                    let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                    let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
+                        continue;
+                    };
+                    // Only the runs the GPU changed ([`merge_piece`]).
+                    written += store_runs(start + at + first, &title, &runs);
+                }
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -2535,7 +2751,11 @@ impl Shadow {
         // room just reserved; the card may write the mapping meanwhile, and
         // each byte read is one it held at some moment.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
+            if self.mapped {
+                wc_stream_copy(self.data.add(at), now.as_mut_ptr(), n);
+            } else {
+                std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
+            }
             now.set_len(n);
         }
         // SAFETY: the snapshot's allocation holds the copy's length
@@ -2595,7 +2815,7 @@ impl Shadow {
             {
                 let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
                 let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-                let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
+                let noted = snaps.iter().filter(|&&(_, to, _, _)| to >= lo && to < hi).count();
                 if noted > 0 {
                     let (id, start) = (self.id, self.start);
                     race(2, || format!("copy {id} at {start:#x}: snapshot given back with {noted} parts noted, {} ranges released now", ranges.len()));
@@ -5147,8 +5367,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             );
         }
     }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
+    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`), unless
+    // shaders previously wrote to a window at `start` (keep written windows in
+    // `WRITE_BACK` `shared_buffer` so CPU snapshot/compare reads stay cached).
+    let avoid_wc = WRITTEN_WINDOW_STARTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&start);
+    let mapped = if avoid_wc { None } else { window_mapped_for(len) };
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -5595,5 +5821,71 @@ mod whole_due_tests {
         assert!(advance_whole_stamp(&whole_at, u64::MAX));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod wc_stream_tests {
+    use super::{wc_stream_copy, wc_stream_eq};
+
+    #[test]
+    fn wc_stream_copy_and_eq_handle_all_alignments_and_lengths() {
+        #[repr(align(64))]
+        struct Aligned([u8; 4096 + 128]);
+
+        let mut src_buf = Box::new(Aligned([0u8; 4096 + 128]));
+        let mut dst_buf = Box::new(Aligned([0u8; 4096 + 128]));
+        for (i, b) in src_buf.0.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8;
+        }
+
+        for src_off in [0usize, 1, 7, 15, 16, 31, 32, 33, 47, 63] {
+            for dst_off in [0usize, 3, 16, 29, 32, 61] {
+                for len in [0usize, 1, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 257, 1024, 2099] {
+                    dst_buf.0.fill(0xCD);
+                    unsafe {
+                        wc_stream_copy(
+                            src_buf.0.as_ptr().add(src_off),
+                            dst_buf.0.as_mut_ptr().add(dst_off),
+                            len,
+                        );
+                    }
+                    assert_eq!(
+                        &dst_buf.0[dst_off..dst_off + len],
+                        &src_buf.0[src_off..src_off + len],
+                        "copy mismatch at src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                    if len > 0 {
+                        assert_eq!(dst_buf.0[dst_off + len], 0xCD, "overran tail at len={len}");
+                    }
+                    let eq = unsafe {
+                        wc_stream_eq(
+                            src_buf.0.as_ptr().add(src_off),
+                            dst_buf.0.as_ptr().add(dst_off),
+                            len,
+                        )
+                    };
+                    assert!(eq, "expected equal for src_off={src_off} dst_off={dst_off} len={len}");
+
+                    for flip in [0usize, len / 2, len.saturating_sub(1)] {
+                        if flip < len {
+                            dst_buf.0[dst_off + flip] ^= 0x80;
+                            let neq = unsafe {
+                                wc_stream_eq(
+                                    src_buf.0.as_ptr().add(src_off),
+                                    dst_buf.0.as_ptr().add(dst_off),
+                                    len,
+                                )
+                            };
+                            assert!(
+                                !neq,
+                                "expected mismatch at flip={flip} src_off={src_off} dst_off={dst_off} len={len}"
+                            );
+                            dst_buf.0[dst_off + flip] ^= 0x80;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
