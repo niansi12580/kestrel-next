@@ -678,21 +678,33 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
-    // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
-    // And it takes every entry of its tables as a view's slot alone: none
-    // is named by its bytes' place for it
-    // (`kn_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, kn_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // Replacements transpiled directly from the translator's BYTES_IN_HEAP-aware
+    // and half-view-aware DXIL preserve the translation's exact `half_views` and
+    // `slot_views` fast paths (avoiding extra per-draw TableSrv descriptor staging).
+    const PRESERVE_TRANSLATION_VIEWS: &[&str] = &[
+        "2dc364df5d3278b8",
+        "456f02b52910aabc",
+        "776d835da5ffa646",
+        "87df99711607dd60",
+        "f8425d3c03df62a0",
+    ];
+    if !PRESERVE_TRANSLATION_VIEWS.contains(&hash) {
+        // The replacement's own code says how it reads its views: no place is
+        // shown an unsigned twin for it (`crate::halves`).
+        host.half_views.clear();
+        host.half_accesses = 0;
+        // And it takes every entry of its tables as a view's slot alone: none
+        // is named by its bytes' place for it
+        // (`kn_shader::emit::BYTES_IN_HEAP`).
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, kn_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);

@@ -2491,6 +2491,7 @@ fn create() -> windows::core::Result<Host> {
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
         // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
         let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
+        store_host_amd_gen(generation);
         let byte_offset_views = {
             let mut options = [0i32; 4];
             device
@@ -7517,6 +7518,74 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
+    /// Early COPY-queue kickoff (`KN_OPT_SEND_BATCH`): drains pre-queued `pieces`
+    /// and `heapfeed` copies at the start of [`Host::submit`] and signals
+    /// `copy_fence` immediately so PCIe DMA runs concurrently across the entire
+    /// 4-5 ms CPU preparation window (`AskOnce`, `run_deferred`, `Preludes`,
+    /// `Snapshots`), letting `copy_fence.GetCompletedValue() >= value` complete
+    /// before `behind_copies` without stalling the GRAPHICS queue.
+    fn early_copy_kickoff(&self, number: u64) {
+        let _zone = kn_tracy::zone!("early_copy_kickoff");
+        let pieces = crate::pieces::take();
+        let heap = if crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send(number)
+        } else {
+            None
+        };
+        let total = pieces.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        if total == 0 {
+            return;
+        }
+        if !pieces.is_empty() {
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+        }
+        let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+        for c in &pieces {
+            copies.push(CopyRef {
+                class: c.class,
+                to: &c.to,
+                from: &c.from,
+                offset: c.offset,
+                at: c.at,
+                len: c.len,
+            });
+        }
+        if let Some((ref queued, ref buffer)) = heap {
+            for q in queued {
+                copies.push(CopyRef {
+                    class: CopyClass::Heap,
+                    to: buffer,
+                    from: &q.buffer,
+                    offset: q.offset,
+                    at: q.at,
+                    len: q.len,
+                });
+            }
+        }
+        self.copy_send_refs(number, &copies);
+        drop(copies);
+        self.signal_copies();
+        if !pieces.is_empty() {
+            crate::pieces::sent(&pieces);
+        }
+        let mut retired_bytes: usize = pieces
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        if let Some((queued, _buffer)) = heap {
+            for q in queued {
+                if q.arena.is_none() {
+                    retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                    retired_up.push(q.buffer);
+                }
+            }
+        }
+        if !pieces.is_empty() || !retired_up.is_empty() {
+            retire_release(retired_bytes, (pieces, retired_up));
+        }
+    }
+
     /// Unified path (`KN_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
@@ -7658,8 +7727,15 @@ impl Host {
 
     /// Submits pending readback-object uploads on the GRAPHICS queue behind
     /// prior compute flights and after `texture_send`, preserving graphics
-    /// queue ordering relative to mip/texture uploads.
-    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
+    /// queue ordering relative to mip/texture uploads. When `pre_lists` is
+    /// `Some`, appends the closed command list to the pre-send batch so all
+    /// GRAPHICS pre-sends execute in one `ExecuteCommandLists` syscall.
+    fn send_readback_owned(
+        &self,
+        number: u64,
+        owned: Vec<crate::shadow::OwnedSend>,
+        mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) {
         if owned.is_empty() {
             return;
         }
@@ -7690,7 +7766,11 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(batch) = pre_lists.as_deref_mut() {
+                        batch.push(Some(list.cast()?));
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -7699,7 +7779,9 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        if pre_lists.is_none() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -8011,13 +8093,13 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>) {
         let _zone = kn_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, pre_lists.as_deref_mut());
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, pre_lists);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -8047,7 +8129,12 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(
+        &self,
+        number: u64,
+        drained: crate::texevents::Drained,
+        mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -8113,7 +8200,11 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if let Some(batch) = pre_lists.as_deref_mut() {
+                            batch.push(Some(list.cast()?));
+                        } else {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -8126,7 +8217,9 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if pre_lists.is_none() {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -8153,7 +8246,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -8311,7 +8404,11 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(batch) = pre_lists.as_deref_mut() {
+                        batch.push(Some(list.cast()?));
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -8334,7 +8431,9 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if pre_lists.is_none() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -8356,7 +8455,7 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    fn object_send(&self, number: u64, mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>) {
         let _zone = kn_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -8404,7 +8503,11 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(batch) = pre_lists.as_deref_mut() {
+                        batch.push(Some(list.cast()?));
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -8414,7 +8517,9 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if pre_lists.is_none() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -10204,7 +10309,7 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
-        self.object_send(number);
+        self.object_send(number, None);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -10394,7 +10499,12 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        let send_batch = crate::perf_flags::opt_send_batch();
+        let mut pre_graphics_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(4);
+        self.object_send(this_submission, send_batch.then_some(&mut pre_graphics_lists));
+        if send_batch && crate::perf_flags::opt_copy_batch() {
+            self.early_copy_kickoff(this_submission);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10665,12 +10775,23 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, send_batch.then_some(&mut pre_graphics_lists));
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
         if !readback_owned.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.send_readback_owned(this_submission, readback_owned);
+            self.send_readback_owned(
+                this_submission,
+                readback_owned,
+                send_batch.then_some(&mut pre_graphics_lists),
+            );
+        }
+        if !pre_graphics_lists.is_empty() {
+            crate::submitzones::host(|| {
+                // SAFETY: closed small lists owned by `this_submission` on GRAPHICS.
+                unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&pre_graphics_lists) };
+            });
+            self.card_sent(crate::queues::GRAPHICS);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
@@ -14313,6 +14434,112 @@ static ADAPTIVE_LOD_TARGET_FPS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 static ADAPTIVE_LOD_SCALE_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+static HOST_AMD_GEN_CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ASKED_OUTPUT_RES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn store_host_amd_gen(generation: Option<crate::amdgen::AmdGen>) {
+    let code = match generation {
+        None => 0,
+        Some(crate::amdgen::AmdGen::Rdna1) => 1,
+        Some(crate::amdgen::AmdGen::Rdna2) => 2,
+        Some(crate::amdgen::AmdGen::Rdna3) => 3,
+        Some(crate::amdgen::AmdGen::Rdna4) => 4,
+    };
+    HOST_AMD_GEN_CODE.store(code, Ordering::Relaxed);
+}
+
+/// Detected discrete AMD RDNA generation of the active D3D12 device, if any.
+pub(crate) fn host_amd_gen() -> Option<crate::amdgen::AmdGen> {
+    match HOST_AMD_GEN_CODE.load(Ordering::Relaxed) {
+        1 => Some(crate::amdgen::AmdGen::Rdna1),
+        2 => Some(crate::amdgen::AmdGen::Rdna2),
+        3 => Some(crate::amdgen::AmdGen::Rdna3),
+        4 => Some(crate::amdgen::AmdGen::Rdna4),
+        _ => None,
+    }
+}
+
+/// Records the user's explicitly requested output resolution (`settings.ini` `resolution`
+/// or `KN_RESOLUTION`), or `None` when left at default, so secondary 4K UI planes (`over`)
+/// do not inflate a `2560x1440` swapchain back buffer up to `3840x2160`.
+pub fn ask_output_resolution(res: Option<(u32, u32)>) {
+    let packed = match res {
+        Some((w, h)) if w > 0 && h > 0 => (u64::from(w) << 32) | u64::from(h),
+        _ => 0,
+    };
+    ASKED_OUTPUT_RES.store(packed, Ordering::Relaxed);
+}
+
+fn asked_output_resolution() -> Option<(u32, u32)> {
+    let packed = ASKED_OUTPUT_RES.load(Ordering::Relaxed);
+    if packed == 0 {
+        None
+    } else {
+        Some(((packed >> 32) as u32, packed as u32))
+    }
+}
+
+/// Queries the physical pixel dimensions of the monitor containing `hwnd` under
+/// Per-Monitor-Aware-V2 DPI context (unscaled hardware pixels).
+fn monitor_physical_size(hwnd: HWND) -> Option<(u32, u32)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR: isize = -4;
+    // SAFETY: Win32 DPI context + GetMonitorInfoW query on a valid window handle.
+    unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        if known {
+            let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+            let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+            (mw > 0 && mh > 0).then_some((mw, mh))
+        } else {
+            None
+        }
+    }
+}
+
+/// Caps how far secondary UI overlay planes (`over_max`, e.g. the title's `3840x2160` UI plane)
+/// may inflate the swapchain back buffer beyond the primary scene plane `own`:
+/// - Never shrinks below `own` (`(own.0, own.1)`).
+/// - Caps secondary plane inflation to the monitor's native physical resolution when known
+///   (so a `2560x1440` monitor keeps `back_buffer = [2560, 1440]` instead of `3840x2160`,
+///   preserving 1:1 FG resolution, HUDless UI composition, and native Independent Flip).
+/// - Also caps secondary plane inflation to `requested` when the user explicitly configured
+///   `resolution = WxH` in `settings.ini` / `KN_RESOLUTION`.
+fn cap_swap_extent(
+    own: (u32, u32),
+    over_max: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    requested: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let mut w = over_max.0.max(own.0);
+    let mut h = over_max.1.max(own.1);
+    if let Some((mw, mh)) = monitor {
+        w = w.min(mw.max(own.0));
+        h = h.min(mh.max(own.1));
+    }
+    if let Some((rw, rh)) = requested {
+        w = w.min(rw.max(own.0));
+        h = h.min(rh.max(own.1));
+    }
+    (w, h)
+}
 
 /// Registers a per-frame telemetry callback invoked at every title present.
 pub fn set_frame_telemetry_hook(hook: fn(u32, u64)) {
@@ -14352,7 +14579,8 @@ pub fn adaptive_lod_status() -> String {
         return String::new();
     }
     let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
-    format!("target {target} FPS · distant LOD scale {scale:.2}x (nearby 1.00x)")
+    let world_factor = (1.0 / scale).clamp(0.50, 1.0);
+    format!("target {target} FPS · world detail {world_factor:.2}x (distant scale {scale:.2}x)")
 }
 
 fn step_adaptive_lod(frame_us: u32, frame_draws: u64) {
@@ -14648,6 +14876,18 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            let alod_target = ADAPTIVE_LOD_TARGET_FPS.load(Ordering::Relaxed);
+            if alod_target > 0 {
+                let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));
+                let world_factor = (1.0 / scale).clamp(0.50, 1.0);
+                tracing::info!(
+                    target_fps = alod_target,
+                    native_fps = format_args!("{fps:.1}"),
+                    world_lod_factor = format_args!("{world_factor:.2}"),
+                    dist_scale = format_args!("{scale:.2}"),
+                    "adaptive_lod: active"
+                );
+            }
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -15942,6 +16182,26 @@ mod execute_own_retirement_tests {
         assert!(should_sweep_before_submit(false, 100, 100));
         assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
         assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+
+        // 1440p monitor + 1440p scene (`own`) + 4K UI overlay (`over_max`): keeps 1440p back buffer.
+        assert_eq!(
+            cap_swap_extent((2560, 1440), (3840, 2160), Some((2560, 1440)), Some((2560, 1440))),
+            (2560, 1440)
+        );
+        assert_eq!(
+            cap_swap_extent((2560, 1440), (3840, 2160), Some((2560, 1440)), None),
+            (2560, 1440)
+        );
+        // 4K monitor + explicit 1440p setting: respects explicit 1440p setting.
+        assert_eq!(
+            cap_swap_extent((2560, 1440), (3840, 2160), Some((3840, 2160)), Some((2560, 1440))),
+            (2560, 1440)
+        );
+        // 4K monitor + default resolution (`None`) + 1080p video (`own`) + 4K UI (`over_max`): keeps 4K UI.
+        assert_eq!(
+            cap_swap_extent((1920, 1080), (3840, 2160), Some((3840, 2160)), None),
+            (3840, 2160)
+        );
     }
 
     #[test]
@@ -16042,7 +16302,15 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let over_max = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let active_hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut std::ffi::c_void);
+        let monitor_cap = if !active_hwnd.0.is_null() {
+            monitor_physical_size(active_hwnd)
+        } else {
+            let guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|p| monitor_physical_size(p.hwnd))
+        };
+        let (width, height) = cap_swap_extent(own, over_max, monitor_cap, asked_output_resolution());
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
@@ -16315,31 +16583,8 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
+            let oversized = monitor_physical_size(hwnd)
+                .is_some_and(|(mw, mh)| width > mw || height > mh);
             // Keep OVERSIZED_SWAPCHAIN so borderless fullscreen uses DWM Composed Flip (+1px height)
             // on monitors smaller than the swap chain (preventing DSC Direct-Flip black screens),
             // while still allowing DXGI_PRESENT_ALLOW_TEARING inside Composed Flip to avoid 16.7ms

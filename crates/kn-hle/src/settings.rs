@@ -189,6 +189,11 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// Dynamic multiplier (`0.50..=1.0`, as `f32` bits) driven by `adaptive_lod` (`1.0 / dist_scale`).
+static ADAPTIVE_LOD_FACTOR_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// Tracks whether `adaptive_lod` reduced `LOD_SCALE_AT` below `1.0` so returning to `1.0`
+/// restores stock `1.0` cleanly even when `lod_scale` is left at `default`.
+static ADAPTIVE_LOD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Where the title keeps `g_frame_reset_request` in the image (`0` until
 /// `apps/kestrel-next` `hooks.rs` `upscaler_mode` installed it), so live `F10`
 /// changes to `fsr_version` trigger the same frame reset as `upscaler` /
@@ -504,6 +509,7 @@ fn ours(target: Target, value: Option<f64>) {
                 _ => (None, 0u8),
             };
             kn_gpu::fsr::set_version_override(choice);
+            kn_gpu::fsrfg::set_version_override(choice);
             let prev = LAST_FSR_OVERRIDE.swap(code, Ordering::AcqRel);
             let at = RESET_REQUEST_AT.load(Ordering::Acquire);
             if prev != u8::MAX && prev != code && at != 0 && APPLIED.load(Ordering::Acquire) {
@@ -560,7 +566,8 @@ fn ours(target: Target, value: Option<f64>) {
             };
             kn_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        Target::OutputSize { .. } => kn_gpu::ask_output_resolution(value.map(size_of)),
+        Target::Field { .. } | Target::DrawScale => {}
     }
 }
 
@@ -1009,15 +1016,43 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the title asks every frame in the world, so the correction lands before
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
+/// Updates the live `adaptive_lod` distance divisor (`1.0..=2.20` -> world detail factor
+/// `0.50..=1.00`), applied directly to the title's `LOD_SCALE_AT` global every frame by
+/// [`lod_scale_once`].
+pub fn set_adaptive_lod_dist_scale(dist_scale: f32) {
+    let factor = (1.0 / dist_scale.clamp(1.0, 2.20)).clamp(0.50, 1.0);
+    ADAPTIVE_LOD_FACTOR_BITS.store(factor.to_bits(), Ordering::Relaxed);
+}
+
 pub fn lod_scale_once() {
-    let want = LOD_WANT.load(Ordering::Relaxed);
-    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        return;
+    }
+    let base_bits = LOD_WANT.load(Ordering::Relaxed);
+    let factor = f32::from_bits(ADAPTIVE_LOD_FACTOR_BITS.load(Ordering::Relaxed)).clamp(0.50, 1.0);
+    if factor < 0.999 {
+        ADAPTIVE_LOD_ACTIVE.store(true, Ordering::Relaxed);
+        let base = if base_bits != 0 {
+            f32::from_bits(base_bits)
+        } else {
+            1.0
+        };
+        let effective = (base * factor).clamp(0.25, 4.0);
+        let _ = lod_hold(effective.to_bits(), at);
+        return;
+    }
+    if ADAPTIVE_LOD_ACTIVE.swap(false, Ordering::Relaxed) && base_bits == 0 {
+        let _ = lod_hold(1.0f32.to_bits(), at);
+        return;
+    }
+    let Some(was) = lod_hold(base_bits, at) else {
         return;
     };
     if lod_say(&LOD_SAID) {
         tracing::info!(
             "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
-            f32::from_bits(want),
+            f32::from_bits(base_bits),
             f32::from_bits(was)
         );
     }

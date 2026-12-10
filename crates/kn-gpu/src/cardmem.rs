@@ -209,11 +209,21 @@ pub const TEXTURE_DROP_AUTO: u32 = u32::MAX;
 /// Consecutive frames below a recovery watermark required before stepping back up in quality.
 const AUTO_RECOVERY_FRAMES: u32 = 30;
 
+/// DXGI budget boundary (`9.5 GiB`) separating constrained `8–10 GB` cards from `12–24+ GB` cards.
+const HIGH_VRAM_BUDGET_THRESHOLD: u64 = 9_728 << 20;
+
 /// Pure hysteresis step for the Dynamic VRAM Watermark Texture Governor:
-/// - Steps down 1 mip immediately at `>= 82%` of DXGI budget (`~5.8 GB` on an 8 GB GPU).
-/// - Steps down 2 mips immediately at `>= 92%` of DXGI budget (`~6.5 GB` on an 8 GB GPU).
-/// - Recovers `2 -> 1` after 30 frames `<= 80%`, and `1 -> 0` (100% full textures) after
-///   30 frames `<= 68%`. High-VRAM GPUs (`12–24 GB` at `< 80%` load) stay at `0` continuously.
+/// - **8–10 GB GPUs (`budget <= 9.5 GiB`)**:
+///   - Steps down 1 mip immediately at `>= 82%` of DXGI budget (`~5.8 GB` on an 8 GB GPU).
+///   - Steps down 2 mips immediately at `>= 92%` of DXGI budget (`~6.5 GB` on an 8 GB GPU).
+///   - Recovers `2 -> 1` after 30 frames `<= 80%`, and `1 -> 0` after 30 frames `<= 68%`.
+/// - **12–24+ GB GPUs (`budget > 9.5 GiB`, e.g. 16 GB RX 9070 XT with `~13.35 GB` DXGI budget)**:
+///   - Evaluates absolute free physical VRAM headroom so `12.3 / 13.35 GB` (`92%`, `> 1.0 GiB` free)
+///     stays at `mip 0` (100% full detail) instead of needlessly dropping 2 mip levels.
+///   - Steps down 1 mip only when `pct >= 93%` **and** `free < 768 MiB`.
+///   - Steps down 2 mips only when `pct >= 98%` **or** `free < 384 MiB`.
+///   - Recovers `2 -> 1` after 30 frames with `free >= 640 MiB`, and `1 -> 0` (100% full textures)
+///     after 30 frames with `free >= 1024 MiB` (`1.0 GiB` free).
 pub(crate) fn advance_auto_texture_drop(
     current: u32,
     streak: u32,
@@ -225,6 +235,24 @@ pub(crate) fn advance_auto_texture_drop(
     }
     let cur = current.min(MOST_TEXTURE_DROP);
     let pct = used.saturating_mul(100) / budget;
+    if budget > HIGH_VRAM_BUDGET_THRESHOLD {
+        let free = budget.saturating_sub(used);
+        if (pct >= 98 || free < (384 << 20)) && cur < 2 {
+            return (2, 0);
+        }
+        if pct >= 93 && free < (768 << 20) && cur < 1 {
+            return (1, 0);
+        }
+        if cur == 2 && free >= (640 << 20) {
+            let s = streak + 1;
+            return if s >= AUTO_RECOVERY_FRAMES { (1, 0) } else { (2, s) };
+        }
+        if cur == 1 && free >= (1_024 << 20) {
+            let s = streak + 1;
+            return if s >= AUTO_RECOVERY_FRAMES { (0, 0) } else { (1, s) };
+        }
+        return (cur, 0);
+    }
     if pct >= 92 && cur < 2 {
         return (2, 0);
     }
@@ -534,6 +562,26 @@ mod tests {
 
         // 24 GB GPU at 10 GB usage (43%) stays permanently at 0 (full detail).
         assert_eq!(advance_auto_texture_drop(0, 0, 10 << 30, 23 << 30), (0, 0));
+
+        // 16 GB GPU (13,670 MiB DXGI budget, e.g. RX 9070 XT) at 12,595 MiB (92.1%, 1,075 MiB free):
+        // stays at 0 (full detail) instead of dropping 2 mips, and recovers 1 -> 0 when >= 1 GiB is free.
+        let budget_16gb = 13_670u64 << 20;
+        let used_12_3gb = 12_595u64 << 20; // 1,075 MiB free (> 1,024 MiB)
+        assert_eq!(advance_auto_texture_drop(0, 0, used_12_3gb, budget_16gb), (0, 0));
+        // Tight spike leaving only 500 MiB free (> 93% & < 768 MiB free) -> steps down 1 mip.
+        assert_eq!(advance_auto_texture_drop(0, 0, budget_16gb - (500 << 20), budget_16gb), (1, 0));
+        // Extreme spike leaving only 300 MiB free (< 384 MiB free) -> steps down 2 mips.
+        assert_eq!(advance_auto_texture_drop(1, 0, budget_16gb - (300 << 20), budget_16gb), (2, 0));
+        // Recovers 2 -> 1 at 700 MiB free, then 1 -> 0 once back at 12.3 / 13.35 GB (1,075 MiB free).
+        let (mut lvl16, mut st16) = (2, 0);
+        for _ in 0..AUTO_RECOVERY_FRAMES {
+            (lvl16, st16) = advance_auto_texture_drop(lvl16, st16, budget_16gb - (700 << 20), budget_16gb);
+        }
+        assert_eq!((lvl16, st16), (1, 0));
+        for _ in 0..AUTO_RECOVERY_FRAMES {
+            (lvl16, st16) = advance_auto_texture_drop(lvl16, st16, used_12_3gb, budget_16gb);
+        }
+        assert_eq!((lvl16, st16), (0, 0));
     }
 
     #[test]

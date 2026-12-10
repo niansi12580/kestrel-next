@@ -64,7 +64,7 @@ pub mod dof;
 pub mod ffx;
 pub mod fsr;
 mod fgcar;
-mod fsrfg;
+pub mod fsrfg;
 mod xefg;
 pub mod capture;
 pub mod console;
@@ -150,7 +150,7 @@ mod writers;
 
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
-pub use host::{adaptive_lod_status, alt_enter, ask_adaptive_lod, ask_borderless, ask_wave_mode, borderless_status, low_ram_host, on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread, on_report, set_adaptive_lod_sink, set_frame_telemetry_hook, total_host_ram_bytes, wave_mode_status};
+pub use host::{adaptive_lod_status, alt_enter, ask_adaptive_lod, ask_borderless, ask_output_resolution, ask_wave_mode, borderless_status, low_ram_host, on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread, on_report, set_adaptive_lod_sink, set_frame_telemetry_hook, total_host_ram_bytes, wave_mode_status};
 pub use hostmem::title_wc_heap;
 pub use rt::{ask_ray_tracing, ray_tracing_status};
 pub use titleviews::title_memory_view;

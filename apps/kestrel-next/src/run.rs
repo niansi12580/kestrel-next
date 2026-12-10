@@ -241,8 +241,12 @@ pub fn run(
     // Mouse and keyboard (`KN_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { kn_hle::mousehook::install(image.base()) };
+    fn apply_adaptive_lod(scale: f32) {
+        kn_hle::settings::set_adaptive_lod_dist_scale(scale);
+        kn_recomp::lod::set_adaptive_dist_scale(scale);
+    }
+    kn_hle::modules::d3d12x::set_adaptive_lod_sink(apply_adaptive_lod);
     if kn_recomp::Config::from_env().any() {
-        kn_hle::modules::d3d12x::set_adaptive_lod_sink(kn_recomp::lod::set_adaptive_dist_scale);
         // SAFETY: the mapped title image after all Kestrel-Next hooks are placed; no title thread runs yet.
         let _ = unsafe {
             kn_recomp::apply_safe(image.base(), image.info().size_of_image as usize)

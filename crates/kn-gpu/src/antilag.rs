@@ -136,8 +136,18 @@ pub fn set(on: bool) {
     WANTED.store(on, Relaxed);
 }
 
+#[cfg(test)]
 pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
-    wanted && !fg_enabled
+    should_run_with_proxy(wanted, fg_enabled, false)
+}
+
+/// Anti-Lag 2 yields to internal CPU-paced frame generation / DLSS-G / XeFG so two
+/// independent pacers do not fight, **except** when AMD's official FidelityFX Frame
+/// Generation SwapChain proxy (`fg_proxy`, `KN_FSR_FG_PROXY=1`) owns presentation —
+/// AMD's FG SwapChain does not run our internal CPU sleep pacer and is designed to
+/// pair directly with `IAmdExtAntiLagApi::Update` on the game simulation thread.
+pub(crate) fn should_run_with_proxy(wanted: bool, fg_enabled: bool, fg_proxy: bool) -> bool {
+    wanted && (!fg_enabled || fg_proxy)
 }
 
 fn wanted() -> bool {
@@ -226,7 +236,7 @@ pub fn tick_start() {
     if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
-    let run = should_run(wanted, fg_enabled());
+    let run = should_run_with_proxy(wanted, fg_enabled(), crate::fsrfg::proxy());
     let mode = if run { MODE_ON } else { MODE_OFF };
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);
@@ -263,10 +273,10 @@ pub fn tick_start() {
 
 #[cfg(test)]
 mod tests {
-    use super::{set, should_run, wanted};
+    use super::{set, should_run, should_run_with_proxy, wanted};
 
     #[test]
-    fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
+    fn antilag2_starts_off_is_asked_and_yields_to_framegen_except_amd_fg_proxy() {
         // Off until the settings ask; asking loads nothing.
         assert!(!wanted());
         set(true);
@@ -278,5 +288,9 @@ mod tests {
         assert!(!should_run(false, true));
         assert!(should_run(true, false));
         assert!(!should_run(true, true));
+
+        // Under AMD's FidelityFX FG SwapChain proxy (`fg_proxy = true`), Anti-Lag 2 stays active!
+        assert!(should_run_with_proxy(true, true, true));
+        assert!(!should_run_with_proxy(false, true, true));
     }
 }

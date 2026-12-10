@@ -27,6 +27,16 @@ pub(crate) fn opt_copy_batch() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_send_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "KN_OPT_SEND_BATCH",
+        "early copy-queue DMA kickoff & graphics pre-send command-list batching",
+    )
+}
+
+#[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "KN_OPT_VIEW_MIRROR", "descriptor view mirror fast path")

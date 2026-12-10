@@ -85,37 +85,112 @@ struct OverrideVersion {
     id: u64,
 }
 
-/// The version id `KN_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
-/// the runtime offers whose name holds it), if it names one the card has. `None`: the
-/// runtime picks the newest, as without the switch.
+/// Live runtime override from `settings.ini` / `F10` (`Target::FsrVersion`), when
+/// `KN_FSR_FG_VERSION` is not set in the environment (`"4"` or `"3.1"`).
+static LIVE_VERSION_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sets or clears the live `settings.ini` / `F10` FSR Frame Generation version override
+/// (`Some("4")`, `Some("3.1")`, or `None` for automatic generation-aware selection).
+/// When changed while a context is live, `dlssfg::before_resize()` recreates the FG context.
+pub fn set_version_override(choice: Option<&str>) {
+    let next = choice.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let changed = {
+        let mut guard = LIVE_VERSION_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == next {
+            false
+        } else {
+            *guard = next.clone();
+            true
+        }
+    };
+    if changed {
+        tracing::info!(
+            override_version = next.as_deref().unwrap_or("auto"),
+            "FSR frame generation: version preference updated"
+        );
+        crate::dlssfg::before_resize();
+    }
+}
+
+/// Pure version-prefix selector for `CREATE_FRAMEGENERATION`:
+/// 1. Explicit `env_asked` (`KN_FSR_FG_VERSION`, when non-empty and not `default`/`auto`).
+/// 2. Explicit `live_override` (`settings.ini` / `F10` `fsr_version = 4 | 3.1`).
+/// 3. Automatic default:
+///    - Without AMD's FG swapchain proxy (`!proxy_asked`): `None` (runtime picks newest).
+///    - With AMD's FG swapchain proxy (`proxy_asked`, where `wrap()` keeps the swapchain
+///      wrapper on `3.1.7`): on RDNA 4 (`Some(AmdGen::Rdna4)`), defaults to `"4.0"` (`4.0.2`
+///      ML frame generation paired with `3.1.7` swapchain, eliminating driving ghosting);
+///      on RDNA 1/2/3 or unknown cards, keeps `"3.1"` (`3.1.6`).
+pub(crate) fn default_fg_version_query(
+    env_asked: Option<&str>,
+    live_override: Option<&str>,
+    proxy_asked: bool,
+    generation: Option<crate::amdgen::AmdGen>,
+) -> Option<String> {
+    if let Some(env_v) = env_asked
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("auto"))
+    {
+        return Some(env_v.to_owned());
+    }
+    if let Some(live_v) = live_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("auto"))
+    {
+        return Some(if live_v == "4" { "4.".to_owned() } else { live_v.to_owned() });
+    }
+    if !proxy_asked {
+        return None;
+    }
+    if generation == Some(crate::amdgen::AmdGen::Rdna4) {
+        Some("4.".to_owned())
+    } else {
+        Some("3.1".to_owned())
+    }
+}
+
+/// Resolves the `CREATE_FRAMEGENERATION` provider version to request from the FidelityFX runtime.
 fn pinned_version() -> Option<(u64, String)> {
-    static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
-    PINNED
-        .get_or_init(|| {
-            let asked = kn_core::env_var("KN_FSR_FG_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
-            let asked = if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                // Under AMD's swap chain, which takes 3.1 unless asked ([`wrap`]), the frame
-                // generation of the same line: 4.0 on an RX 9070 XT took the card down there.
-                if !proxy_asked() {
-                    return None;
-                }
-                "3.1".to_owned()
-            } else {
-                asked
-            };
-            let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
-            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
-            match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by KN_FSR_FG_VERSION"),
-                None => tracing::warn!(
-                    asked,
-                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "FSR frame generation: KN_FSR_FG_VERSION names no version the card offers; the newest is taken"
-                ),
-            }
-            found
-        })
-        .clone()
+    let env_asked = kn_core::env_var("KN_FSR_FG_VERSION").ok();
+    let live_override = LIVE_VERSION_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let proxy_on = proxy_asked();
+    let generation = crate::host::host_amd_gen();
+    let asked = default_fg_version_query(
+        env_asked.as_deref(),
+        live_override.as_deref(),
+        proxy_on,
+        generation,
+    )?;
+    let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+    let mut found = offered
+        .iter()
+        .find(|(_, name)| name.contains(asked.as_str()))
+        .cloned();
+    // If auto RDNA 4 asked for 4.x under proxy on an older driver that only offers 3.1, fall back cleanly to 3.1.
+    if found.is_none()
+        && proxy_on
+        && env_asked.as_deref().map_or(true, |v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("default") || v.trim().eq_ignore_ascii_case("auto"))
+        && live_override.is_none()
+    {
+        found = offered.iter().find(|(_, name)| name.contains("3.1")).cloned();
+    }
+    match &found {
+        Some((_, name)) => tracing::info!(
+            asked,
+            version = %name,
+            generation = generation.map_or("other", crate::amdgen::AmdGen::name),
+            "FSR frame generation: context version selected"
+        ),
+        None => tracing::warn!(
+            asked,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR frame generation: requested version not offered by runtime; taking newest"
+        ),
+    }
+    found
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -826,5 +901,58 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::default_fg_version_query;
+    use crate::amdgen::AmdGen;
+
+    #[test]
+    fn default_fg_version_selects_4_on_rdna4_under_proxy_and_3_1_on_rdna3() {
+        // Without proxy swapchain, runtime picks newest automatically (`None`).
+        assert_eq!(default_fg_version_query(None, None, false, Some(AmdGen::Rdna4)), None);
+        assert_eq!(default_fg_version_query(None, None, false, Some(AmdGen::Rdna3)), None);
+
+        // Under AMD's 3.1.7 FG swapchain proxy: RDNA 4 (RX 9000) defaults FG context to 4.x (`4.0.2`),
+        // while RDNA 2/3 & unknown cards keep `3.1` (`3.1.6`).
+        assert_eq!(
+            default_fg_version_query(None, None, true, Some(AmdGen::Rdna4)).as_deref(),
+            Some("4.")
+        );
+        assert_eq!(
+            default_fg_version_query(Some("default"), None, true, Some(AmdGen::Rdna4)).as_deref(),
+            Some("4.")
+        );
+        assert_eq!(
+            default_fg_version_query(None, None, true, Some(AmdGen::Rdna3)).as_deref(),
+            Some("3.1")
+        );
+        assert_eq!(
+            default_fg_version_query(None, None, true, Some(AmdGen::Rdna2)).as_deref(),
+            Some("3.1")
+        );
+        assert_eq!(default_fg_version_query(None, None, true, None).as_deref(), Some("3.1"));
+
+        // Explicit F10 / settings.ini `fsr_version` override works on any generation.
+        assert_eq!(
+            default_fg_version_query(None, Some("3.1"), true, Some(AmdGen::Rdna4)).as_deref(),
+            Some("3.1")
+        );
+        assert_eq!(
+            default_fg_version_query(None, Some("4"), false, Some(AmdGen::Rdna4)).as_deref(),
+            Some("4.")
+        );
+
+        // Explicit `KN_FSR_FG_VERSION` environment variable has highest precedence.
+        assert_eq!(
+            default_fg_version_query(Some("3.1.6"), Some("4"), true, Some(AmdGen::Rdna4)).as_deref(),
+            Some("3.1.6")
+        );
+        assert_eq!(
+            default_fg_version_query(Some("4.0"), Some("3.1"), true, Some(AmdGen::Rdna3)).as_deref(),
+            Some("4.0")
+        );
     }
 }
