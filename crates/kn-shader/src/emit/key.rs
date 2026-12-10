@@ -1,6 +1,6 @@
 //! What the shader cache keys a translation on in place of the translator's
 //! sources ([`crate::SOURCES`]), on a host whose settings the check tool
-//! verified (larp-gpu's `shader_manifest`, `translation-manifest.txt`):
+//! verified (`kn-gpu`'s `shader_manifest`, `translation-manifest.txt`):
 //!
 //! - [`EPOCH`]: raised by hand for a change to what the translation makes
 //!   on every host.
@@ -17,7 +17,7 @@
 //!   and neither the epoch nor a revision in effect there did.
 //!
 //! The cache keys on this only where the manifest is for these very
-//! sources and names the host's settings among its profiles (larp-gpu
+//! sources and names the host's settings among its profiles (`kn-gpu`
 //! `shader_cache`); anywhere else, and after a kept translation was found
 //! to differ from this translator's, it keys on the sources as before: a
 //! change not verified translates everything again instead of serving an
@@ -26,7 +26,7 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 2;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
@@ -42,13 +42,17 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("heap_nonuniform", 1),
     // AMD BVH atomic fences (`bvh_fences_enabled`).
     ("bvh_fences", 1),
-    // `LARP_MESH_COUNTS=exact`.
+    // `KN_MESH_COUNTS=exact` / `LARP_MESH_COUNTS=exact`.
     ("mesh_counts_exact", 1),
-    // `LARP_MESH_EDGE_FLAGS=1`.
+    // `KN_MESH_EDGE_FLAGS=1` / `LARP_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
     // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
+    // NVIDIA: graphics stages add `USER_ZERO` to user-data rows (`host_nvidia`).
+    ("nvidia_user_zero", 1),
+    // NVIDIA opt-in float fast-paths (`host_float_bits`).
+    ("host_float_bits", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -64,6 +68,8 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
+        "nvidia_user_zero" => lower::host_nvidia(),
+        "host_float_bits" => lower::host_float_bits() != 0,
         _ => true,
     }
 }
@@ -99,7 +105,7 @@ pub const MANIFEST: &str = include_str!("../../translation-manifest.txt");
 pub struct Manifest {
     /// The [`crate::SOURCES`] it verified.
     pub sources: String,
-    /// larp-gpu's `shader_cache.rs` digest it verified (the entries' encoding).
+    /// `kn-gpu`'s `shader_cache.rs` digest it verified (the entries' encoding).
     pub cache_source: String,
     /// The corpus's digest and its programs' count.
     pub corpus: String,
@@ -110,7 +116,7 @@ pub struct Manifest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
-    /// The digest of the settings the translation read there (larp-gpu
+    /// The digest of the settings the translation read there (`kn-gpu`
     /// `shader_cache::host_signature`): a host with the same uses this
     /// profile's verification.
     pub signature: String,
@@ -146,8 +152,8 @@ impl Manifest {
     /// The manifest's text ([`Manifest::parse`] reads it back).
     pub fn render(&self) -> String {
         let mut out = String::from(
-            "# The shader cache's translation manifest (larp-shader emit::key). Written by the check tool\n\
-             # (cargo test -p larp-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),\n\
+            "# The shader cache's translation manifest (kn-shader emit::key). Written by the check tool\n\
+             # (cargo test -p kn-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),\n\
              # never by hand: an edit makes the cache key on the sources again.\n",
         );
         out.push_str(&format!("sources {}\n", self.sources));

@@ -147,18 +147,26 @@ pub(crate) fn is_pure_read_access(access: u32) -> bool {
     access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && (access & !PURE_READ_ACCESSES) == 0
 }
 
-/// Whether lossless `BarrierX` & legacy buffer barrier elision + global
-/// barrier coalescing is enabled (`KN_OPT_BARRIER_COALESCE`, default `true`).
+/// Parses `KN_OPT_BARRIER_COALESCE` (defaults to `false`, opt-in via `=1`/`on`/`true`/`yes`
+/// so stock D3D12 enhanced barriers execute un-elided barrier semantics by default).
+fn parse_barrier_coalesce_env(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(s) => {
+            s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    }
+}
+
+/// Whether `BarrierX` & legacy buffer barrier elision + global barrier
+/// coalescing is enabled (`KN_OPT_BARRIER_COALESCE`, default `false`).
 pub(crate) fn barrier_coalesce_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match kn_core::env_var("KN_OPT_BARRIER_COALESCE") {
-            Ok(raw) => {
-                let s = raw.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
-            }
-            Err(_) => true,
-        };
+        let on = parse_barrier_coalesce_env(kn_core::env_var("KN_OPT_BARRIER_COALESCE").ok().as_deref());
         tracing::info!(
             on,
             "perf: lossless BarrierX RAR elision & global barrier coalescing (KN_OPT_BARRIER_COALESCE)"
@@ -800,6 +808,10 @@ pub(crate) struct Read {
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+    read_with_coalesce(count, groups, read, barrier_coalesce_enabled());
+}
+
+fn read_with_coalesce(count: u32, groups: *const u8, read: &mut Read, coalesce: bool) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -853,7 +865,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take_buffer(g);
+                        read.take_buffer(g, coalesce);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -994,7 +1006,11 @@ impl Read {
     /// Deduplicates, merges same-sync entries, and prunes dominated global
     /// barriers inside `self.kept` (`KN_OPT_BARRIER_COALESCE`).
     fn coalesce(&mut self) {
-        if !barrier_coalesce_enabled() || self.kept.len() <= 1 {
+        self.coalesce_with(barrier_coalesce_enabled());
+    }
+
+    fn coalesce_with(&mut self, coalesce: bool) {
+        if !coalesce || self.kept.len() <= 1 {
             return;
         }
         let before_len = self.kept.len();
@@ -1040,9 +1056,9 @@ impl Read {
     /// is enabled, elides pure Read-After-Read (`RAR`) buffer records (zero write
     /// access before or after) and split-barrier `Begin` halves (`SyncAfter == SPLIT`,
     /// whose matching `End` half synchronizes at the deadline).
-    fn take_buffer(&mut self, g: Global) {
+    fn take_buffer(&mut self, g: Global, coalesce: bool) {
         self.coalesce_counts[0] += 1;
-        if barrier_coalesce_enabled() {
+        if coalesce {
             // Split buffer barrier Begin half (`SyncAfter == SYNC_SPLIT`, `SyncBefore` valid):
             // the matching End half (`SyncBefore == SYNC_SPLIT`) emits `FULL` at the actual
             // synchronization deadline, so stalling early on Begin doubles GPU pipeline flushes.
@@ -2060,15 +2076,33 @@ mod tests {
             count: records.len() as u32,
             records: records.as_ptr().cast(),
         };
+        // Default (`KN_OPT_BARRIER_COALESCE` unset) disables coalescing/elision so
+        // every buffer barrier entry executes un-elided semantics.
+        assert!(!parse_barrier_coalesce_env(None));
+        for off in ["", "0", "off", "OFF", "false", "no"] {
+            assert!(!parse_barrier_coalesce_env(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "Yes"] {
+            assert!(parse_barrier_coalesce_env(Some(on)), "{on:?}");
+        }
+
+        let mut r_unelided = Read::default();
+        read_with_coalesce(1, (&raw const grp).cast(), &mut r_unelided, false);
+        assert_eq!(r_unelided.coalesce_counts, [6, 0, 0, 0]);
+        r_unelided.widen();
+        r_unelided.host_access();
+        r_unelided.coalesce_with(false);
+        assert_eq!(r_unelided.kept.len(), 6, "un-elided default preserves all 6 global barrier entries");
+
         let mut r = Read::default();
-        read(1, (&raw const grp).cast(), &mut r);
+        read_with_coalesce(1, (&raw const grp).cast(), &mut r, true);
         assert_eq!(r.coalesce_counts[0], 6, "6 raw buffer entries");
         assert_eq!(r.coalesce_counts[1], 1, "1 RAR buffer entry elided");
         assert_eq!(r.coalesce_counts[2], 1, "1 split-begin buffer entry elided");
         assert!(r.orders_indirect, "ExecuteIndirect ordering flag must be preserved");
         r.widen();
         r.host_access();
-        r.coalesce();
+        r.coalesce_with(true);
         // Remaining 4 entries collapse into 2 globals:
         //   (a) merged [COMPUTE, COMPUTE] UAV -> SRV|CBV
         //   (b) widened [COMPUTE, EXECUTE_INDIRECT|COMPUTE] SRV -> INDIRECT|SRV

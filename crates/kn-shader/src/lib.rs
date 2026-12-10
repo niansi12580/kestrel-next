@@ -37,36 +37,140 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
-/// The translator's own sources, by which translations kept on disk tell
-/// whether this translator made them (`larp-gpu` `shader_cache`): the
-/// BLAKE3 (hex) of every source file of the crate but the data files of
-/// the rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
-/// tables read by the code of `emit::by_hash` and `emit::sites`: each
-/// translation is kept by what of them applies to its program instead,
-/// [`emit::rules_for`]), each as its tokens without comments, doc comments
-/// and `#[cfg(test)]` items (`build.rs`, `src_hash.rs`). A rebuild that
-/// changed no token of the code keeps them (the fork larp-amd, 4436f8f1);
-/// a change to comments, documentation or tests alone does too.
+/// Reads `kn` first, falling back to `larp` for backwards compatibility.
+pub(crate) fn env_var(kn: &str, larp: &str) -> Option<String> {
+    std::env::var(kn).or_else(|_| std::env::var(larp)).ok()
+}
+
+/// Reads `kn` first as `OsString`, falling back to `larp`.
+pub(crate) fn env_var_os(kn: &str, larp: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(kn).or_else(|| std::env::var_os(larp))
+}
+
+/// Subsystem sources included per-program via [`emit::rules_for`] rather than
+/// hashing them into every shader's global key (`emit/rayquery.rs` and
+/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
+/// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
+/// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
+/// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
+pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
+pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
+pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
+pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
+pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
+pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
+pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+
+/// The translator's own sources digest, by which translations kept on disk
+/// tell whether this translator made them (`kn-gpu` `shader_cache` /
+/// `shader_manifest`): the BLAKE3 (hex) of every source file of the crate
+/// except the data files of the rules by hash (`emit/by_hash/*.rs` and
+/// `emit/sites/table.rs`), each as its tokens without comments, doc comments
+/// and `#[cfg(test)]` items (`build.rs`, `src_hash.rs`).
 pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 
 /// How many files [`SOURCES`] is the digest of.
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
-/// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// The translator's core sources, by which translations kept on disk tell
+/// whether this translator made them (`shader_cache`):
+///
+/// Excluded here (all verified in `tests/sources.rs`):
+/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
+///   keyed per program via [`emit::rules_for`].
+/// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
+///   program inside [`emit::rules_for`].
+/// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
+///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+pub fn sources() -> &'static [&'static str] {
+    &[
+        include_str!("bvh.rs"),
+        include_str!("dxbc.rs"),
+        include_str!("dxil.rs"),
+        include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/by_hash.rs"),
+        include_str!("emit/container.rs"),
+        include_str!("emit/halves.rs"),
+        include_str!("emit/lower.rs"),
+        include_str!("emit/made.rs"),
+        include_str!("emit/mod.rs"),
+        include_str!("emit/sampler.rs"),
+        include_str!("emit/shader.rs"),
+        include_str!("emit/sites.rs"),
+        include_str!("emit/threading.rs"),
+        include_str!("emit/wave.rs"),
+        include_str!("gfx10/fields.rs"),
+        include_str!("gfx10/mod.rs"),
+        include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/sp3.rs"),
+        include_str!("io.rs"),
+        include_str!("ir.rs"),
+        include_str!("lib.rs"),
+        include_str!("native.rs"),
+        include_str!("resource.rs"),
+        include_str!("spill.rs"),
+        include_str!("structure.rs"),
+    ]
+}
+
+/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
+/// rather than globally in [`sources`].
+pub fn scoped_sources() -> &'static [&'static str] {
+    &[
+        SCOPED_ALIKE,
+        SCOPED_OWN_BITS,
+        SCOPED_RAYQUERY,
+        SCOPED_SITES_PLAN,
+        SCOPED_PAIRS,
+        SCOPED_INTERSECT,
+        SCOPED_PERM,
+        SCOPED_COUNTED,
+    ]
+}
+
+/// Crate source files outside shader translation (`emit::translate` /
+/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
+/// manifest key helper (`emit/key.rs`), DXIL validator wrapper, the synthetic
+/// geometry shader `rect_list_gs`, and `ir.rs`'s tests (`ir/tests.rs`).
+pub fn aux_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/key.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/validator.rs"),
+        include_str!("ir/tests.rs"),
+    ]
+}
+
+/// The switches the translation of a shader reads (`KN_...` and `LARP_...`):
+/// part of what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "KN_BVH_FENCES",
     "KN_DEFER_DISCARDS",
     "KN_HEAP_FIRST_LANE",
     "KN_HEAP_NONUNIFORM",
+    "KN_HOST_FLOAT",
+    "KN_HOST_WAVE",
+    "KN_LOOP_REPORT",
+    "KN_MESH_COUNTS",
+    "KN_MESH_EDGE_FLAGS",
+    "KN_NO_LIVE_QUADS",
+    "KN_SHADER_LOOP_LIMIT",
+    "KN_SHADER_OPT",
     "LARP_BVH_FENCES",
     "LARP_DEFER_DISCARDS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
+    "LARP_HOST_FLOAT",
     "LARP_HOST_WAVE",
     "LARP_LOOP_REPORT",
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NO_LIVE_QUADS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
@@ -82,7 +186,10 @@ mod src_hash_tests {
     /// The files build.rs keys on, in its order: sorted in each folder,
     /// folders where they sort, without the rules' data files.
     fn keyed(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let mut entries: Vec<_> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().path()).collect();
+        let mut entries: Vec<_> = std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
         entries.sort();
         for path in entries {
             let rel = path.strip_prefix(root).unwrap().to_path_buf();
@@ -131,7 +238,10 @@ mod src_hash_tests {
         assert_ne!(canonical("pub fn f(a: u32) -> u32 {\n    a + 2\n}\n").unwrap(), base);
         assert_ne!(canonical("pub fn f(a: u32) -> u32 {\n    a - 1\n}\n").unwrap(), base);
         assert_ne!(canonical("pub fn g(a: u32) -> u32 {\n    a + 1\n}\n").unwrap(), base);
-        assert_ne!(canonical("fn h(a: &mut u32) { *a += 1; }").unwrap(), canonical("fn h(a: &mut u32) { *a -= 1; }").unwrap());
+        assert_ne!(
+            canonical("fn h(a: &mut u32) { *a += 1; }").unwrap(),
+            canonical("fn h(a: &mut u32) { *a -= 1; }").unwrap()
+        );
         // A string's contents count, a doc comment's do not.
         assert_ne!(canonical("const S: &str = \"a\";").unwrap(), canonical("const S: &str = \"b\";").unwrap());
         assert_eq!(canonical("/// a\nconst S: u8 = 1;").unwrap(), canonical("/// b\nconst S: u8 = 1;").unwrap());
@@ -162,4 +272,3 @@ mod src_hash_tests {
         assert_eq!(super::SOURCE_FILES.parse::<usize>().unwrap(), files.len());
     }
 }
-

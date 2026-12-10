@@ -296,17 +296,29 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
-/// The title's standard four quality levels (0..=3).
+/// The title's quality levels offered in the file and menu. Its enum table
+/// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
+/// [`QUALITY_EXTRA`] so they are named when read from the title without
+/// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
-/// Extended five-tier quality levels (0..=4) for subsystems such as volumetrics
-/// and water whose stock Xbox Series X level is `"max"` (`4.0`).
-const QUALITY_MAX: &[Choice] = &[
-    c("low", 0.0),
-    c("medium", 1.0),
-    c("high", 2.0),
-    c("ultra", 3.0),
-    c("max", 4.0),
-];
+const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+const POOL_START_REASON: &str =
+    "takes effect cleanly at the next start without resizing live simulation or geometry pools";
+
+impl Setting {
+    /// Text of a value this setting's field can carry in the title's own
+    /// settings block even though it is not offered in [`Self::choices`].
+    pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
+        if self.choices == QUALITY {
+            QUALITY_EXTRA
+                .iter()
+                .find(|c| (c.value - value).abs() < 1e-4)
+                .map(|c| c.text)
+        } else {
+            None
+        }
+    }
+}
 const DRAW_SCALE: &[Choice] = &[
     c("20%", 0.20),
     c("30%", 0.30),
@@ -903,7 +915,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS, FSR, or DittoSR is active unless overridden here or by KN_KEEP_GAME_TAA=1).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS and FSR the title already runs its FidelityFX upscaler path instead of its own TAA2 pass, so leave it at default (the title's own value).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -997,27 +1009,27 @@ pub const SETTINGS: &[Setting] = &[
     engine(EngineGroup::Shadows, "shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now, "off"),
     engine(EngineGroup::Shadows, "shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::Shadows, "rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now, "high"),
-    engine(EngineGroup::Shadows, "rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now, "high"),
+    engine(EngineGroup::Shadows, "rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again"), "high"),
     engine(EngineGroup::Shadows, "rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::Shadows, "rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::Shadows, "bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now, "high"),
     engine(EngineGroup::Shadows, "global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset, "high"),
     // --- EngineGroup::Lighting ---
     engine(EngineGroup::Lighting, "lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now, "medium"),
-    engine(EngineGroup::Lighting, "volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY_MAX, When::Now, "max"),
+    engine(EngineGroup::Lighting, "volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now, "custom"),
     engine(EngineGroup::Lighting, "volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset, "medium"),
     engine(EngineGroup::Lighting, "volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset, "off"),
     engine(EngineGroup::Lighting, "alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now, "high"),
     engine(EngineGroup::Lighting, "timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now, "medium"),
     // --- EngineGroup::WaterReflections ---
-    engine(EngineGroup::WaterReflections, "water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY_MAX, When::Now, "max"),
+    engine(EngineGroup::WaterReflections, "water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now, "custom"),
     engine(EngineGroup::WaterReflections, "water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset, "high"),
-    engine(EngineGroup::WaterReflections, "water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now, "512"),
-    engine(EngineGroup::WaterReflections, "water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now, "256"),
+    engine(EngineGroup::WaterReflections, "water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Start(POOL_START_REASON), "512"),
+    engine(EngineGroup::WaterReflections, "water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Start(POOL_START_REASON), "256"),
     engine(EngineGroup::WaterReflections, "water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::WaterReflections, "water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset, "high"),
     engine(EngineGroup::WaterReflections, "water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now, "high"),
-    engine(EngineGroup::WaterReflections, "water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now, "low"),
+    engine(EngineGroup::WaterReflections, "water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Start(POOL_START_REASON), "low"),
     engine(EngineGroup::WaterReflections, "mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset, "high"),
     engine(EngineGroup::WaterReflections, "reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset, "high"),
     engine(EngineGroup::WaterReflections, "ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now, "2"),
@@ -1026,10 +1038,10 @@ pub const SETTINGS: &[Setting] = &[
     engine(EngineGroup::DetailFoliage, "grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
     engine(EngineGroup::DetailFoliage, "small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
     engine(EngineGroup::DetailFoliage, "tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now, "medium"),
-    engine(EngineGroup::DetailFoliage, "tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now, "off"),
+    engine(EngineGroup::DetailFoliage, "tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Start(POOL_START_REASON), "off"),
     engine(EngineGroup::DetailFoliage, "imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now, "medium"),
     engine(EngineGroup::DetailFoliage, "vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now, "0"),
-    engine(EngineGroup::DetailFoliage, "vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now, "2"),
+    engine(EngineGroup::DetailFoliage, "vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Start(POOL_START_REASON), "2"),
     engine(EngineGroup::DetailFoliage, "tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
     engine(EngineGroup::DetailFoliage, "tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
     engine(EngineGroup::DetailFoliage, "tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now, "1"),
@@ -1061,9 +1073,9 @@ pub const SETTINGS: &[Setting] = &[
     engine(EngineGroup::EffectsGpu, "damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::EffectsGpu, "lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now, "2"),
     engine(EngineGroup::EffectsGpu, "subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset, "medium"),
-    engine(EngineGroup::EffectsGpu, "hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now, "high"),
-    engine(EngineGroup::EffectsGpu, "hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now, "high"),
-    engine(EngineGroup::EffectsGpu, "fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now, "medium"),
+    engine(EngineGroup::EffectsGpu, "hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Start(POOL_START_REASON), "high"),
+    engine(EngineGroup::EffectsGpu, "hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Start(POOL_START_REASON), "high"),
+    engine(EngineGroup::EffectsGpu, "fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Start(POOL_START_REASON), "medium"),
     engine(EngineGroup::EffectsGpu, "async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::EffectsGpu, "transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now, "on"),
     engine(EngineGroup::EffectsGpu, "vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now, "off"),
@@ -1181,11 +1193,11 @@ mod tests {
     }
 
     #[test]
-    fn volumetrics_and_water_quality_unlock_max_tier_at_four() {
+    fn quality_settings_name_title_only_custom_and_special() {
         for key in ["volumetrics_quality", "water_quality"] {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert_eq!(s.page, Page::Untested);
-            assert_eq!(s.series_x, Some("max"));
+            assert_eq!(s.series_x, Some("custom"));
             assert_eq!(
                 s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
                 [
@@ -1193,9 +1205,42 @@ mod tests {
                     ("medium", 1.0),
                     ("high", 2.0),
                     ("ultra", 3.0),
-                    ("max", 4.0),
                 ]
             );
+            assert_eq!(s.title_only_choice(3.0), None);
+            assert_eq!(s.title_only_choice(4.0), Some("custom"));
+            assert_eq!(s.title_only_choice(5.0), Some("special"));
+            assert_eq!(s.title_only_choice(6.0), None);
+        }
+        // Numeric settings that also take 4 or 5 must not be mislabelled.
+        for key in [
+            "ssro_sample_count",
+            "gamma",
+            "motion_blur_limit",
+            "sync_interval",
+            "vehicle_hd_count",
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.title_only_choice(4.0), None, "{key}");
+            assert_eq!(s.title_only_choice(5.0), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn ray_traced_local_shadows_and_pool_sizing_settings_take_effect_at_next_start() {
+        for key in [
+            "rt_local_shadows",
+            "hair_simulation_quality",
+            "hair_gpu_memory_budget",
+            "fur_display_quality",
+            "tree_tessellation_enabled",
+            "vehicle_hd_count",
+            "water_reflection_res_x",
+            "water_reflection_res_y",
+            "water_tessellation_quality",
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(s.when, When::Start(_)), "{key} had {:?}", s.when);
         }
     }
 
@@ -1245,8 +1290,11 @@ mod tests {
                     panic!("Visible engine setting {} missing series_x default", s.key)
                 });
                 assert!(
-                    s.choices.iter().any(|c| c.text == sx),
-                    "Engine setting {} series_x={sx:?} is not among its valid choices {:?}",
+                    s.choices.iter().any(|c| c.text == sx)
+                        || [4.0, 5.0]
+                            .into_iter()
+                            .any(|v| s.title_only_choice(v) == Some(sx)),
+                    "Engine setting {} series_x={sx:?} is neither a choice nor a title-only choice {:?}",
                     s.key,
                     s.choices.iter().map(|c| c.text).collect::<Vec<_>>()
                 );

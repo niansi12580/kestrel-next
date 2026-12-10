@@ -180,22 +180,19 @@ const PRESET_PC_ULTRA: &[(&str, &str)] = &[
     ("shadow_grass_shadows", "ultra"),
     ("shadow_long_shadows", "on"),
     ("lighting_quality", "ultra"),
-    ("volumetrics_quality", "max"),
     ("volumetrics_lighting_quality", "ultra"),
     ("timecycle_quality", "ultra"),
-    ("water_quality", "max"),
     ("water_lighting_quality", "ultra"),
-    ("water_reflection_res_x", "2048"),
-    ("water_reflection_res_y", "1024"),
+    ("water_reflection_res_x", "1024"),
+    ("water_reflection_res_y", "512"),
     ("water_tessellation_quality", "ultra"),
     ("mirror_quality", "ultra"),
     ("ssro_sample_count", "4"),
     ("tree_quality", "ultra"),
-    ("tree_tessellation_enabled", "on"),
     ("imposter_quality", "ultra"),
     ("lod_scale", "1.5"),
     ("grass_lod", "1.5"),
-    ("vehicle_hd_count", "6"),
+    ("vehicle_hd_count", "4"),
     ("particle_quality", "ultra"),
     ("tessellation", "ultra"),
     ("decal_quality", "ultra"),
@@ -547,6 +544,7 @@ fn apply_engine_preset(s: &mut State, preset_idx: usize) {
     let mut changed_count = 0usize;
     let mut skipped_env = 0usize;
     let mut any_queued = false;
+    let mut any_next_start = false;
     let mut lod_changed = false;
 
     for opt in &mut s.opts {
@@ -569,13 +567,19 @@ fn apply_engine_preset(s: &mut State, preset_idx: usize) {
         if def.key == super::LOD_KEY {
             lod_changed = true;
         }
-        if matches!(def.when, When::Now | When::Reset) {
+        if def.when == When::Now && s.live {
             opt.queued = Some(to);
             any_queued = true;
+        } else {
+            opt.queued = None;
+            any_next_start = true;
         }
     }
 
     s.menu.engine_preset = preset_idx;
+    if any_next_start {
+        s.menu.note = Some(kn_core::i18n::text("menu.note.preset_some_next_start").to_owned());
+    }
 
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
@@ -583,6 +587,7 @@ fn apply_engine_preset(s: &mut State, preset_idx: usize) {
     };
 
     if any_queued {
+        super::PRESET_SETTLE_ASKS.store(super::PRESET_SETTLE_WINDOW, Ordering::Release);
         QUEUED.store(true, Ordering::Release);
     }
     if lod_changed {
@@ -869,7 +874,7 @@ fn pick(index: usize) -> Pick {
 
 /// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
 pub fn is_open() -> bool {
-    MENU_OPEN.load(Ordering::Relaxed)
+    MENU_OPEN.load(Ordering::Acquire)
 }
 
 /// Hovering over the F10 settings overlay highlights/selects the hovered row.
@@ -1324,16 +1329,6 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     if is_visible_engine_opt(def) {
         s.menu.engine_preset = detect_engine_preset(s);
-    }
-    if def.target == Target::Upscaler
-        && s.live
-        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
-        && taa.wanted.is_none()
-        && taa.running.is_none()
-        && taa.env.is_none()
-    {
-        taa.queued = Some(None);
-        QUEUED.store(true, Ordering::Release);
     }
 }
 
@@ -1982,6 +1977,9 @@ mod swallow_tests {
 
     #[test]
     fn engine_quality_presets_batch_apply_persist_once_respect_env_locks_and_queue_live_updates() {
+        let _serial = super::super::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "kn-engine-preset-test-{}",
             std::process::id()
@@ -2043,21 +2041,39 @@ mod swallow_tests {
         assert_eq!(opt_text(&s, "vehicle_hd_count"), Some("4"));
         assert_eq!(opt_text(&s, "manual_mip_bias"), Some("-0.5"));
 
-        // Apply Preset 4: PC Ultra+ (unlocks `"max"` = 4.0 and updates `LOD_WANT` to 1.5f32).
+        // Apply Preset 4: PC Ultra+ (keeps volumetrics/water at Series X Custom default, sets safe 1024x512 reflection & 4 HD vehicles, and updates `LOD_WANT` to 1.5f32).
         super::super::LOD_WANT.store(0, Ordering::Relaxed);
+        super::super::PRESET_SETTLE_ASKS.store(0, Ordering::Release);
         QUEUED.store(false, Ordering::Release);
         EngineTool::QualityPreset.apply_index(&mut s, 4);
         assert_eq!(EngineTool::QualityPreset.current_index(&s), 4);
         assert!(QUEUED.load(Ordering::Acquire));
-        assert_eq!(opt_text(&s, "volumetrics_quality"), Some("max"));
+        assert_eq!(
+            super::super::PRESET_SETTLE_ASKS.load(Ordering::Acquire),
+            super::super::PRESET_SETTLE_WINDOW
+        );
+        assert_eq!(opt_text(&s, "volumetrics_quality"), None);
         assert_eq!(opt_text(&s, "directional_shadow_quality"), Some("ultra"));
-        assert_eq!(opt_text(&s, "water_reflection_res_x"), Some("2048"));
-        assert_eq!(opt_text(&s, "tree_tessellation_enabled"), Some("on"));
+        assert_eq!(opt_text(&s, "water_reflection_res_x"), Some("1024"));
+        assert_eq!(opt_text(&s, "water_reflection_res_y"), Some("512"));
+        assert_eq!(opt_text(&s, "tree_tessellation_enabled"), None);
+        assert_eq!(opt_text(&s, "vehicle_hd_count"), Some("4"));
         assert_eq!(opt_text(&s, "lod_scale"), Some("1.5"));
         assert_eq!(
             super::super::LOD_WANT.load(Ordering::Relaxed),
             1.5f32.to_bits()
         );
+        assert!(s.menu.note.is_some());
+        for opt in &s.opts {
+            if opt.queued.is_some() {
+                assert_eq!(
+                    opt.def.when,
+                    When::Now,
+                    "bulk preset queued non-When::Now option {}",
+                    opt.def.key
+                );
+            }
+        }
         // Env-locked `water_quality` is still untouched!
         assert_eq!(s.opts[water_pos].wanted, Some(low_idx));
 
@@ -2069,7 +2085,11 @@ mod swallow_tests {
         assert!(
             parsed
                 .entries()
-                .any(|e| e.key == "volumetrics_quality" && e.value == "max")
+                .any(|e| e.key == "directional_shadow_quality" && e.value == "ultra")
+        );
+        assert!(
+            !parsed.entries().any(|e| e.value.eq_ignore_ascii_case("max")),
+            "no legacy `max` value may ever be written"
         );
         assert!(
             !parsed.entries().any(|e| e.key == "water_quality"),
@@ -2098,7 +2118,104 @@ mod swallow_tests {
     }
 
     #[test]
-    fn series_x_default_and_max_choice_display_localized_before_first_apply() {
+    fn cycling_engine_presets_25_times_coalesces_live_only_and_round_trips() {
+        let _serial = super::super::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "kn-engine-preset-25x-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let mut s = full_test_state(path.clone());
+        s.applied = true;
+
+        // No setting in SETTINGS may offer `"max"` as a selectable choice.
+        for def in kn_game::settings::SETTINGS {
+            assert!(
+                !def.choices.iter().any(|c| c.text.eq_ignore_ascii_case("max")),
+                "{} still offers `max` choice",
+                def.key
+            );
+        }
+
+        let sequence: [usize; 25] = [
+            1, 2, 3, 4, 2, 4, 1, 3, 4, 3, 2, 1, 4, 2, 3, 1, 2, 4, 3, 1, 4, 1, 2, 3, 4,
+        ];
+        for (step, &preset_idx) in sequence.iter().enumerate() {
+            super::super::PRESET_SETTLE_ASKS.store(0, Ordering::Release);
+            apply_engine_preset(&mut s, preset_idx);
+            assert_eq!(
+                detect_engine_preset(&s),
+                preset_idx,
+                "step {step} preset {preset_idx} failed detect_engine_preset round-trip"
+            );
+            let overrides = preset_overrides(preset_idx).expect("valid preset");
+            let mut saw_queued = false;
+            for opt in &s.opts {
+                if !is_visible_engine_opt(opt.def) {
+                    continue;
+                }
+                let expected = expected_preset_pick(opt.def, overrides);
+                assert_eq!(
+                    opt.wanted, expected,
+                    "step {step} preset {preset_idx} key {} wanted mismatch",
+                    opt.def.key
+                );
+                if let Some(q) = opt.queued {
+                    saw_queued = true;
+                    assert_eq!(
+                        opt.def.when,
+                        When::Now,
+                        "step {step} preset {preset_idx} queued non-live option {} ({:?})",
+                        opt.def.key,
+                        opt.def.when
+                    );
+                    assert_eq!(
+                        q, opt.wanted,
+                        "step {step} preset {preset_idx} key {} queued != wanted",
+                        opt.def.key
+                    );
+                }
+            }
+            if step > 0 {
+                assert!(
+                    saw_queued,
+                    "step {step} transition to preset {preset_idx} should queue When::Now fields"
+                );
+                assert_eq!(
+                    super::super::PRESET_SETTLE_ASKS.load(Ordering::Acquire),
+                    super::super::PRESET_SETTLE_WINDOW,
+                    "step {step} preset {preset_idx} failed to arm 30-ask debounce"
+                );
+            }
+        }
+
+        let saved_text = std::fs::read_to_string(&path).expect("saved settings.ini");
+        let parsed = file::File::parse(&saved_text);
+        assert_eq!(parsed.strays().count(), 0);
+        assert!(
+            !parsed.entries().any(|e| e.value.eq_ignore_ascii_case("max")),
+            "saved settings.ini must never contain `max`"
+        );
+
+        super::super::PRESET_SETTLE_ASKS.store(0, Ordering::Release);
+        QUEUED.store(false, Ordering::Release);
+        super::super::LOD_WANT.store(0, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn series_x_custom_default_and_ultra_choice_display_localized_before_first_apply() {
+        struct RestoreLang(&'static str);
+        impl Drop for RestoreLang {
+            fn drop(&mut self) {
+                kn_core::i18n::set_language(Some(self.0));
+            }
+        }
+        let _guard = RestoreLang(kn_core::i18n::language());
+
         let vol_def = kn_game::settings::SETTINGS
             .iter()
             .find(|s| s.key == "volumetrics_quality")
@@ -2112,18 +2229,16 @@ mod swallow_tests {
             env: None,
         };
 
-        let prev_lang = kn_core::i18n::language();
         kn_core::i18n::set_language(Some("zh-CN"));
-        assert_eq!(opt.display_text(None), "游戏原值 (极高 (Max))");
-        assert_eq!(opt.display_text(Some(4)), "极高 (Max)");
+        assert_eq!(opt.display_text(None), "游戏原值 (自定义)");
+        assert_eq!(opt.display_text(Some(3)), "超高");
 
         kn_core::i18n::set_language(Some("zh-TW"));
-        assert_eq!(opt.display_text(None), "遊戲原值 (極高 (Max))");
-        assert_eq!(opt.display_text(Some(4)), "極高 (Max)");
+        assert_eq!(opt.display_text(None), "遊戲原值 (自訂)");
+        assert_eq!(opt.display_text(Some(3)), "超高");
 
         kn_core::i18n::set_language(Some("en"));
-        assert_eq!(opt.display_text(None), "title (Max)");
-        assert_eq!(opt.display_text(Some(4)), "Max");
-        kn_core::i18n::set_language(Some(prev_lang));
+        assert_eq!(opt.display_text(None), "title (custom)");
+        assert_eq!(opt.display_text(Some(3)), "ultra");
     }
 }

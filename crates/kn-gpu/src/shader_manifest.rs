@@ -273,6 +273,7 @@ fn translation_profile() {
         }
     }
     kn_shader::emit::set_host_amd(host.amd);
+    kn_shader::emit::set_host_nvidia(!host.amd);
     kn_shader::emit::set_host_rdna2(host.rdna2);
     kn_shader::emit::set_host_max_wave(host.max_wave);
     let (heap, title) = crate::descriptor::host::portable_view_limits();

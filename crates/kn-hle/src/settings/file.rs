@@ -158,9 +158,11 @@ fn localize_start_reason(why: &str) -> &str {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "takes effect cleanly at the next start without resizing live simulation or geometry pools" => "setting.start_reason.pool_resize",
+        "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => "setting.start_reason.rt_local_shadows",
         _ => return why,
     };
-    kn_core::i18n::text(key)
+    kn_core::i18n::lookup(key).unwrap_or(why)
 }
 
 /// The file as it is written when there is none: every option at its

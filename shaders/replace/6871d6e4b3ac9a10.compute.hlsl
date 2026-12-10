@@ -113,6 +113,8 @@
 // - The LDS words where thread (0, 0) is not a lane of a copy: by_hash's values (above), not what the unpatched
 //   console code reads.
 
+#include "view_heap_layout.hlsli"
+
 #define P precise
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
@@ -127,9 +129,6 @@ SamplerState samp_d : register(s3, space0);              // 0x1b6, 0x00c00000, 0
 SamplerComparisonState samp_f : register(s4, space0);    // 0x3092, 0x00c00000, 0x18500000, 0
 SamplerState samp_c : register(s5, space0);              // 0x92, 0x00c00000, 0x18500000, 0
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint TITLE_LIMIT = 606782u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
@@ -2605,9 +2604,6 @@ void run_copy(bool inc, uint lx, uint ly)
     }
 }
 
-// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
-// (an AMD card would otherwise be free to run it in waves of 64).
-[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {

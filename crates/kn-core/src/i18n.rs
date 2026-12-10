@@ -298,7 +298,20 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.page_about.untested" => {
                 Some("按分类筛选与一键预设解锁 77 项底层阴影、体积雾、水面反射与视距参数")
             }
-            "menu.choice.max" => Some("极高 (Max)"),
+            "menu.choice.custom" => Some("自定义"),
+            "menu.choice.special" => Some("特殊"),
+            "menu.note.preset_some_next_start" => {
+                Some("预设已保存：实时参数即将生效，涉及显存池重载的项将在下次启动生效。")
+            }
+            "setting.start_reason.pool_resize" => {
+                Some("涉及模拟与几何池大小，将在下次启动时安全生效以避免运行中重载崩溃")
+            }
+            "setting.start_reason.rt_local_shadows" => {
+                Some("需在下次启动重建渲染器资源后生效")
+            }
+            "setting.taa.about" => {
+                Some("游戏的时间性抗锯齿：0 为关闭，大于 0 为开启。在 DLSS 与 FSR 超分模式下，游戏已原生走 FidelityFX 超分路径而非内置 TAA2 通道，请保持“默认”（游戏原值）以保留正确的亚像素抖动与反射时序累积。")
+            }
             "setting.engine_filter.label" => Some("画质分类筛选"),
             "setting.engine_filter.about" => {
                 Some("按渲染子系统筛选下方列表（阴影光追、光照体积雾、水面反射、视距植被、材质流式、特效毛发），免去在全部参数中长距离翻找。")
@@ -361,7 +374,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
                 Some("直接光源着色、高光与衰减计算品质。调高可改善夜间霓虹与车灯层次（Series X 默认：中）。")
             }
             "setting.volumetrics_quality.about" => {
-                Some("体积雾、云雾与丁达尔光束步进精度，支持主机原生“极高 (Max)”档位。调至中可大幅释放 GPU 算力（Series X 默认：极高 Max）。")
+                Some("体积雾、云雾与丁达尔光束步进精度。保持“默认”可保留主机原生自定义档位，调至中可大幅释放 GPU 算力（Series X 默认：自定义）。")
             }
             "setting.volumetrics_lighting_quality.about" => {
                 Some("局部灯光照亮浓雾与烟尘的散射精度。夜间大雾掉帧时调低收益显著（Series X 默认：中）。")
@@ -377,7 +390,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             // Engine Graphics Studio descriptions (Water & Reflections)
             "setting.water_quality.about" => {
-                Some("海洋与湖泊整体着色品质，支持主机原生“极高 (Max)”档位。水上场景 GPU 吃紧时可降至高（Series X 默认：极高 Max）。")
+                Some("海洋与湖泊整体着色品质。保持“默认”可保留主机原生自定义档位，水上场景 GPU 吃紧时可降至高（Series X 默认：自定义）。")
             }
             "setting.water_lighting_quality.about" => {
                 Some("水体折射、水下次表面散射与高光精度。调低可减轻大面积水域 GPU 压力（Series X 默认：高）。")
@@ -658,7 +671,20 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.page_about.untested" => {
                 Some("按分類篩選與一鍵預設解鎖 77 項底層陰影、體積霧、水面反射與視距參數")
             }
-            "menu.choice.max" => Some("極高 (Max)"),
+            "menu.choice.custom" => Some("自訂"),
+            "menu.choice.special" => Some("特殊"),
+            "menu.note.preset_some_next_start" => {
+                Some("預設已儲存：即時參數即將生效，涉及顯存池重載的項目將於下次啟動生效。")
+            }
+            "setting.start_reason.pool_resize" => {
+                Some("涉及模擬與幾何池大小，將於下次啟動時安全生效以避免執行中重載崩潰")
+            }
+            "setting.start_reason.rt_local_shadows" => {
+                Some("需於下次啟動重建渲染器資源後生效")
+            }
+            "setting.taa.about" => {
+                Some("遊戲的時間性反鋸齒：0 為關閉，大於 0 為開啟。在 DLSS 與 FSR 超分模式下，遊戲已原生走 FidelityFX 超分路徑而非內建 TAA2 通道，請保持「預設」（遊戲原值）以保留正確的亞像素抖動與反射時序累積。")
+            }
             "setting.engine_filter.label" => Some("畫質分類篩選"),
             "setting.engine_filter.about" => {
                 Some("按渲染子系統篩選下方清單（陰影光追、光照體積霧、水面反射、視距植被、材質流式、特效毛髮），免去在全部參數中長距離翻找。")
@@ -680,10 +706,10 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.engine_preset.pc_high" => Some("均衡高畫質 (PC High)"),
             "menu.engine_preset.pc_ultra" => Some("極致拉滿 (PC Ultra+)"),
             "setting.volumetrics_quality.about" => {
-                Some("體積霧、雲霧與丁達爾光束步進精度，支援主機原生「極高 (Max)」檔位。調至中可大幅釋放 GPU 算力（Series X 預設：極高 Max）。")
+                Some("體積霧、雲霧與丁達爾光束步進精度。保持「預設」可保留主機原生自訂檔位，調至中可大幅釋放 GPU 算力（Series X 預設：自訂）。")
             }
             "setting.water_quality.about" => {
-                Some("海洋與湖泊整體著色品質，支援主機原生「極高 (Max)」檔位。水上場景 GPU 吃緊時可降至高（Series X 預設：極高 Max）。")
+                Some("海洋與湖泊整體著色品質。保持「預設」可保留主機原生自訂檔位，水上場景 GPU 吃緊時可降至高（Series X 預設：自訂）。")
             }
             "setting.lod_scale.about" => {
                 Some("建築、地形與道具的高模切換距離倍率。調低顯著省 CPU 繪製呼叫，調至 1.5 遠景更紮實（Series X 預設：1）。")
@@ -847,7 +873,20 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.page_about.untested" => {
                 Some("Category filters & one-click presets for 77 engine graphics settings")
             }
-            "menu.choice.max" => Some("Max"),
+            "menu.choice.custom" => Some("custom"),
+            "menu.choice.special" => Some("special"),
+            "menu.note.preset_some_next_start" => {
+                Some("Preset saved; live parameters queued, pool/reset options apply on next start.")
+            }
+            "setting.start_reason.pool_resize" => {
+                Some("takes effect cleanly at the next start without resizing live simulation or geometry pools")
+            }
+            "setting.start_reason.rt_local_shadows" => {
+                Some("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")
+            }
+            "setting.taa.about" => {
+                Some("The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS and FSR the title already runs its FidelityFX upscaler path instead of its own TAA2 pass, so leave it at default (the title's own value).")
+            }
             "setting.engine_filter.label" => Some("Category Filter"),
             "setting.engine_filter.about" => {
                 Some("Filters the list below by rendering subsystem (Shadows, Lighting, Water, Detail & Foliage, Textures, Effects & GPU) for fast tuning.")
@@ -869,10 +908,42 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "menu.engine_preset.pc_high" => Some("PC High"),
             "menu.engine_preset.pc_ultra" => Some("PC Ultra+"),
             "setting.volumetrics_quality.about" => {
-                Some("Volumetric fog, clouds, and god-ray marching quality, including the stock Series X Max (4.0) tier. Medium saves heavy GPU fill/compute.")
+                Some("Volumetric fog, clouds, and god-ray marching quality. Default preserves the stock Series X Custom tier; Medium saves heavy GPU fill/compute.")
             }
             "setting.water_quality.about" => {
-                Some("Overall ocean and water shading quality, including the stock Series X Max (4.0) tier. Lowering to High saves GPU cost near coasts.")
+                Some("Overall ocean and water shading quality. Default preserves the stock Series X Custom tier; lowering to High saves GPU cost near coasts.")
+            }
+            _ => None,
+        },
+        "de" => match key {
+            "menu.choice.custom" => Some("benutzerdefiniert"),
+            "menu.choice.special" => Some("spezial"),
+            "setting.taa.about" => {
+                Some("Temporales Anti-Aliasing des Titels: 0 aus, über 0 ein. Unter DLSS und FSR nutzt der Titel bereits seinen FidelityFX-Upscaler-Pfad statt TAA2 — auf Standard (Titelwert) belassen.")
+            }
+            _ => None,
+        },
+        "fr" => match key {
+            "menu.choice.custom" => Some("personnalisé"),
+            "menu.choice.special" => Some("spécial"),
+            "setting.taa.about" => {
+                Some("Anticrénelage temporel du titre : 0 désactivé, >0 activé. Sous DLSS et FSR, le titre utilise déjà sa voie FidelityFX au lieu de TAA2 ; laissez-le par défaut (valeur du titre).")
+            }
+            _ => None,
+        },
+        "pl" => match key {
+            "menu.choice.custom" => Some("niestandardowa"),
+            "menu.choice.special" => Some("specjalna"),
+            "setting.taa.about" => {
+                Some("Czasowe wygładzanie krawędzi gry: 0 wył., >0 wł. Przy DLSS i FSR gra używa już ścieżki FidelityFX zamiast własnego TAA2, więc pozostaw wartość domyślną (gry).")
+            }
+            _ => None,
+        },
+        "tr" => match key {
+            "menu.choice.custom" => Some("özel"),
+            "menu.choice.special" => Some("ekstra"),
+            "setting.taa.about" => {
+                Some("Oyunun zamansal kenar yumuşatması: 0 kapalı, >0 açık. DLSS ve FSR altında oyun zaten TAA2 yerine FidelityFX yolunu çalıştırır; varsayılanda (oyun değeri) bırakın.")
             }
             _ => None,
         },
@@ -1190,14 +1261,20 @@ mod tests {
         assert_eq!(lookup_in(zh_tw, "menu.page.untested"), Some("引擎畫質"));
         assert_eq!(lookup_in(en, "menu.page.untested"), Some("Engine"));
 
-        assert_eq!(lookup_in(zh_cn, "menu.choice.max"), Some("极高 (Max)"));
-        assert_eq!(lookup_in(zh_tw, "menu.choice.max"), Some("極高 (Max)"));
-        assert_eq!(lookup_in(en, "menu.choice.max"), Some("Max"));
+        assert_eq!(lookup_in(zh_cn, "menu.choice.custom"), Some("自定义"));
+        assert_eq!(lookup_in(zh_tw, "menu.choice.custom"), Some("自訂"));
+        assert_eq!(lookup_in(en, "menu.choice.custom"), Some("custom"));
+        assert_eq!(lookup_in(zh_cn, "menu.choice.special"), Some("特殊"));
+        assert_eq!(lookup_in(zh_tw, "menu.choice.special"), Some("特殊"));
+        assert_eq!(lookup_in(en, "menu.choice.special"), Some("special"));
 
         for key in [
             "menu.page.untested",
             "menu.page_about.untested",
-            "menu.choice.max",
+            "menu.choice.custom",
+            "menu.choice.special",
+            "menu.note.preset_some_next_start",
+            "setting.taa.about",
             "setting.engine_filter.label",
             "setting.engine_filter.about",
             "setting.engine_preset.label",

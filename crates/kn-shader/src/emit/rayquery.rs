@@ -32,6 +32,12 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
+/// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
+/// setting this static flag lets the GPU driver/RT cores take the hardware
+/// triangle-only traversal fast path.
+const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -62,9 +68,16 @@ pub(super) struct OpenQuery {
     ray: [V; 8],
 }
 
+thread_local! {
+    #[cfg(test)]
+    pub(in crate::emit) static SYNTHETIC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
+        #[cfg(test)]
+        SYNTHETIC_HITS.set(SYNTHETIC_HITS.get() + 1);
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
         match s.kind {
             Kind::Init => {
@@ -122,7 +135,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
@@ -220,7 +233,7 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
         let i32t = self.s.t.i32;
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         ray[6] = self.as_int(tmin);
@@ -591,8 +604,6 @@ mod tests {
     use crate::emit::{HostShader, UserData, validator};
     use crate::native::HwStage;
 
-    const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
-
     fn build_ray_valid_shader(clamp_tmin: bool) -> (HostShader, Vec<String>) {
         let (dxil, ops) = recording(|| {
             let mut s = Shader::new(false);
@@ -672,11 +683,10 @@ mod tests {
         assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
         #[cfg(windows)]
         {
-            let explicit = validator::Validator::default_path()
-                .or_else(|| std::env::var_os("KN_DXIL").map(std::path::PathBuf::from));
-            if explicit.is_some() {
+            let explicit = validator::Validator::default_path();
+            if explicit.is_some() || crate::env_var_os("KN_DXIL", "LARP_DXIL").is_some() {
                 let mut val = validator::Validator::load(explicit.as_deref())
-                    .expect("Windows SDK / KN_DXIL dxil.dll validator should load");
+                    .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
                 val.validate(&mut shader.dxil)
                     .expect("dxil.dll should accept ray_valid shader");
             }
@@ -713,7 +723,7 @@ mod tests {
                     emit_ray_valid(&mut s, b, tmin, clamp_tmin, tmax, origin, direction);
                 let (trace, exit) = (s.m.new_block(), s.m.new_block());
                 s.m.terminate(b, Term::CondBr(valid, trace, exit));
-                let handle = s.rtas_handle(SLOT_RTAS);
+                let handle = s.rtas_handle(0);
                 let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
                 let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
                 emit_trace_ray_inline(
@@ -749,11 +759,10 @@ mod tests {
             assert!(!container.is_empty());
             #[cfg(windows)]
             {
-                let explicit = validator::Validator::default_path()
-                    .or_else(|| std::env::var_os("KN_DXIL").map(std::path::PathBuf::from));
-                if explicit.is_some() {
+                let explicit = validator::Validator::default_path();
+                if explicit.is_some() || crate::env_var_os("KN_DXIL", "LARP_DXIL").is_some() {
                     let mut val = validator::Validator::load(explicit.as_deref())
-                        .expect("Windows SDK / KN_DXIL dxil.dll validator should load");
+                        .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
                     val.validate(&mut container)
                         .expect("dxil.dll should validate TraceRayInline shader");
                 }

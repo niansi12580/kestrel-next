@@ -92,6 +92,10 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
     ]);
+    hash.update(&kn_shader::emit::host_float_bits().to_le_bytes());
+    // And whether the host is NVIDIA's, whose graphics stages read user
+    // data at rows the driver cannot know (`kn_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(kn_shader::emit::host_nvidia())]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());

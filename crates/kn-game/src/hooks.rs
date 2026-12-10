@@ -365,6 +365,22 @@ pub struct RangeAllocator {
     pub unlock_fn: usize,
 }
 
+/// Null-safe guard for virtual method `+0x56ed70` (`72` bytes, `+0x56ed70..+0x56edb8`),
+/// which looks up three optional entity component columns (`+0x4e3fa90`, `+0x5568ae0`,
+/// `+0x28cd220`) and reads a `u8` flag at `+0x10`, `+0x05`, or `+0x0e`, but omits
+/// `test rax, rax` before `mov al, [rax+0Eh]` at `+0x56edab` (Issue #3).
+#[derive(Debug, Clone, Copy)]
+pub struct EntityColumnGuard {
+    /// Virtual method `+0x56ed70(this, col_u16) -> u8` (`6`-byte prologue displaced).
+    pub func: Function,
+    /// Exact `72`-byte function body (`+0x56ed70..+0x56edb8`) verified before detouring.
+    pub full_bytes: &'static [u8; 72],
+    /// RVAs of the three column-lookup helpers called with `(this, u32::from(col_u16))`.
+    pub lookups: [usize; 3],
+    /// Byte offsets read from the first non-null lookup result (`[0x10, 0x05, 0x0E]`).
+    pub field_offsets: [usize; 3],
+}
+
 /// The title's pick of its upscaler (`KN_UPSCALER`, `kn_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1317,6 +1333,7 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub range_allocator: Option<RangeAllocator>,
+    pub entity_column_guard: Option<EntityColumnGuard>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1842,6 +1859,45 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock: 0x76B_8E70,
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
+    }),
+    entity_column_guard: Some(EntityColumnGuard {
+        // push rsi; push rdi; sub rsp, 28h.
+        func: Function {
+            rva: 0x56_ED70,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        full_bytes: &[
+            0x56,                               // 56ed70: push rsi
+            0x57,                               // 56ed71: push rdi
+            0x48, 0x83, 0xEC, 0x28,             // 56ed72: sub rsp, 28h
+            0x0F, 0xB7, 0xF2,                   // 56ed76: movzx esi, dx
+            0x48, 0x89, 0xCF,                   // 56ed79: mov rdi, rcx
+            0x89, 0xF2,                         // 56ed7c: mov edx, esi
+            0xE8, 0x0D, 0x0D, 0x8D, 0x04,       // 56ed7e: call +0x4e3fa90
+            0x48, 0x85, 0xC0,                   // 56ed83: test rax, rax
+            0x74, 0x05,                         // 56ed86: je +0x56ed8d
+            0x8A, 0x40, 0x10,                   // 56ed88: mov al, [rax+10h]
+            0xEB, 0x21,                         // 56ed8b: jmp +0x56edae
+            0x48, 0x89, 0xF9,                   // 56ed8d: mov rcx, rdi
+            0x89, 0xF2,                         // 56ed90: mov edx, esi
+            0xE8, 0x49, 0x9D, 0xFF, 0x04,       // 56ed92: call +0x5568ae0
+            0x48, 0x85, 0xC0,                   // 56ed97: test rax, rax
+            0x74, 0x05,                         // 56ed9a: je +0x56eda1
+            0x8A, 0x40, 0x05,                   // 56ed9c: mov al, [rax+5]
+            0xEB, 0x0D,                         // 56ed9f: jmp +0x56edae
+            0x48, 0x89, 0xF9,                   // 56eda1: mov rcx, rdi
+            0x89, 0xF2,                         // 56eda4: mov edx, esi
+            0xE8, 0x75, 0xE4, 0x35, 0x02,       // 56eda6: call +0x28cd220
+            0x8A, 0x40, 0x0E,                   // 56edab: mov al, [rax+0Eh]
+            0x0F, 0xB6, 0xC0,                   // 56edae: movzx eax, al
+            0x48, 0x83, 0xC4, 0x28,             // 56edb1: add rsp, 28h
+            0x5F,                               // 56edb5: pop rdi
+            0x5E,                               // 56edb6: pop rsi
+            0xC3,                               // 56edb7: ret
+        ],
+        lookups: [0x4E3_FA90, 0x556_8AE0, 0x28C_D220],
+        field_offsets: [0x10, 0x05, 0x0E],
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -2609,5 +2665,44 @@ mod tests {
                 assert!(off + 4 <= f.entry.len(), "rip_relative displacement fits in entry");
             }
         }
+    }
+
+    #[test]
+    fn entity_column_guard_verifies_72_byte_body_calls_branches_and_field_offsets() {
+        let g = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.entity_column_guard)
+            .expect("1.0.2.1 entity_column_guard");
+        assert_eq!(g.func.rva, 0x56_ED70);
+        assert_eq!(g.full_bytes.len(), 72);
+        assert_eq!(g.func.rva + g.full_bytes.len(), 0x56_EDB8);
+        assert!(g.func.entry.len() >= 5);
+        assert_eq!(&g.full_bytes[..g.func.entry.len()], g.func.entry);
+        assert_eq!(g.full_bytes[71], 0xC3, "ends with ret at +0x56edb7");
+
+        // Verify all three `E8 rel32` lookup call instructions and field offsets.
+        let call_offsets = [14usize, 34, 54];
+        let load_offsets = [24usize, 44, 59];
+        for (i, (&call_off, &load_off)) in call_offsets.iter().zip(&load_offsets).enumerate() {
+            assert_eq!(g.full_bytes[call_off], 0xE8);
+            let rel = i32::from_le_bytes(
+                g.full_bytes[call_off + 1..call_off + 5].try_into().unwrap(),
+            ) as isize;
+            let target = (g.func.rva + call_off + 5).wrapping_add_signed(rel);
+            assert_eq!(target, g.lookups[i], "call {i} target mismatch");
+            assert_eq!(
+                &g.full_bytes[load_off..load_off + 2],
+                &[0x8A, 0x40],
+                "mov al, [rax+disp8] at {load_off}"
+            );
+            assert_eq!(usize::from(g.full_bytes[load_off + 2]), g.field_offsets[i]);
+        }
+
+        // Verify both non-null branches jump cleanly to `0F B6 C0` (`movzx eax, al`) at +62 (`0x56edae`).
+        for jmp_off in [27usize, 47] {
+            assert_eq!(g.full_bytes[jmp_off], 0xEB);
+            let disp = g.full_bytes[jmp_off + 1] as i8 as isize;
+            assert_eq!((jmp_off + 2).wrapping_add_signed(disp), 62);
+        }
+        assert_eq!(&g.full_bytes[62..65], &[0x0F, 0xB6, 0xC0]);
     }
 }

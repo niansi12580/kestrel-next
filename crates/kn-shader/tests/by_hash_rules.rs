@@ -1,5 +1,5 @@
 //! Rules by hash for single programs, read directly from their data files so
-//! adding regression tests here does not change `larp_shader::SOURCES`.
+//! adding regression tests here does not change `kn_shader::SOURCES`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {

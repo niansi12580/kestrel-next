@@ -630,12 +630,222 @@ extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
     }
 }
 
+type EntityColumnLookupFn = extern "system" fn(usize, u32) -> *const u8;
+
+static ENTITY_COLUMN_ORIG: AtomicUsize = AtomicUsize::new(0);
+static ENTITY_COLUMN_LOOKUPS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static ENTITY_COLUMN_OFFSETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static ENTITY_COLUMN_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ENTITY_COLUMN_NULL_RESCUES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn eval_entity_column_flag(
+    this: usize,
+    rdx: u64,
+    lookups: [EntityColumnLookupFn; 3],
+    offsets: [usize; 3],
+) -> (u32, bool) {
+    if this == 0 {
+        return (0, true);
+    }
+    let col = u32::from(rdx as u16);
+    for (lookup, offset) in lookups.into_iter().zip(offsets) {
+        let ptr = lookup(this, col);
+        if !ptr.is_null() {
+            // SAFETY: non-null entity component column record returned by the title's lookup.
+            return (u32::from(unsafe { *ptr.add(offset) }), false);
+        }
+    }
+    (0, true)
+}
+
+extern "system" fn entity_column_flag_detour(this: usize, rdx: u64) -> u32 {
+    let lookups = [0, 1, 2].map(|i| {
+        let addr = ENTITY_COLUMN_LOOKUPS[i].load(Ordering::Acquire);
+        // SAFETY: verified title helper addresses stored before placing the detour.
+        unsafe { std::mem::transmute::<usize, EntityColumnLookupFn>(addr) }
+    });
+    let offsets = [0, 1, 2].map(|i| ENTITY_COLUMN_OFFSETS[i].load(Ordering::Relaxed));
+    let (val, all_null) = eval_entity_column_flag(this, rdx, lookups, offsets);
+    if all_null {
+        let n = ENTITY_COLUMN_NULL_RESCUES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::warn!(
+                this = format_args!("{this:#x}"),
+                col = u32::from(rdx as u16),
+                "hook: rescued null entity component column lookup at title+0x56edab"
+            );
+        }
+    }
+    val
+}
+
+fn verify_entity_column_guard_bytes(
+    image_bytes: &[u8],
+    g: &kn_game::hooks::EntityColumnGuard,
+) -> bool {
+    image_bytes.len() == g.full_bytes.len() && image_bytes == g.full_bytes
+}
+
+/// Detours `+0x56ed70` after verifying its exact 72-byte body (`0x56ed70..0x56edb8`)
+/// so a null third component lookup returns `0` cleanly instead of crashing on
+/// `[0 + 0xe]` at `+0x56edab` after idling on the main menu (Issue #3).
+pub fn entity_column_null_guard(blake3_hex: &str, base: usize) {
+    let Some(g) = kn_game::hooks::hooks(blake3_hex).and_then(|h| h.entity_column_guard.as_ref())
+    else {
+        return;
+    };
+    if ENTITY_COLUMN_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: `base` is the mapped title image for `blake3_hex`; verify all 72 bytes
+    // of `+0x56ed70..+0x56edb8` before writing anything.
+    let got = unsafe {
+        std::slice::from_raw_parts((base + g.func.rva) as *const u8, g.full_bytes.len())
+    };
+    if !verify_entity_column_guard_bytes(got, g) {
+        ENTITY_COLUMN_INSTALLED.store(false, Ordering::Release);
+        tracing::warn!(
+            rva = format_args!("{:#x}", g.func.rva),
+            "hook: entity column null guard skipped (72-byte signature mismatch)"
+        );
+        return;
+    }
+    for (i, (&lookup_rva, &field_off)) in g.lookups.iter().zip(&g.field_offsets).enumerate() {
+        ENTITY_COLUMN_LOOKUPS[i].store(base + lookup_rva, Ordering::Release);
+        ENTITY_COLUMN_OFFSETS[i].store(field_off, Ordering::Relaxed);
+    }
+    let f = g.func;
+    // SAFETY: full 72-byte function body verified above; no title code runs yet.
+    match unsafe {
+        kn_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            entity_column_flag_detour as *const () as usize,
+            &ENTITY_COLUMN_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: null-safe entity column lookup installed at title+{:#x}",
+            f.rva
+        ),
+        Err(e) => {
+            ENTITY_COLUMN_INSTALLED.store(false, Ordering::Release);
+            tracing::warn!(
+                "hook: entity column null guard at title+{:#x} not placed: {e}",
+                f.rva
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod entity_column_guard_tests {
+    use super::{eval_entity_column_flag, verify_entity_column_guard_bytes};
+
+    const RETAIL_BUILD: &str =
+        "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    static RECORD_A: [u8; 24] = {
+        let mut r = [0u8; 24];
+        r[0x10] = 0xA1;
+        r
+    };
+    static RECORD_B: [u8; 24] = {
+        let mut r = [0u8; 24];
+        r[0x05] = 0xB2;
+        r
+    };
+    static RECORD_C: [u8; 24] = {
+        let mut r = [0u8; 24];
+        r[0x0E] = 1;
+        r
+    };
+
+    extern "system" fn null_lookup(_this: usize, _col: u32) -> *const u8 {
+        std::ptr::null()
+    }
+    extern "system" fn hit_a(_this: usize, col: u32) -> *const u8 {
+        if col == 0x1234 {
+            RECORD_A.as_ptr()
+        } else {
+            std::ptr::null()
+        }
+    }
+    extern "system" fn hit_b(_this: usize, col: u32) -> *const u8 {
+        if col == 0x2345 {
+            RECORD_B.as_ptr()
+        } else {
+            std::ptr::null()
+        }
+    }
+    extern "system" fn hit_c(_this: usize, col: u32) -> *const u8 {
+        if col == 0x3456 {
+            RECORD_C.as_ptr()
+        } else {
+            std::ptr::null()
+        }
+    }
+
+    #[test]
+    fn entity_column_guard_verifies_72_bytes_and_handles_all_three_columns_and_null_tail() {
+        let g = kn_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.entity_column_guard)
+            .expect("1.0.2.1 entity_column_guard");
+        assert!(verify_entity_column_guard_bytes(g.full_bytes, &g));
+        let mut tampered = *g.full_bytes;
+        tampered[59] ^= 0xFF; // tamper `mov al, [rax+0Eh]` at +0x56edab
+        assert!(!verify_entity_column_guard_bytes(&tampered, &g));
+
+        let lookups = [hit_a, hit_b, hit_c];
+        let offsets = g.field_offsets;
+
+        // Column 0 hit (`[rax+0x10]`), with garbage in high bits of `rdx` masked via `movzx esi, dx`.
+        assert_eq!(
+            eval_entity_column_flag(0x1000, 0xDEAD_BEEF_FFFF_1234, lookups, offsets),
+            (0xA1, false)
+        );
+        // Column 1 hit (`[rax+0x05]`).
+        assert_eq!(
+            eval_entity_column_flag(0x1000, 0x2345, lookups, offsets),
+            (0xB2, false)
+        );
+        // Column 2 hit (`[rax+0x0E]`).
+        assert_eq!(
+            eval_entity_column_flag(0x1000, 0x3456, lookups, offsets),
+            (1, false)
+        );
+        // All three lookups return null (previously crashed reading `[0 + 0x0E]` at `+0x56edab`): returns `(0, true)`.
+        assert_eq!(
+            eval_entity_column_flag(0x1000, 0x9999, lookups, offsets),
+            (0, true)
+        );
+        assert_eq!(
+            eval_entity_column_flag(
+                0x1000,
+                0,
+                [null_lookup, null_lookup, null_lookup],
+                offsets,
+            ),
+            (0, true)
+        );
+        // Null `this` pointer also safely returns `(0, true)`.
+        assert_eq!(
+            eval_entity_column_flag(0, 0x1234, lookups, offsets),
+            (0, true)
+        );
+    }
+}
+
 /// Detours the title's `slot_ensure` in the image at `base` to run under its
 /// range allocator's lock, if it is a build we have the offsets for
 /// (`kn_game::hooks::RangeAllocator`). Without it two workers can link one
 /// node twice, and the title hangs minutes to hours into play at a busy place
 /// and ends at its watchdog. Call before the title runs.
 pub fn range_allocator(blake3_hex: &str, base: usize) {
+    entity_column_null_guard(blake3_hex, base);
     let Some(r) = kn_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
         tracing::warn!("hook: none for this build (range allocator): its race can hang the title");
         return;

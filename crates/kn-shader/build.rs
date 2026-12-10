@@ -1,5 +1,5 @@
 //! `LARP_SHADER_SOURCES`: the digest of the translator's sources as the
-//! shader cache keys on them (`src_hash.rs`, `larp_shader::SOURCES`):
+//! shader cache keys on them (`src_hash.rs`, `kn_shader::SOURCES`):
 //! every `.rs` file under `src`, without comments, doc comments and
 //! `#[cfg(test)]` items, but the data files of the rules by hash
 //! (`emit/by_hash/*.rs` and `emit/sites/table.rs`), which each program's

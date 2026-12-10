@@ -204,7 +204,7 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
-    let _zone = larp_tracy::zone!("shader: resource tracking");
+    let _zone = kn_tracy::zone!("shader: resource tracking");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p
@@ -1935,7 +1935,7 @@ impl<'a> Tracer<'a> {
     /// itself only through a back edge).
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut seen = vec![false; self.p.blocks.len()];
-        let mut stack = self.p.blocks[from].exit.successors();
+        let mut stack = self.p.blocks[from].exit.successors().to_vec();
         while let Some(x) = stack.pop() {
             if x == to {
                 return true;

@@ -22,7 +22,7 @@ mod file;
 mod menu;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use kn_game::hooks::SettingsManager;
@@ -90,9 +90,6 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None if self.def.key == "taa" && kn_gpu::dlss::external_active() && !keep_game_taa() => {
-                "default (0)".to_owned()
-            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -119,9 +116,6 @@ impl Opt {
                 };
                 format!("{default_word} ({ours_label})")
             }
-            None if self.def.key == "taa" && kn_gpu::dlss::external_active() && !keep_game_taa() => {
-                format!("{} (0)", kn_core::i18n::text("menu.value.default"))
-            }
             None => {
                 let title_word = kn_core::i18n::text("menu.value.title");
                 match self.title {
@@ -146,6 +140,9 @@ impl Opt {
         }
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
+        }
+        if let Some(text) = self.def.title_only_choice(v) {
+            return text.to_owned();
         }
         if let Target::OutputSize { .. } = self.def.target {
             let (w, h) = size_of(v);
@@ -219,9 +216,15 @@ static LAST_FSR_OVERRIDE: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Lock-free mirror of `State::menu.open` so window-message handlers do not
 /// contend on `STATE` every mouse move.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Per-frame `asking()` settle window armed by `apply_engine_preset()` so rapid
+/// preset cycling in F10 coalesces into one clean settings-block commit.
+pub(super) const PRESET_SETTLE_WINDOW: u8 = 30;
+pub(super) static PRESET_SETTLE_ASKS: AtomicU8 = AtomicU8::new(0);
+#[cfg(test)]
+pub(super) static TEST_GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn set_menu_open(open: bool) {
-    MENU_OPEN.store(open, Ordering::Relaxed);
+    MENU_OPEN.store(open, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -229,34 +232,24 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
     set_menu_open(open);
 }
 
-/// Opt-in (`KN_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
-fn keep_game_taa() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| {
-        kn_core::env_var("KN_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
-    })
-}
-
-fn effective_block_value(
-    key: &str,
-    explicit: Option<f64>,
-    external_upscaler_active: bool,
-    keep_taa: bool,
-) -> Option<f64> {
-    if explicit.is_some() {
-        return explicit;
+/// Holds [`asking`] commits while a renderer frame-reset is pending or while an
+/// F10 engine-preset switch is still settling (30 asks, held at `>= 1` while the
+/// F10 menu remains open so rapid cycling coalesces into a single commit).
+fn should_hold_settings_commit(menu_open: bool, reset_pending: bool, settle: &AtomicU8) -> bool {
+    if reset_pending {
+        return true;
     }
-    if key == "taa" && external_upscaler_active && !keep_taa {
-        return Some(0.0);
+    let rem = settle.load(Ordering::Acquire);
+    if rem == 0 {
+        return false;
     }
-    None
+    let next = if menu_open {
+        rem.saturating_sub(1).max(1)
+    } else {
+        rem - 1
+    };
+    settle.store(next, Ordering::Release);
+    true
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -654,7 +647,8 @@ pub fn display_choice(target: Target, text: &str) -> String {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
-        "max" => Some("menu.choice.max"),
+        "custom" => Some("menu.choice.custom"),
+        "special" => Some("menu.choice.special"),
         "native" => Some("menu.choice.native"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
@@ -738,6 +732,55 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+fn load_entries_into_opts(path: &Path, file: &mut file::File, opts: &mut [Opt]) -> bool {
+    for line in file.strays() {
+        tracing::warn!(
+            "settings: {} line {line}: not a `key = value` line, ignored",
+            path.display()
+        );
+    }
+    let mut healed = Vec::new();
+    for e in file.entries() {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            tracing::warn!(
+                "settings: {} line {}: unknown key `{}`, ignored",
+                path.display(),
+                e.line,
+                e.key
+            );
+            continue;
+        };
+        match parse(o.def, e.value) {
+            Some(pick) => o.wanted = pick,
+            None if o.def.title_only_choice(4.0).is_some()
+                && e.value.trim().eq_ignore_ascii_case("max") =>
+            {
+                o.wanted = None;
+                healed.push((o.def.key, o.def.page, e.line));
+            }
+            None => tracing::warn!(
+                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                path.display(),
+                e.line,
+                e.value,
+                e.key,
+                file::values(o.def)
+            ),
+        }
+    }
+    if healed.is_empty() {
+        return false;
+    }
+    for (key, page, line) in healed {
+        file.set(key, "default", page);
+        tracing::info!(
+            "settings: {} line {line}: healed legacy `{key} = max` to `default` (restoring the title's native Custom tier)",
+            path.display()
+        );
+    }
+    true
+}
+
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -763,7 +806,7 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -775,35 +818,11 @@ pub fn load(path: PathBuf) {
             env: env(def),
         })
         .collect();
-    for line in file.strays() {
-        tracing::warn!(
-            "settings: {} line {line}: not a `key = value` line, ignored",
-            path.display()
-        );
-    }
-    for e in file.entries() {
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
-            continue;
-        };
-        match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
-        }
+    if load_entries_into_opts(&path, &mut file, &mut opts) {
+        let _ = save(&path, &file.text());
     }
     APPLIED.store(false, Ordering::Release);
+    PRESET_SETTLE_ASKS.store(0, Ordering::Release);
     LAST_FSR_OVERRIDE.store(u8::MAX, Ordering::Release);
     ADAPTIVE_WANT_TIER.store(0, Ordering::Release);
     ADAPTIVE_APPLIED_TIER.store(0, Ordering::Release);
@@ -1454,8 +1473,6 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     APPLIED.store(true, Ordering::Release);
-    let external_upscaler = kn_gpu::dlss::external_active();
-    let keep_taa = keep_game_taa();
     let draw_scale = draw_scale_value(&s.opts);
     let had_adaptive = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire) > 0;
     let adaptive_tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
@@ -1471,7 +1488,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        match o.written() {
             None => {
                 let preserve_title = (draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
                     || ((had_adaptive || adaptive_tier > 0)
@@ -1588,6 +1605,19 @@ pub unsafe fn asking(manager: usize) {
     }
     #[cfg(feature = "diagnostics")]
     count::waiting();
+    let reset_at = RESET_REQUEST_AT.load(Ordering::Acquire);
+    // SAFETY: `g_frame_reset_request` in the mapped title image when installed.
+    let reset_pending = reset_at != 0
+        && unsafe { (*(reset_at as *const AtomicU8)).load(Ordering::Acquire) != 0 };
+    if should_hold_settings_commit(
+        MENU_OPEN.load(Ordering::Acquire),
+        reset_pending,
+        &PRESET_SETTLE_ASKS,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        count::held();
+        return;
+    }
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
@@ -1611,8 +1641,6 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;
-    let external_upscaler = kn_gpu::dlss::external_active();
-    let keep_taa = keep_game_taa();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1628,13 +1656,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = effective_block_value(
-                o.def.key,
-                pick.map(|i| o.def.choices[i].value),
-                external_upscaler,
-                keep_taa,
-            )
-            .or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1714,19 +1736,192 @@ fn thread() -> String {
 mod tests {
     use super::*;
 
+    fn opt_with_title(key: &str, title: f64) -> Opt {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+        Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: Some(title),
+            env: None,
+        }
+    }
+
     #[test]
-    fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
-        // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
-        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
-        // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
-        assert_eq!(effective_block_value("taa", None, false, false), None);
-        // Explicit user choice (menu or options.ini) always wins over automatic bypass.
-        assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
-        assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
-        // KN_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
-        assert_eq!(effective_block_value("taa", None, true, true), None);
-        // Other settings are unaffected.
-        assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    fn taa_default_preserves_titles_own_value_while_explicit_overrides_write() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let taa_def = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting");
+        let dir = std::env::temp_dir().join(format!(
+            "kn-settings-taa-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        // Series X default in the title's block is taa = 2 (enables FidelityFX jitter path).
+        unsafe { put(block, taa_def.target, 2.0) };
+
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def: taa_def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+
+        // Default (`None`) leaves the title's `2.0` untouched and records `o.title = Some(2.0)`.
+        unsafe { applying(block) };
+        assert_eq!(unsafe { get(block, taa_def.target) }, Some(2.0));
+        {
+            let guard = state();
+            let o = &guard.as_ref().unwrap().opts[0];
+            assert_eq!(o.written(), None);
+            assert_eq!(o.title, Some(2.0));
+            assert_eq!(o.text(None), "title (2)");
+        }
+
+        // Explicit user overrides (`0`, `1`, `2`) still write `0.0`, `1.0`, `2.0`.
+        for (choice_idx, expected) in [(0usize, 0.0f64), (1, 1.0), (2, 2.0)] {
+            {
+                let mut guard = state();
+                let o = &mut guard.as_mut().unwrap().opts[0];
+                o.wanted = Some(choice_idx);
+                o.running = Some(choice_idx);
+                assert_eq!(o.written(), Some(expected));
+            }
+            unsafe {
+                put(block, taa_def.target, 2.0);
+                applying(block);
+                assert_eq!(get(block, taa_def.target), Some(expected));
+            }
+        }
+
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_title_values_name_custom_and_special_without_offering_them() {
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let ssro = opt_with_title("ssro_sample_count", 4.0);
+
+        assert_eq!(vol_custom.number(4.0), "custom");
+        assert_eq!(vol_custom.text(None), "title (custom)");
+        assert_eq!(vol_special.number(5.0), "special");
+        assert_eq!(vol_special.text(None), "title (special)");
+        assert_eq!(ssro.number(4.0), "4");
+        assert_eq!(ssro.text(None), "title (4)");
+
+        // Custom (4), Special (5), and legacy "max" stay unoffered as selectable choices.
+        assert_eq!(parse(vol_custom.def, "custom"), None);
+        assert_eq!(parse(vol_custom.def, "4"), None);
+        assert_eq!(parse(vol_custom.def, "max"), None);
+        assert_eq!(parse(vol_custom.def, "special"), None);
+        assert_eq!(parse(vol_custom.def, "5"), None);
+    }
+
+    #[test]
+    fn display_text_localizes_title_defaults() {
+        struct RestoreLang(&'static str);
+        impl Drop for RestoreLang {
+            fn drop(&mut self) {
+                kn_core::i18n::set_language(Some(self.0));
+            }
+        }
+        let _guard = RestoreLang(kn_core::i18n::language());
+
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
+        let blur_on = opt_with_title("motion_blur", 1.0);
+        let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+
+        kn_core::i18n::set_language(Some("en"));
+        assert_eq!(vol_custom.display_text(None), "title (custom)");
+        assert_eq!(vol_special.display_text(None), "title (special)");
+        assert_eq!(shadow_med.display_text(None), "title (medium)");
+        assert_eq!(blur_on.display_text(None), "title (on)");
+        assert_eq!(ssro_four.display_text(None), "title (4)");
+
+        kn_core::i18n::set_language(Some("zh-CN"));
+        assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
+        assert_eq!(vol_special.display_text(None), "游戏原值 (特殊)");
+        assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
+        assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
+        assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
+
+    #[test]
+    fn legacy_v0_17_max_quality_entries_auto_heal_to_default_on_load() {
+        let mut file = file::File::parse(
+            "[untested]\nvolumetrics_quality = max\nwater_quality = MAX\nlighting_quality = high\n",
+        );
+        let mut opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let dummy_path = Path::new("settings.ini");
+        assert!(load_entries_into_opts(dummy_path, &mut file, &mut opts));
+
+        let opt_wanted = |key: &str| opts.iter().find(|o| o.def.key == key).unwrap().wanted;
+        assert_eq!(opt_wanted("volumetrics_quality"), None);
+        assert_eq!(opt_wanted("water_quality"), None);
+        assert_eq!(opt_wanted("lighting_quality"), Some(2));
+
+        let healed = file::File::parse(&file.text());
+        let entries: Vec<(&str, &str)> = healed.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(
+            entries,
+            [
+                ("volumetrics_quality", "default"),
+                ("water_quality", "default"),
+                ("lighting_quality", "high"),
+            ]
+        );
+        assert!(!load_entries_into_opts(dummy_path, &mut file, &mut opts));
+    }
+
+    #[test]
+    fn preset_settle_debounce_coalesces_while_menu_open_reset_pending_or_settling() {
+        let settle = AtomicU8::new(0);
+        assert!(!should_hold_settings_commit(false, false, &settle));
+        assert!(!should_hold_settings_commit(true, false, &settle));
+        assert!(should_hold_settings_commit(false, true, &settle));
+
+        settle.store(PRESET_SETTLE_WINDOW, Ordering::Release);
+        // While F10 remains open, even 50 consecutive asks hold without dropping to 0.
+        for _ in 0..50 {
+            assert!(should_hold_settings_commit(true, false, &settle));
+        }
+        assert_eq!(settle.load(Ordering::Acquire), 1);
+
+        // Re-arming to 30 and closing F10 counts down all 30 asks before committing once.
+        settle.store(PRESET_SETTLE_WINDOW, Ordering::Release);
+        for expected_rem in (0..PRESET_SETTLE_WINDOW).rev() {
+            assert!(should_hold_settings_commit(false, false, &settle));
+            assert_eq!(settle.load(Ordering::Acquire), expected_rem);
+        }
+        assert!(!should_hold_settings_commit(false, false, &settle));
     }
 
     #[test]
@@ -1803,6 +1998,7 @@ mod tests {
 
     #[test]
     fn fov_vignette_and_setting_choice_helpers_round_trip() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for key in [
             "fov_third_on_foot",
             "fov_third_vehicle",
