@@ -570,22 +570,68 @@ fn tiles_after_copies() -> bool {
     *ON.get_or_init(|| parse_tiles_after_copies(kn_core::env_var("KN_TILES_AFTER_COPIES").ok().as_deref()))
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// A contiguous run of resource tiles `[tile, tile + tiles)` within one `(resource, heap)` group,
+/// mapped either to contiguous heap tiles `[heap_tile, heap_tile + tiles)` (`Some(heap_tile)`) or
+/// to `NULL` (`None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileRun {
+    tile: u32,
+    tiles: u32,
+    heap_tile: Option<u32>,
+}
+
+/// Coalesces `runs` (grouped by `(resource, heap)` and sorted by ascending `tile`) so adjacent
+/// resource tile spans merge whenever both are `NULL` or both map contiguous heap tiles.
+fn coalesce_tile_runs(runs: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
+    let mut out: Vec<TileRun> = Vec::new();
+    for next in runs {
+        if next.tiles == 0 {
+            continue;
+        }
+        if let Some(prev) = out.last_mut()
+            && prev.tile.checked_add(prev.tiles) == Some(next.tile)
+            && let Some(merged_tiles) = prev.tiles.checked_add(next.tiles)
+        {
+            let contiguous_heap = match (prev.heap_tile, next.heap_tile) {
+                (None, None) => true,
+                (Some(prev_ht), Some(next_ht)) => prev_ht.checked_add(prev.tiles) == Some(next_ht),
+                _ => false,
+            };
+            if contiguous_heap {
+                prev.tiles = merged_tiles;
+                continue;
+            }
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer), with
+/// adjacent tile runs coalesced.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
-    for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+    let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+    ops.sort_by_key(|o| (group_key(o), o.tile));
+    for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
+        let runs = coalesce_tile_runs(group.iter().map(|o| TileRun {
+            tile: o.tile,
+            tiles: o.tiles,
+            heap_tile: o.heap.as_ref().map(|h| h.1),
+        }));
+        if runs.is_empty() {
+            continue;
+        }
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
+            runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
+            runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, UseBox: false.into(), ..Default::default() }).collect();
+        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = runs
             .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
+            .map(|r| if r.heap_tile.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
             .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        let offsets: Vec<u32> = runs.iter().map(|r| r.heap_tile.unwrap_or(0)).collect();
+        let counts: Vec<u32> = runs.iter().map(|r| r.tiles).collect();
+        let n = runs.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -692,5 +738,51 @@ mod tests {
         assert_eq!(span_chunks(16, 4, 12, 100), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 16, 1), None);
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn coalesces_contiguous_mapped_tile_runs_and_breaks_on_gaps() {
+        let input = [
+            // Three adjacent resource spans with contiguous heap tiles -> merge into [0..7 -> 10..17).
+            TileRun { tile: 0, tiles: 1, heap_tile: Some(10) },
+            TileRun { tile: 1, tiles: 4, heap_tile: Some(11) },
+            TileRun { tile: 5, tiles: 2, heap_tile: Some(15) },
+            // Adjacent resource tile (7), but non-contiguous heap offset (25 != 17) -> breaks run.
+            TileRun { tile: 7, tiles: 3, heap_tile: Some(25) },
+            // Contiguous with previous [7..10 -> 25..28) -> merges into [7..12 -> 25..30).
+            TileRun { tile: 10, tiles: 2, heap_tile: Some(28) },
+            // Resource tile gap (14 != 12), even though heap offset (30) is contiguous -> breaks run.
+            TileRun { tile: 14, tiles: 4, heap_tile: Some(30) },
+        ];
+
+        assert_eq!(
+            coalesce_tile_runs(input),
+            vec![
+                TileRun { tile: 0, tiles: 7, heap_tile: Some(10) },
+                TileRun { tile: 7, tiles: 5, heap_tile: Some(25) },
+                TileRun { tile: 14, tiles: 4, heap_tile: Some(30) },
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesces_contiguous_null_unmap_runs_and_preserves_gaps() {
+        let input = [
+            TileRun { tile: 2, tiles: 1, heap_tile: None },
+            TileRun { tile: 3, tiles: 1, heap_tile: None },
+            TileRun { tile: 4, tiles: 4, heap_tile: None },
+            // Gap at resource tiles 8..10 -> starts a new NULL run at 10.
+            TileRun { tile: 10, tiles: 2, heap_tile: None },
+            TileRun { tile: 12, tiles: 3, heap_tile: None },
+        ];
+
+        assert_eq!(
+            coalesce_tile_runs(input),
+            vec![
+                TileRun { tile: 2, tiles: 6, heap_tile: None },
+                TileRun { tile: 10, tiles: 5, heap_tile: None },
+            ]
+        );
+        assert!(coalesce_tile_runs(std::iter::empty()).is_empty());
     }
 }

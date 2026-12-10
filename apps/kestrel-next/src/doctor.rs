@@ -25,6 +25,90 @@ const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_NVIDIA: u32 = 0x10DE;
 const VENDOR_INTEL: u32 = 0x8086;
 
+/// Maximum age in days before a GPU driver is flagged as outdated (`> 180` days).
+pub const DRIVER_OLD_DAYS: i64 = 180;
+
+#[cfg(windows)]
+const DISPLAY_CLASS_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// Parses a GPU `DriverDate` string in either Windows Display Class registry format
+/// (`M-D-YYYY`, e.g. `"11-26-2026"`, `"2-3-2026"`) or ISO / slash format
+/// (`YYYY-MM-DD` / `YYYY/MM/DD`, e.g. `"2026-11-26"`), returning `(year, month, day)`.
+pub fn parse_driver_date(text: &str) -> Option<(u32, u32, u32)> {
+    let s = text.trim();
+    let sep = if s.contains('-') && !s.contains('/') {
+        '-'
+    } else if s.contains('/') && !s.contains('-') {
+        '/'
+    } else {
+        return None;
+    };
+    let mut parts = s.split(sep);
+    let (p0, p1, p2) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (a, b, c) = (
+        p0.parse::<u32>().ok()?,
+        p1.parse::<u32>().ok()?,
+        p2.parse::<u32>().ok()?,
+    );
+    let (y, m, d) = if p0.len() == 4 && p2.len() <= 2 {
+        (a, b, c)
+    } else if p2.len() == 4 && p0.len() <= 2 {
+        (c, a, b)
+    } else if a >= 2000 {
+        (a, b, c)
+    } else {
+        (c, a, b)
+    };
+    ((2000..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d))
+        .then_some((y, m, d))
+}
+
+/// Exact proleptic Gregorian days since `1970-01-01` (`days_since_epoch(1970, 1, 1) == 0`).
+pub fn days_since_epoch(y: u32, m: u32, d: u32) -> i64 {
+    let (y, m, d) = (
+        i64::from(y) - i64::from(m <= 2),
+        i64::from(m),
+        i64::from(d),
+    );
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Returns the official graphics driver download URL for NVIDIA, AMD, or Intel GPUs.
+pub fn driver_download_url(vendor_id: u32, adapter_name: &str) -> Option<&'static str> {
+    match vendor_id {
+        VENDOR_NVIDIA => return Some("https://www.nvidia.com/Download/index.aspx"),
+        VENDOR_AMD => return Some("https://www.amd.com/en/support/download/drivers.html"),
+        VENDOR_INTEL => {
+            return Some(
+                "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html",
+            );
+        }
+        _ => {}
+    }
+    let upper = adapter_name.to_ascii_uppercase();
+    if upper.contains("NVIDIA") || upper.contains("GEFORCE") {
+        Some("https://www.nvidia.com/Download/index.aspx")
+    } else if upper.contains("AMD")
+        || upper.contains("RADEON")
+        || upper.contains("ADVANCED MICRO")
+    {
+        Some("https://www.amd.com/en/support/download/drivers.html")
+    } else if upper.contains("INTEL") {
+        Some(
+            "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html",
+        )
+    } else {
+        None
+    }
+}
+
 /// Display language family selected for `kestrel-next doctor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -227,7 +311,9 @@ pub struct GpuFacts {
     pub dedicated_vram_bytes: u64,
     pub local_budget_bytes: u64,
     pub local_usage_bytes: u64,
-    pub driver_version: String,
+    pub driver_version: Option<String>,
+    pub driver_date: Option<(u32, u32, u32)>,
+    pub driver_age_days: Option<i64>,
     pub d3d12_device_ok: bool,
     pub d3d12_error: Option<String>,
     pub shader_model: u32,
@@ -1052,7 +1138,7 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
         device_id: u32,
         dedicated_vram: u64,
         luid: (i32, u32),
-        driver_version: String,
+        wddm_version: Option<String>,
         local_budget: u64,
         local_usage: u64,
     }
@@ -1091,11 +1177,10 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
                 let name = String::from_utf16_lossy(&desc.Description[..end])
                     .trim()
                     .to_owned();
-                let driver_version = adapter
+                let wddm_version = adapter
                     .CheckInterfaceSupport(&IDXGIDevice::IID)
                     .ok()
-                    .map(|umd| format_driver_version(umd, desc.VendorId))
-                    .unwrap_or_else(|| "unknown".to_owned());
+                    .map(format_wddm_quad);
 
                 let (mut local_budget, mut local_usage) = (0u64, 0u64);
                 if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
@@ -1157,7 +1242,7 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
                     device_id: desc.DeviceId,
                     dedicated_vram: desc.DedicatedVideoMemory as u64,
                     luid,
-                    driver_version,
+                    wddm_version,
                     local_budget,
                     local_usage,
                 });
@@ -1175,7 +1260,9 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
                 dedicated_vram_bytes: 0,
                 local_budget_bytes: 0,
                 local_usage_bytes: 0,
-                driver_version: String::new(),
+                driver_version: None,
+                driver_date: None,
+                driver_age_days: None,
                 d3d12_device_ok: false,
                 d3d12_error: Some("No hardware DXGI adapter found".to_owned()),
                 shader_model: 0,
@@ -1414,6 +1501,23 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
         None
     };
 
+    let (reg_driver_ver, driver_date) = probe_display_class_driver(
+        primary.vendor_id,
+        primary.device_id,
+        &primary.name,
+        primary.wddm_version.as_deref(),
+    );
+    let driver_version = reg_driver_ver
+        .or_else(|| primary.wddm_version.clone())
+        .map(|v| decorate_driver_version(&v, primary.vendor_id));
+    let driver_age_days = driver_date.and_then(|(y, m, d)| {
+        let now_days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|dur| (dur.as_secs() / 86_400) as i64)?;
+        Some((now_days - days_since_epoch(y, m, d)).max(0))
+    });
+
     (
         GpuFacts {
             found: true,
@@ -1423,7 +1527,9 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
             dedicated_vram_bytes: primary.dedicated_vram,
             local_budget_bytes: primary.local_budget,
             local_usage_bytes: primary.local_usage,
-            driver_version: primary.driver_version.clone(),
+            driver_version,
+            driver_date,
+            driver_age_days,
             d3d12_device_ok: chosen_dev.is_some(),
             d3d12_error: if chosen_dev.is_some() { None } else { last_err },
             shader_model,
@@ -1547,7 +1653,9 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
             dedicated_vram_bytes: 0,
             local_budget_bytes: 0,
             local_usage_bytes: 0,
-            driver_version: String::new(),
+            driver_version: None,
+            driver_date: None,
+            driver_age_days: None,
             d3d12_device_ok: false,
             d3d12_error: None,
             shader_model: 0,
@@ -1567,22 +1675,149 @@ fn probe_gpu_and_displays() -> (GpuFacts, Vec<DisplayFacts>) {
     )
 }
 
-fn format_driver_version(umd: i64, vendor_id: u32) -> String {
+#[cfg(windows)]
+fn format_wddm_quad(umd: i64) -> String {
     let v = umd as u64;
-    let (a, b, c, d) = (
+    format!(
+        "{}.{}.{}.{}",
         v >> 48,
         (v >> 32) & 0xFFFF,
         (v >> 16) & 0xFFFF,
-        v & 0xFFFF,
-    );
-    let wddm = format!("{a}.{b}.{c}.{d}");
-    if vendor_id == VENDOR_NVIDIA && c >= 10 && d < 10000 {
-        let branch = (c % 10) * 10000 + d;
-        if (40000..=99999).contains(&branch) {
-            return format!("{wddm} ({}.{:02})", branch / 100, branch % 100);
+        v & 0xFFFF
+    )
+}
+
+#[cfg(any(windows, test))]
+fn decorate_driver_version(raw: &str, vendor_id: u32) -> String {
+    let trimmed = raw.trim();
+    if vendor_id == VENDOR_NVIDIA && !trimmed.contains('(') {
+        let mut parts = trimmed.split('.');
+        if let (Some(_a), Some(_b), Some(c), Some(d), None) = (
+            parts.next().and_then(|p| p.parse::<u64>().ok()),
+            parts.next().and_then(|p| p.parse::<u64>().ok()),
+            parts.next().and_then(|p| p.parse::<u64>().ok()),
+            parts.next().and_then(|p| p.parse::<u64>().ok()),
+            parts.next(),
+        ) && c >= 10
+            && d < 10000
+        {
+            let branch = (c % 10) * 10000 + d;
+            if (40000..=99999).contains(&branch) {
+                return format!("{trimmed} ({}.{:02})", branch / 100, branch % 100);
+            }
         }
     }
-    wddm
+    trimmed.to_owned()
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayClassEntry {
+    index: u32,
+    matching_device_id: String,
+    driver_desc: String,
+    driver_version: Option<String>,
+    driver_date: Option<(u32, u32, u32)>,
+    vram_bytes: u64,
+}
+
+#[cfg(any(windows, test))]
+fn select_display_class_driver<'a>(
+    entries: &'a [DisplayClassEntry],
+    vendor_id: u32,
+    device_id: u32,
+    adapter_name: &str,
+    active_wddm: Option<&str>,
+) -> Option<&'a DisplayClassEntry> {
+    if entries.is_empty() {
+        return None;
+    }
+    let pci_tag = (vendor_id != 0 && device_id != 0)
+        .then(|| format!("VEN_{vendor_id:04X}&DEV_{device_id:04X}"));
+    let want_name = adapter_name.trim().to_ascii_uppercase();
+
+    let date_rank = |e: &DisplayClassEntry| {
+        e.driver_date
+            .map_or(i64::MIN, |(y, m, d)| days_since_epoch(y, m, d))
+    };
+    let wddm_match = |e: &DisplayClassEntry| {
+        active_wddm.is_some_and(|w| e.driver_version.as_deref() == Some(w))
+    };
+    let desc_match = |e: &DisplayClassEntry| {
+        !want_name.is_empty() && e.driver_desc.to_ascii_uppercase() == want_name
+    };
+
+    // 1. Match by PCI `VEN_xxxx&DEV_yyyy` (`MatchingDeviceId`).
+    if let Some(ref tag) = pci_tag
+        && let Some(best) = entries
+            .iter()
+            .filter(|e| e.matching_device_id.to_ascii_uppercase().contains(tag))
+            .max_by_key(|e| (wddm_match(*e), desc_match(*e), date_rank(*e), e.index))
+    {
+        return Some(best);
+    }
+
+    // 2. Match by `DriverDesc` against the selected DXGI adapter description.
+    if !want_name.is_empty()
+        && let Some(best) = entries
+            .iter()
+            .filter(|e| desc_match(*e))
+            .max_by_key(|e| (wddm_match(*e), date_rank(*e), e.vram_bytes, e.index))
+    {
+        return Some(best);
+    }
+
+    // 3. Fall back to the adapter with the largest `HardwareInformation.qwMemorySize`.
+    entries
+        .iter()
+        .max_by_key(|e| (e.vram_bytes, date_rank(*e), e.index))
+}
+
+#[cfg(windows)]
+fn probe_display_class_driver(
+    vendor_id: u32,
+    device_id: u32,
+    adapter_name: &str,
+    active_wddm: Option<&str>,
+) -> (Option<String>, Option<(u32, u32, u32)>) {
+    let mut entries = Vec::new();
+    for index in 0..64u32 {
+        let subkey = format!(r"{DISPLAY_CLASS_KEY}\{index:04}");
+        let driver_desc = reg_read_string_hklm(&subkey, "DriverDesc").unwrap_or_default();
+        let matching_device_id =
+            reg_read_string_hklm(&subkey, "MatchingDeviceId").unwrap_or_default();
+        if driver_desc.is_empty() && matching_device_id.is_empty() {
+            continue;
+        }
+        let driver_version =
+            reg_read_string_hklm(&subkey, "DriverVersion").filter(|s| !s.is_empty());
+        let driver_date =
+            reg_read_string_hklm(&subkey, "DriverDate").and_then(|s| parse_driver_date(&s));
+        if driver_version.is_none() && driver_date.is_none() {
+            continue;
+        }
+        let vram_bytes = reg_read_u64_hklm(&subkey, "HardwareInformation.qwMemorySize")
+            .or_else(|| reg_read_u64_hklm(&subkey, "HardwareInformation.MemorySize"))
+            .unwrap_or(0);
+        entries.push(DisplayClassEntry {
+            index,
+            matching_device_id,
+            driver_desc,
+            driver_version,
+            driver_date,
+            vram_bytes,
+        });
+    }
+    let Some(chosen) = select_display_class_driver(
+        &entries,
+        vendor_id,
+        device_id,
+        adapter_name,
+        active_wddm,
+    ) else {
+        return (None, None);
+    };
+    (chosen.driver_version.clone(), chosen.driver_date)
 }
 
 fn locate_exe_and_bin_dirs() -> (PathBuf, PathBuf) {
@@ -2222,6 +2457,49 @@ fn reg_read_dword_hklm(subkey: &str, value_name: &str) -> Option<u32> {
     }
 }
 
+#[cfg(windows)]
+fn reg_read_u64_hklm(subkey: &str, value_name: &str) -> Option<u64> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Read-only 4-byte or 8-byte value query on `HKEY_LOCAL_MACHINE`.
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut kind = 0u32;
+        let mut buf = [0u8; 8];
+        let mut byte_len = buf.len() as u32;
+        let q = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buf.as_mut_ptr(),
+            &mut byte_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if q != 0 {
+            return None;
+        }
+        if (kind == REG_QWORD || kind == REG_BINARY) && byte_len == 8 {
+            Some(u64::from_le_bytes(buf))
+        } else if (kind == REG_DWORD || kind == REG_BINARY) && byte_len == 4 {
+            Some(u64::from(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])))
+        } else {
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure Report Evaluation (`Facts` -> `Report`)
 // ---------------------------------------------------------------------------
@@ -2826,11 +3104,22 @@ fn build_block_gpu(facts: &Facts, lang: Lang) -> ReportBlock {
     } else {
         String::new()
     };
-    let drv_word = tr(lang, "驱动", "驅動", "Driver");
-    let card_line = format!(
-        "{}{} · {:.1} GiB VRAM · {} {}",
-        facts.gpu.name, arch_badge, vram_gib, drv_word, facts.gpu.driver_version
-    );
+    let drv_ver = facts
+        .gpu
+        .driver_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let card_line = match drv_ver {
+        Some(ver) => {
+            let drv_word = tr(lang, "驱动", "驅動", "Driver");
+            format!(
+                "{}{} · {:.1} GiB VRAM · {} {}",
+                facts.gpu.name, arch_badge, vram_gib, drv_word, ver
+            )
+        }
+        None => format!("{}{} · {:.1} GiB VRAM", facts.gpu.name, arch_badge, vram_gib),
+    };
     let card_status = if vram_gib >= 6.0 {
         Status::Pass
     } else {
@@ -2855,6 +3144,97 @@ fn build_block_gpu(facts: &Facts, lang: Lang) -> ReportBlock {
             label: tr(lang, "其它显卡", "其它顯示卡", "other card").to_owned(),
             status: Status::Info,
             lines: vec![others.join(" · ")],
+        });
+    }
+
+    // 1b. Graphics Driver Version & Age Health Check (`> 180` days)
+    let drv_date_iso = facts
+        .gpu
+        .driver_date
+        .map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}"));
+    if drv_ver.is_some() || drv_date_iso.is_some() {
+        let drv_label = tr(lang, "显卡驱动", "顯示卡驅動", "Graphics Driver").to_owned();
+        let (drv_status, drv_lines) = match facts.gpu.driver_age_days {
+            Some(days) if days > DRIVER_OLD_DAYS => {
+                let headline = match (drv_ver, drv_date_iso.as_deref(), lang) {
+                    (Some(v), Some(dt), Lang::ZhCn) => format!(
+                        "版本 {v} · 发布日期 {dt} (距今 {days} 天，已超 {DRIVER_OLD_DAYS} 天)"
+                    ),
+                    (Some(v), Some(dt), Lang::ZhTw) => format!(
+                        "版本 {v} · 發佈日期 {dt} (距今 {days} 天，已超 {DRIVER_OLD_DAYS} 天)"
+                    ),
+                    (Some(v), Some(dt), Lang::En) => format!(
+                        "Version {v} · {dt} ({days} days old, > {DRIVER_OLD_DAYS} days)"
+                    ),
+                    (Some(v), None, Lang::ZhCn | Lang::ZhTw) => format!(
+                        "版本 {v} (距今 {days} 天，已超 {DRIVER_OLD_DAYS} 天)"
+                    ),
+                    (Some(v), None, Lang::En) => format!(
+                        "Version {v} ({days} days old, > {DRIVER_OLD_DAYS} days)"
+                    ),
+                    (None, Some(dt), Lang::ZhCn) => format!(
+                        "发布日期 {dt} (距今 {days} 天，已超 {DRIVER_OLD_DAYS} 天)"
+                    ),
+                    (None, Some(dt), Lang::ZhTw) => format!(
+                        "發佈日期 {dt} (距今 {days} 天，已超 {DRIVER_OLD_DAYS} 天)"
+                    ),
+                    (None, Some(dt), Lang::En) => format!(
+                        "Driver date {dt} ({days} days old, > {DRIVER_OLD_DAYS} days)"
+                    ),
+                    (None, None, _) => unreachable!(),
+                };
+                let risk_line = tr(
+                    lang,
+                    "↳ 驱动已超 6 个月未更新: 旧版驱动易引发 D3D12 设备丢失 (0x887A0005)、黑贴图或 FSR/DLSS 帧生成失效",
+                    "↳ 驅動已超 6 個月未更新: 舊版驅動易引發 D3D12 裝置遺失 (0x887A0005)、黑貼圖或 FSR/DLSS 幀生成失效",
+                    "↳ Driver is over 6 months old: outdated drivers can cause D3D12 Device Lost (0x887A0005), black textures, or FSR/DLSS frame-generation failures",
+                )
+                .to_owned();
+                let fix_line = match driver_download_url(facts.gpu.vendor_id, &facts.gpu.name) {
+                    Some(url) => match lang {
+                        Lang::ZhCn => format!("↳ 官方最新驱动下载: {url}"),
+                        Lang::ZhTw => format!("↳ 官方最新驅動下載: {url}"),
+                        Lang::En => format!("↳ Update driver: {url}"),
+                    },
+                    None => tr(
+                        lang,
+                        "↳ 请前往显卡厂商官网下载并安装最新显卡驱动",
+                        "↳ 請前往顯示卡廠商官網下載並安裝最新顯示卡驅動",
+                        "↳ Download and install the latest graphics driver from your GPU vendor",
+                    )
+                    .to_owned(),
+                };
+                (Status::Warn, vec![headline, risk_line, fix_line])
+            }
+            age_opt => {
+                let headline = match (drv_ver, drv_date_iso.as_deref(), age_opt, lang) {
+                    (Some(v), Some(dt), Some(days), Lang::ZhCn) if days >= 0 => {
+                        format!("版本 {v} · 发布日期 {dt} (距今 {days} 天)")
+                    }
+                    (Some(v), Some(dt), Some(days), Lang::ZhTw) if days >= 0 => {
+                        format!("版本 {v} · 發佈日期 {dt} (距今 {days} 天)")
+                    }
+                    (Some(v), Some(dt), Some(days), Lang::En) if days >= 0 => {
+                        format!("Version {v} · {dt} ({days} days old)")
+                    }
+                    (Some(v), Some(dt), _, Lang::ZhCn) => format!("版本 {v} · 发布日期 {dt}"),
+                    (Some(v), Some(dt), _, Lang::ZhTw) => format!("版本 {v} · 發佈日期 {dt}"),
+                    (Some(v), Some(dt), _, Lang::En) => format!("Version {v} · {dt}"),
+                    (Some(v), None, _, Lang::ZhCn | Lang::ZhTw) => format!("版本 {v}"),
+                    (Some(v), None, _, Lang::En) => format!("Version {v}"),
+                    (None, Some(dt), _, Lang::ZhCn) => format!("发布日期 {dt}"),
+                    (None, Some(dt), _, Lang::ZhTw) => format!("發佈日期 {dt}"),
+                    (None, Some(dt), _, Lang::En) => format!("Driver date {dt}"),
+                    (None, None, _, _) => unreachable!(),
+                };
+                (Status::Pass, vec![headline])
+            }
+        };
+        items.push(ReportItem {
+            key: "driver",
+            label: drv_label,
+            status: drv_status,
+            lines: drv_lines,
         });
     }
 
@@ -4126,16 +4506,22 @@ pub fn render_json(facts: &Facts, report: &Report, lang: Lang) -> String {
         facts.memory.configured_mts.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         facts.memory.rated_mts.map_or_else(|| "null".to_owned(), |v| v.to_string())
     );
+    let gpu_driver_date = facts
+        .gpu
+        .driver_date
+        .map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}"));
     let _ = writeln!(
         s,
-        "    \"gpu\": {{ \"found\": {}, \"name\": {}, \"vendor_id\": {}, \"device_id\": {}, \"dedicated_vram_bytes\": {}, \"local_budget_bytes\": {}, \"driver_version\": {}, \"d3d12_ok\": {}, \"shader_model\": {}, \"mesh_shader_tier\": {}, \"resource_binding_tier\": {}, \"enhanced_barriers\": {}, \"raytracing_tier\": {}, \"wave_min\": {}, \"wave_max\": {}, \"nv_heap_mb\": {}, \"hw_sch_mode\": {} }},",
+        "    \"gpu\": {{ \"found\": {}, \"name\": {}, \"vendor_id\": {}, \"device_id\": {}, \"dedicated_vram_bytes\": {}, \"local_budget_bytes\": {}, \"driver_version\": {}, \"driver_date\": {}, \"driver_age_days\": {}, \"d3d12_ok\": {}, \"shader_model\": {}, \"mesh_shader_tier\": {}, \"resource_binding_tier\": {}, \"enhanced_barriers\": {}, \"raytracing_tier\": {}, \"wave_min\": {}, \"wave_max\": {}, \"nv_heap_mb\": {}, \"hw_sch_mode\": {} }},",
         facts.gpu.found,
         json_escape(&facts.gpu.name),
         facts.gpu.vendor_id,
         facts.gpu.device_id,
         facts.gpu.dedicated_vram_bytes,
         facts.gpu.local_budget_bytes,
-        json_escape(&facts.gpu.driver_version),
+        json_opt_str(facts.gpu.driver_version.as_deref()),
+        json_opt_str(gpu_driver_date.as_deref()),
+        facts.gpu.driver_age_days.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         facts.gpu.d3d12_device_ok,
         facts.gpu.shader_model,
         facts.gpu.mesh_shader_tier,
@@ -4353,7 +4739,9 @@ mod tests {
                 dedicated_vram_bytes: 24u64 << 30,
                 local_budget_bytes: 23u64 << 30,
                 local_usage_bytes: 1u64 << 30,
-                driver_version: "32.0.21045.29003".to_owned(),
+                driver_version: Some("32.0.21045.29003".to_owned()),
+                driver_date: Some((2026, 11, 26)),
+                driver_age_days: Some(14),
                 d3d12_device_ok: true,
                 d3d12_error: None,
                 shader_model: 0x68,
@@ -4678,6 +5066,260 @@ mod tests {
             assert!(json.ends_with('}'));
             assert!(json.contains("\"blocks\": ["));
             assert!(json.contains("\"summary\": {"));
+        }
+    }
+
+    #[test]
+    fn parses_driver_dates_and_computes_epoch_days() {
+        // Windows Display Class registry `M-D-YYYY` format
+        assert_eq!(parse_driver_date("11-26-2026"), Some((2026, 11, 26)));
+        assert_eq!(parse_driver_date("2-3-2026 "), Some((2026, 2, 3)));
+        assert_eq!(parse_driver_date(" 12-31-2025 "), Some((2025, 12, 31)));
+
+        // ISO and slash `YYYY-MM-DD` / `YYYY/MM/DD` formats
+        assert_eq!(parse_driver_date("2026-11-26"), Some((2026, 11, 26)));
+        assert_eq!(parse_driver_date("2026/11/26"), Some((2026, 11, 26)));
+        assert_eq!(parse_driver_date("2026/2/3"), Some((2026, 2, 3)));
+        assert_eq!(parse_driver_date("1-1-2000"), Some((2000, 1, 1)));
+        assert_eq!(parse_driver_date("2100-12-31"), Some((2100, 12, 31)));
+
+        // Out-of-range and malformed inputs (`1..=12`, `1..=31`, `2000..=2100`)
+        assert_eq!(parse_driver_date("13-1-2026"), None);
+        assert_eq!(parse_driver_date("0-15-2026"), None);
+        assert_eq!(parse_driver_date("2-0-2026"), None);
+        assert_eq!(parse_driver_date("2-32-2026"), None);
+        assert_eq!(parse_driver_date("12-31-1999"), None);
+        assert_eq!(parse_driver_date("1999-12-31"), None);
+        assert_eq!(parse_driver_date("2101-01-01"), None);
+        assert_eq!(parse_driver_date("2026-11/26"), None);
+        assert_eq!(parse_driver_date("11-26-2026-1"), None);
+        assert_eq!(parse_driver_date("x"), None);
+        assert_eq!(parse_driver_date(""), None);
+
+        // Proleptic Gregorian epoch days & 180-day threshold
+        assert_eq!(DRIVER_OLD_DAYS, 180);
+        assert_eq!(days_since_epoch(1970, 1, 1), 0);
+        assert_eq!(days_since_epoch(2000, 3, 1), 11_017);
+        assert_eq!(
+            days_since_epoch(2026, 12, 10) - days_since_epoch(2026, 6, 13),
+            180
+        );
+
+        // Official vendor driver download URLs + adapter name fallbacks
+        assert_eq!(
+            driver_download_url(VENDOR_NVIDIA, ""),
+            Some("https://www.nvidia.com/Download/index.aspx")
+        );
+        assert_eq!(
+            driver_download_url(VENDOR_AMD, ""),
+            Some("https://www.amd.com/en/support/download/drivers.html")
+        );
+        assert_eq!(
+            driver_download_url(VENDOR_INTEL, ""),
+            Some(
+                "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html"
+            )
+        );
+        assert_eq!(
+            driver_download_url(0, "NVIDIA GeForce RTX 4080"),
+            Some("https://www.nvidia.com/Download/index.aspx")
+        );
+        assert_eq!(
+            driver_download_url(0, "AMD Radeon RX 7800 XT"),
+            Some("https://www.amd.com/en/support/download/drivers.html")
+        );
+        assert_eq!(
+            driver_download_url(0, "Intel(R) Arc(TM) B580 Graphics"),
+            Some(
+                "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html"
+            )
+        );
+        assert_eq!(driver_download_url(0, "Microsoft Basic Display Adapter"), None);
+
+        // NVIDIA WDDM branch decoration & Display Class adapter matching priority
+        assert_eq!(
+            decorate_driver_version("32.0.15.6636", VENDOR_NVIDIA),
+            "32.0.15.6636 (566.36)"
+        );
+        let entries = vec![
+            DisplayClassEntry {
+                index: 0,
+                matching_device_id: r"pci\ven_8086&dev_a780".to_owned(),
+                driver_desc: "Intel(R) UHD Graphics 770".to_owned(),
+                driver_version: Some("32.0.101.6078".to_owned()),
+                driver_date: Some((2026, 9, 18)),
+                vram_bytes: 128 << 20,
+            },
+            DisplayClassEntry {
+                index: 1,
+                matching_device_id: r"pci\ven_10de&dev_2684".to_owned(),
+                driver_desc: "NVIDIA GeForce RTX 4090".to_owned(),
+                driver_version: Some("31.0.15.3623".to_owned()),
+                driver_date: Some((2023, 6, 8)),
+                vram_bytes: 24u64 << 30,
+            },
+            DisplayClassEntry {
+                index: 2,
+                matching_device_id: r"PCI\VEN_10DE&DEV_2684&SUBSYS_169C10DE".to_owned(),
+                driver_desc: "NVIDIA GeForce RTX 4090".to_owned(),
+                driver_version: Some("32.0.15.6636".to_owned()),
+                driver_date: Some((2026, 11, 26)),
+                vram_bytes: 24u64 << 30,
+            },
+        ];
+        // PCI match prefers the active WDDM version / newest entry
+        let by_pci = select_display_class_driver(
+            &entries,
+            VENDOR_NVIDIA,
+            0x2684,
+            "NVIDIA GeForce RTX 4090",
+            Some("32.0.15.6636"),
+        )
+        .unwrap();
+        assert_eq!(by_pci.index, 2);
+        // `DriverDesc` match when PCI IDs don't match
+        let by_desc = select_display_class_driver(
+            &entries,
+            0,
+            0,
+            "Intel(R) UHD Graphics 770",
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_desc.index, 0);
+        // Largest `qwMemorySize` fallback when neither PCI ID nor `DriverDesc` matches
+        let by_vram = select_display_class_driver(&entries, 0, 0, "Unknown Adapter", None).unwrap();
+        assert_eq!(by_vram.index, 2);
+    }
+
+    #[test]
+    fn fresh_gpu_driver_passes_across_zh_cn_zh_tw_and_en() {
+        for age in [30i64, DRIVER_OLD_DAYS] {
+            let mut facts = sample_high_end_amd_facts();
+            facts.gpu.driver_version = Some("32.0.21045.29003".to_owned());
+            facts.gpu.driver_date = Some((2026, 11, 10));
+            facts.gpu.driver_age_days = Some(age);
+
+            for (lang, expected_label) in [
+                (Lang::ZhCn, "显卡驱动"),
+                (Lang::ZhTw, "顯示卡驅動"),
+                (Lang::En, "Graphics Driver"),
+            ] {
+                let report = build_report(&facts, lang);
+                assert_eq!(report.failures, 0);
+                assert_eq!(report.warnings, 0, "{lang:?} age={age}: must not warn");
+
+                let drv_item = report.blocks[1]
+                    .items
+                    .iter()
+                    .find(|i| i.key == "driver")
+                    .expect("expected Graphics Driver check row");
+                assert_eq!(drv_item.label, expected_label);
+                assert_eq!(drv_item.status, Status::Pass);
+                assert!(drv_item.lines[0].contains("32.0.21045.29003"));
+                assert!(drv_item.lines[0].contains("2026-11-10"));
+
+                let boxed = render_box(&report, false);
+                assert_box_geometry_aligned(&boxed, &format!("fresh {lang:?} age={age}"));
+
+                let json = render_json(&facts, &report, lang);
+                assert!(json.contains("\"driver_date\": \"2026-11-10\""));
+                assert!(json.contains(&format!("\"driver_age_days\": {age}")));
+            }
+        }
+
+        // When neither `driver_version` nor `driver_date` is present, omit the row cleanly.
+        let mut no_drv = sample_high_end_amd_facts();
+        no_drv.gpu.driver_version = None;
+        no_drv.gpu.driver_date = None;
+        no_drv.gpu.driver_age_days = None;
+        let report = build_report(&no_drv, Lang::En);
+        assert!(
+            !report.blocks[1].items.iter().any(|i| i.key == "driver"),
+            "driver row must be omitted when both version and date are absent"
+        );
+    }
+
+    #[test]
+    fn outdated_gpu_driver_over_180_days_warns_with_vendor_url_across_all_languages() {
+        let cases = [
+            (
+                VENDOR_NVIDIA,
+                "NVIDIA GeForce RTX 4070",
+                "32.0.15.5123 (551.23)",
+                Some(Some(2048u32)),
+                "https://www.nvidia.com/Download/index.aspx",
+            ),
+            (
+                VENDOR_AMD,
+                "AMD Radeon RX 7900 XTX",
+                "31.0.24002.92",
+                None,
+                "https://www.amd.com/en/support/download/drivers.html",
+            ),
+            (
+                VENDOR_INTEL,
+                "Intel(R) Arc(TM) A770 Graphics",
+                "31.0.101.5333",
+                None,
+                "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html",
+            ),
+        ];
+
+        for (vendor_id, gpu_name, ver, nv_heap, expected_url) in cases {
+            let mut facts = sample_high_end_amd_facts();
+            facts.gpu.vendor_id = vendor_id;
+            facts.gpu.name = gpu_name.to_owned();
+            facts.gpu.nv_heap_mb = nv_heap;
+            facts.gpu.driver_version = Some(ver.to_owned());
+            facts.gpu.driver_date = Some((2026, 4, 14));
+            facts.gpu.driver_age_days = Some(240);
+
+            for (lang, expected_label, expected_tex_term) in [
+                (Lang::ZhCn, "显卡驱动", "黑贴图"),
+                (Lang::ZhTw, "顯示卡驅動", "黑貼圖"),
+                (Lang::En, "Graphics Driver", "black textures"),
+            ] {
+                let report = build_report(&facts, lang);
+                assert_eq!(report.failures, 0);
+                assert_eq!(
+                    report.warnings, 1,
+                    "{gpu_name} {lang:?}: expected single warning from 240-day driver"
+                );
+                assert_eq!(report.summary_status, Status::Warn);
+
+                let drv_item = report.blocks[1]
+                    .items
+                    .iter()
+                    .find(|i| i.key == "driver")
+                    .expect("expected Graphics Driver check row");
+                assert_eq!(drv_item.label, expected_label);
+                assert_eq!(drv_item.status, Status::Warn);
+
+                let joined = drv_item.lines.join("\n");
+                assert!(joined.contains(ver), "missing version in: {joined}");
+                assert!(joined.contains("2026-04-14"), "missing ISO date in: {joined}");
+                assert!(joined.contains("240"), "missing age in days in: {joined}");
+                assert!(joined.contains("0x887A0005"), "missing Device Lost code in: {joined}");
+                assert!(joined.contains(expected_tex_term), "missing texture note in: {joined}");
+                assert!(joined.contains("FSR/DLSS"), "missing FG note in: {joined}");
+                assert!(joined.contains(expected_url), "missing vendor URL in: {joined}");
+
+                for color in [false, true] {
+                    let boxed = render_box(&report, color);
+                    assert_box_geometry_aligned(
+                        &boxed,
+                        &format!("outdated {gpu_name} {lang:?} color={color}"),
+                    );
+                }
+
+                let plain = render_plain(&report, lang);
+                assert!(plain.contains(expected_url));
+
+                let json = render_json(&facts, &report, lang);
+                assert!(json.contains("\"driver_date\": \"2026-04-14\""));
+                assert!(json.contains("\"driver_age_days\": 240"));
+            }
         }
     }
 }

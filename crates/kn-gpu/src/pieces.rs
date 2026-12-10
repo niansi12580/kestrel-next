@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`pieces_chunk_bytes`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on [`pieces_chunk_bytes`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -128,12 +128,63 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// D3D12 standard tile size (`64 KiB`).
+const TILE_BYTES: u64 = 64 << 10;
+/// Default sparse chunk size for `12–24+ GB` cards (`256 KiB`, 4 tiles — 16x finer than `4 MiB`).
+const DEFAULT_CHUNK: u64 = 256 << 10;
+/// Bounds for `KN_PIECES_CHUNK_KB` (`64 KiB` to `16 MiB`).
+const MIN_CHUNK_KB: u64 = 64;
+const MAX_CHUNK_KB: u64 = 16_384;
+/// DXGI budget boundary (`9.5 GiB`) at or below which reserved geometry buffers use 1-tile (`64 KiB`) chunks.
+const LOW_VRAM_BUDGET_MOST: u64 = 9_728 << 20;
+
+/// Selects the sparse tile-mapping chunk size for a [`LARGE`] (`256 MiB`) geometry buffer.
+///
+/// Always returns a power-of-two multiple of [`TILE_BYTES`] (`64 KiB`) in `64 KiB..=16 MiB`
+/// so `LARGE.is_multiple_of(chunk)` and `chunk.is_multiple_of(TILE_BYTES)` hold unconditionally.
+fn choose_pieces_chunk_bytes(env_kb: Option<&str>, budget_bytes: Option<u64>) -> u64 {
+    if let Some(kb) = env_kb
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&kb| kb > 0)
+    {
+        let clamped_kb = kb.clamp(MIN_CHUNK_KB, MAX_CHUNK_KB);
+        let pow2_kb = clamped_kb.next_power_of_two().min(MAX_CHUNK_KB);
+        let chunk = pow2_kb * 1024;
+        debug_assert!(chunk.is_multiple_of(TILE_BYTES) && LARGE.is_multiple_of(chunk));
+        return chunk;
+    }
+    match budget_bytes {
+        Some(b) if b <= LOW_VRAM_BUDGET_MOST => TILE_BYTES,
+        _ => DEFAULT_CHUNK,
+    }
+}
+
+/// The sparse chunk size for large geometry buffers, cached once `KN_PIECES_CHUNK_KB` or
+/// `crate::cardmem::figures()` resolves it.
+fn pieces_chunk_bytes() -> u64 {
+    static CHUNK_BYTES: OnceLock<u64> = OnceLock::new();
+    if let Some(&chunk) = CHUNK_BYTES.get() {
+        return chunk;
+    }
+    let env_val = kn_core::env_var("KN_PIECES_CHUNK_KB").ok();
+    let figures = crate::cardmem::figures();
+    let chunk = choose_pieces_chunk_bytes(env_val.as_deref(), figures.map(|f| f.budget));
+    let has_valid_env = env_val
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.parse::<u64>().is_ok_and(|kb| kb > 0));
+    if (has_valid_env || figures.is_some()) && CHUNK_BYTES.set(chunk).is_ok() {
+        tracing::info!(
+            chunk_kb = chunk >> 10,
+            budget_mb = figures.map(|f| f.budget >> 20),
+            "pieces: reserved geometry buffers map memory in {} KiB chunks",
+            chunk >> 10,
+        );
+    }
+    chunk
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -417,7 +468,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                pieces_chunk_bytes(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -1547,6 +1598,79 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LARGE, TILE_BYTES, choose_pieces_chunk_bytes};
+
+    fn assert_valid_chunk(chunk: u64) {
+        assert_eq!(LARGE % chunk, 0, "LARGE ({LARGE}) must be divisible by chunk ({chunk})");
+        assert_eq!(chunk % TILE_BYTES, 0, "chunk ({chunk}) must be a multiple of 64 KiB");
+        assert!((TILE_BYTES..=(16 << 20)).contains(&chunk), "chunk ({chunk}) out of bounds");
+    }
+
+    #[test]
+    fn selects_64k_on_8gb_class_budgets_and_256k_on_larger_or_unknown_budgets() {
+        // 8 GB GPUs typically report ~7.1 GiB DXGI budget; up to 9.5 GiB uses 64 KiB (1-tile) chunks.
+        for budget in [0, 6_000 << 20, 7_100 << 20, 8_192 << 20, 9_728 << 20] {
+            let chunk = choose_pieces_chunk_bytes(None, Some(budget));
+            assert_eq!(chunk, 64 << 10, "budget {budget}");
+            assert_valid_chunk(chunk);
+        }
+
+        // 12–24+ GB GPUs (> 9.5 GiB DXGI budget) and unknown (`None`) budget use 256 KiB (4-tile) chunks.
+        for budget in [Some((9_728 << 20) + 1), Some(13_670 << 20), Some(16 << 30), Some(24 << 30), None] {
+            let chunk = choose_pieces_chunk_bytes(None, budget);
+            assert_eq!(chunk, 256 << 10, "budget {budget:?}");
+            assert_valid_chunk(chunk);
+        }
+    }
+
+    #[test]
+    fn env_override_rounds_and_clamps_to_power_of_two_tile_multiples_dividing_large() {
+        let cases = [
+            ("64", 64 << 10),
+            ("128", 128 << 10),
+            ("256", 256 << 10),
+            ("512", 512 << 10),
+            ("4096", 4 << 20),
+            (" 512 \n", 512 << 10),
+            // Non-power-of-two values round up to the next power-of-two KiB.
+            ("65", 128 << 10),
+            ("192", 256 << 10),
+            ("300", 512 << 10),
+            ("10000", 16 << 20),
+            // Out-of-range positive values clamp to [64 KiB, 16 MiB].
+            ("1", 64 << 10),
+            ("32", 64 << 10),
+            ("16384", 16 << 20),
+            ("65536", 16 << 20),
+        ];
+
+        for (raw, expected) in cases {
+            for budget in [Some(7_100 << 20), Some(16 << 30), None] {
+                let chunk = choose_pieces_chunk_bytes(Some(raw), budget);
+                assert_eq!(chunk, expected, "env={raw:?} budget={budget:?}");
+                assert_valid_chunk(chunk);
+            }
+        }
+
+        // Invalid, empty, negative, or zero overrides fall back to budget selection.
+        for invalid in ["", "   ", "0", "-64", "abc", "256kb"] {
+            let low = choose_pieces_chunk_bytes(Some(invalid), Some(7_100 << 20));
+            assert_eq!(low, 64 << 10, "invalid={invalid:?} low budget");
+            assert_valid_chunk(low);
+
+            let high = choose_pieces_chunk_bytes(Some(invalid), Some(16 << 30));
+            assert_eq!(high, 256 << 10, "invalid={invalid:?} high budget");
+            assert_valid_chunk(high);
+
+            let unknown = choose_pieces_chunk_bytes(Some(invalid), None);
+            assert_eq!(unknown, 256 << 10, "invalid={invalid:?} unknown budget");
+            assert_valid_chunk(unknown);
         }
     }
 }
