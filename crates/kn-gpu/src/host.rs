@@ -992,15 +992,19 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Physical RAM and commit still available to this process, in bytes.
+fn available_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    available_memory().map(|(physical, _)| physical)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -2060,12 +2064,6 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
-
-/// Wall-clock microseconds spent blocked inside `IDXGISwapChain::Present`
-/// (or frame-generation presentation handoff) since the last frame-rate tick.
-/// With async late submission (`late()`), GPU flip-queue backpressure lands
-/// here rather than in `Host::submit`'s fence wait (`SUBMISSION_US[1]`).
-static PRESENT_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -14639,7 +14637,7 @@ pub fn adaptive_lod_status() -> String {
     let cull_add = f32::from(tier) * 0.45;
     let grass_factor = (1.0 - f32::from(tier) * 0.10).clamp(0.40, 1.0);
     format!(
-        "target {target} FPS · clutter tier {tier}/6 (small cull +{cull_add:.2}, grass {grass_factor:.2}x, trees 1.00x)"
+        "target {target} FPS · clutter tier {tier}/6 (small cull +{cull_add:.2}, grass {grass_factor:.2}x)"
     )
 }
 
@@ -14668,9 +14666,47 @@ fn step_adaptive_lod(frame_us: u32, frame_draws: u64) {
     }
 }
 
+/// Non-overlapping parts of the title thread's presentation time. AMD's
+/// proxy calls Present inside the FG handoff; our asynchronous pacer's
+/// Present runs on a different thread and is reported by dlssfg::line.
+#[derive(Default)]
+struct PresentTimes {
+    direct: std::time::Duration,
+    handoff: std::time::Duration,
+    proxy: std::time::Duration,
+}
+
+impl PresentTimes {
+    fn fg_attempt(&mut self, elapsed: std::time::Duration, proxy: Option<std::time::Duration>) {
+        // Even a fallback frame can wait for the pacer before the caller
+        // presents it directly. Keep that wait in the handoff bucket.
+        let proxy = proxy.unwrap_or_default();
+        self.handoff += elapsed.saturating_sub(proxy);
+        self.proxy += proxy;
+    }
+
+    fn take_ms(&mut self, frames: f64) -> [f64; 3] {
+        let times = std::mem::take(self);
+        [times.direct, times.handoff, times.proxy].map(|t| t.as_secs_f64() * 1000.0 / frames)
+    }
+}
+
+#[test]
+fn present_times_do_not_charge_the_proxy_twice() {
+    use std::time::Duration as D;
+    let mut times = PresentTimes::default();
+    times.direct += D::from_millis(6);
+    times.fg_attempt(D::from_millis(56), Some(D::from_millis(51)));
+    times.fg_attempt(D::from_millis(1), Some(D::ZERO));
+    times.fg_attempt(D::from_millis(3), None);
+    assert_eq!(times.take_ms(3.0), [2.0, 3.0, 17.0]);
+    assert_eq!(times.take_ms(1.0), [0.0; 3]);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    present: PresentTimes,
     since: std::time::Instant,
     frames: u32,
     copy_stats_frames: u64,
@@ -14690,6 +14726,7 @@ impl Meter {
         let now = std::time::Instant::now();
         let drawn = crate::draw::drawn();
         Meter {
+            present: PresentTimes::default(),
             since: now,
             frames: 0,
             copy_stats_frames: 0,
@@ -14776,11 +14813,12 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions, ms waiting for GPU fences in submit,
-        // and ms blocked inside SwapChain::Present (DXGI flip-queue GPU backpressure).
+        // and ms in the presentation path (including any synchronous FG work).
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        let present_ms = PRESENT_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+        let [direct_ms, handoff_ms, proxy_ms] = self.present.take_ms(frames);
+        let present_ms = direct_ms + handoff_ms + proxy_ms;
         let (rec_ms, rec_calls_k) = crate::recstat::take_frame_stats(frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
@@ -14954,7 +14992,6 @@ impl Meter {
                     tier,
                     small_cull_add = format_args!("+{cull_add:.2}"),
                     grass_factor = format_args!("{grass_factor:.2}"),
-                    tree_lod_factor = "1.00",
                     dist_scale = format_args!("{scale:.2}"),
                     "adaptive_lod: active"
                 );
@@ -15065,6 +15102,23 @@ impl Meter {
                  {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host pipeline ({making} being made), \
                  {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
+            );
+            // Keep the same one-second sample as the FPS line. A healthy
+            // baseline before a stall is as useful as the slow sample.
+            let memory = available_memory();
+            let video = host().and_then(Host::video_memory_groups);
+            tracing::info!(
+                direct_ms = format_args!("{direct_ms:.2}"),
+                fg_handoff_ms = format_args!("{handoff_ms:.2}"),
+                proxy_present_ms = format_args!("{proxy_ms:.2}"),
+                fsr_proxy = crate::fsrfg::proxy(),
+                ram_free_mib = memory.map(|(ram, _)| ram >> 20),
+                commit_free_mib = memory.map(|(_, commit)| commit >> 20),
+                vram_used_mib = video.map(|[local, _]| local[1] >> 20),
+                vram_budget_mib = video.map(|[local, _]| local[0] >> 20),
+                shared_used_mib = video.map(|[_, shared]| shared[1] >> 20),
+                wb_recreations_total = crate::shadow::WB_RECREATIONS.load(Ordering::Relaxed),
+                "present breakdown"
             );
             let line_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             crate::listfast::line(line_frames);
@@ -16450,8 +16504,11 @@ impl Host {
         }
         if !crate::vr::active() {
             let fg_called = std::time::Instant::now();
-            if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
-                PRESENT_WAIT_US.fetch_add(fg_called.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let proxy_call = crate::dlssfg::present(
+                self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now,
+            );
+            p.meter.present.fg_attempt(fg_called.elapsed(), proxy_call);
+            if proxy_call.is_some() {
                 crate::rt::on_present();
                 p.meter.frame(p.hwnd);
                 return Some(false);
@@ -16611,7 +16668,7 @@ impl Host {
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
                 let elapsed = called.elapsed();
-                PRESENT_WAIT_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                p.meter.present.direct += elapsed;
                 if flown != 0 {
                     present_ahead(flown, air, elapsed);
                 }

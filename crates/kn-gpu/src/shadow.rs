@@ -356,6 +356,10 @@ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 /// writes to them (each makes the CPU read the copy over the bus).
 pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Successful WRITE_BACK window recreations after shader writes, cumulative.
+/// This is an allocation count, not a measurement of GPU reads over PCIe.
+pub(crate) static WB_RECREATIONS: AtomicU64 = AtomicU64::new(0);
+
 /// Window base addresses (`Shadow::start`) that have ever received shader
 /// UAV writes while mapped in write-combined VRAM. Retiring an idle written
 /// window and recreating it in `WRITE_BACK` `shared_buffer` keeps subsequent
@@ -5493,6 +5497,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    if avoid_wc {
+        WB_RECREATIONS.fetch_add(1, Ordering::Relaxed);
+    }
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
