@@ -46,7 +46,7 @@ static HEAP: kn_gpu::Counting<mimalloc::MiMalloc> = kn_gpu::Counting(mimalloc::M
     about = "Kestrel-Next — Run Xbox Series titles natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
+    /// Display language (default: en; use auto to follow the system language).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -273,16 +273,7 @@ fn main() -> Result<()> {
             console,
             plain,
             json,
-        } => {
-            if explicit_lang.is_none()
-                && kn_core::env_var("LANGUAGE")
-                    .ok()
-                    .is_none_or(|v| v.trim().is_empty())
-            {
-                kn_core::i18n::initialize(Some("auto"));
-            }
-            doctor::run(path.as_deref(), console, plain, json)
-        }
+        } => doctor::run(path.as_deref(), console, plain, json),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

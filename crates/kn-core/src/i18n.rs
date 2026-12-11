@@ -166,7 +166,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
                 Some("实时缩放手柄握把与 DualSense 扳机马达震动强度（关闭至 100%），无需重启立即生效。")
             }
             "setting.ray_tracing.about" => {
-                Some("实时 DXR 1.1 加速结构遍历与每帧 BVH 构建开关。注意：Series X 模式依赖硬件 RTGI 提供背光面间接反弹光照，若要关闭光追建议启动时加 -SeriesS 参数切换非光追全局光照。")
+                Some("开启时使用硬件光追。关闭时根据屏幕中的光照估算背光面和反射。若启动时已关闭光追，重新开启后请重启游戏。")
             }
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
@@ -536,7 +536,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
                 Some("即時縮放手把握把與 DualSense 扳機馬達震動強度（關閉至 100%），無需重啟立即生效。")
             }
             "setting.ray_tracing.about" => {
-                Some("即時 DXR 1.1 加速結構遍歷與每幀 BVH 建置開關。注意：Series X 模式依賴硬體 RTGI 提供背光面間接反彈光照，若要關閉光追建議啟動時加 -SeriesS 參數切換非光追全域光照。")
+                Some("開啟時使用硬體光追。關閉時根據畫面中的光照估算背光面與反射。若啟動時已關閉光追，重新開啟後請重啟遊戲。")
             }
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
@@ -729,7 +729,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
                 Some("Scales gamepad rumble and DualSense trigger motor intensity live (off to 100%).")
             }
             "setting.ray_tracing.about" => {
-                Some("Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off pauses ray-query dispatches and BVH builds (note: Series X mode relies on hardware RTGI for shadowed bounce lighting; launch with -SeriesS for non-RT GI if turning RT off).")
+                Some("On uses hardware ray tracing. Off estimates indirect light and reflections from the scene. If you started with RT off, restart after enabling it.")
             }
             "menu.choice.vr_immersive" => Some("Immersive 6DoF"),
             "menu.choice.vr_screen" => Some("3D Cinema Screen"),
@@ -1027,6 +1027,9 @@ mod tests {
     fn explicit_overrides_environment_and_system_while_auto_uses_system() {
         let tag = |idx: usize| CATALOGS[idx].tag;
 
+        assert_eq!(tag(select_index(None, None, ["zh-CN"])), "en");
+        assert_eq!(tag(select_index(None, None, ["de-DE"])), "en");
+        assert_eq!(tag(select_index(None, Some("zh-CN"), ["en"])), "zh-CN");
         assert_eq!(tag(select_index(Some("en"), Some("zh-CN"), ["zh-CN"])), "en");
         assert_eq!(tag(select_index(Some("   "), Some("zh-CN"), ["en"])), "zh-CN");
         assert_eq!(

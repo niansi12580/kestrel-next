@@ -61,7 +61,8 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 2. **Launch in one click:** Double-click **`start-kestrel-next.cmd`**. On your first run, pick your game folder in the pop-up window (it is remembered automatically for next time):
    - Want to **check your PC, drivers, and game files first?** Double-click **`doctor-kestrel-next.cmd`**.
    - Want to **play in 6DoF VR?** Start Virtual Desktop / Quest Link / SteamVR, then double-click **`start-kestrel-next-vr.cmd`**.
-3. **Tune live in-game:** Press **`F10`** anytime to open the mouse-driven settings menu — frame rate, upscaler, ray tracing, FOV, and graphics presets apply live without restarting. Press **`F9`** for the FPS and VRAM overlay.
+   - Kestrel-Next starts in English. Change **F10 → Picture → Language** to save a different menu and overlay language. For the diagnostic tool, use `doctor-kestrel-next.cmd -Language zh-CN` for Simplified Chinese.
+3. **Tune live in-game:** Press **`F10`** anytime to open the mouse-driven settings menu — adjust frame rate, upscaling, ray tracing, FOV, and graphics presets. If you started with RT off, restart after enabling it. Press **`F9`** for the FPS and VRAM overlay.
 
 ---
 
@@ -72,7 +73,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | **Unlocked 60–120+ FPS** | Breaks the console 30 FPS cap (`30 / 40 / 60 / Uncapped`). Runs `30–58 FPS` native at 4K upscaled, or **`65–90+ FPS`** with 2× Frame Generation. |
 | **Lean RAM & 8 GB GPU friendly** | Uses only **`5.1–6.6 GB` of system RAM** in-game (runs smoothly on **16 GB RAM PCs**) and includes automatic VRAM protection for **8 GB GPUs**. |
 | **Full AMD & NVIDIA support** | Built-in **AMD FSR 4.1.2 / 3.1.6**, **NVIDIA DLSS 4.5**, **Intel XeSS**, Frame Generation (with vehicle anti-ghosting), **NVIDIA Reflex**, and **AMD Anti-Lag 2**. |
-| **Live Ray Tracing switch** | Stable hardware ray tracing (`DXR 1.1`) that you can toggle **ON or OFF live in `F10`** without restarting the game (booting with RT off also saves ~1.5 GB VRAM). |
+| **Ray tracing and indirect lighting** | With RT off, the renderer estimates indirect light in shadowed areas from the scene. If you started with RT off, restart after turning it back on. To disable the fallback for comparison, set both `KN_AMBIENT=0` and `KN_AMBIENT_SPECULAR=0` before launch. |
 | **True PC Mouse & Keyboard** | Crisp 1:1 mouse aim, **interactive world-map mouse drag & wheel zoom**, **mouse-wheel sniper scope zoom**, **true first-person driver cockpit view**, 4 independent FOV sliders (`80°–120°`), and automatic keyboard/controller button prompts. |
 | **`F10` Graphics Studio & PC Doctor** | Full mouse click & scroll menu with **4 one-click engine quality presets** (*Console Default / FPS Boost / PC High / PC Ultra+*), **77 categorized engine graphics options** (shadows, fog, water, draw distance), live **crowd & traffic density** sliders, and a one-click `doctor` PC health check. |
 | **Native OpenXR 6DoF VR** | Works with **Quest 2 / 3 / Pro**, **Pico**, and **SteamVR**: includes first-person **6DoF motion-tracked hands**, **independent right-hand gun aiming**, **4 stereo 3D modes**, and a **floating 3D HUD panel** (zero overhead in normal 2D play). |

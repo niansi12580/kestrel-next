@@ -1317,6 +1317,20 @@ pub(crate) fn clamp_after(list: &HostList, scratch: &ID3D12Resource) {
     unsafe { list.list7.Barrier(std::slice::from_ref(&group)) };
 }
 
+/// One `Barrier` call of a global compute UAV sync (`SYNC_COMPUTE_SHADING`
+/// -> `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` ->
+/// `ACCESS_UNORDERED_ACCESS`) into `list`.
+pub(crate) fn compute_uav_sync(list: &HostList) {
+    record(
+        &list.list7,
+        &[Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        }],
+        &[],
+    );
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

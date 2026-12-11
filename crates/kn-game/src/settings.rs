@@ -90,7 +90,7 @@ pub enum Target {
     /// 0.0 off to 1.0 (100%).
     RumbleStrength,
     /// Display language for the layer's menu, overlay and advisor
-    /// (`kn_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
+    /// (`kn_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for English.
     Language,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
@@ -605,7 +605,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_tracing",
         page: Page::Picture,
         label: "Hardware ray tracing (DXR 1.1)",
-        about: "Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off drops ray-query dispatches and pauses BVH builds (note: Series X mode relies on hardware RTGI for shadowed bounce lighting; launch with -SeriesS for non-RT GI if turning RT off).",
+        about: "On uses hardware ray tracing. Off estimates indirect light and reflections from the scene. If you started with RT off, restart after enabling it.",
         target: Target::RayTracing,
         choices: SWITCH,
         when: When::Now,
