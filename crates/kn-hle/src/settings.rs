@@ -23,7 +23,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use kn_game::hooks::SettingsManager;
 use kn_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -189,12 +189,15 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_METRES_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
-/// Desired quantized clutter/grass tier (`0..=6`) driven by `adaptive_lod`
-/// (`small_cull_threshold` + `grass_lod`; `lod_scale` is never touched by
-/// `adaptive_lod` so 3D tree meshes and distant tree impostors maintain 100%
-/// cross-fade overlap).
+/// The base governor owns tiers 0..=6. Only sustained frame pressure at tier 6
+/// can engage the optional object-distance tiers 7 and 8.
 static ADAPTIVE_WANT_TIER: AtomicU8 = AtomicU8::new(0);
-/// Tier currently committed into the title's settings block (`0..=6`).
+static ADAPTIVE_TARGET_FPS: AtomicU32 = AtomicU32::new(0);
+static ADAPTIVE_DISTANCE_ON: AtomicBool = AtomicBool::new(false);
+/// The explicit Engine setting wins even when distance adaptation is on.
+static LOD_OVERRIDE: AtomicBool = AtomicBool::new(false);
+static ADAPTIVE_DISTANCE_PRESSURE: AtomicI8 = AtomicI8::new(0);
+/// Tier committed into the title's settings block (0..=8).
 static ADAPTIVE_APPLIED_TIER: AtomicU8 = AtomicU8::new(0);
 /// True when `adaptive_lod` was turned `off` (`dist_scale == 1.0`), bypassing
 /// the inter-tier cooldown so stock `1.0` restores on the very next frame.
@@ -426,7 +429,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DepthOfField => match text.trim().to_ascii_lowercase().as_str() {
+        Target::DepthOfField | Target::AdaptiveLodDistance => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -561,7 +564,22 @@ fn ours(target: Target, value: Option<f64>) {
             };
             kn_gpu::pager::ask_stream_budget(bytes);
         }
-        Target::AdaptiveLod => kn_gpu::ask_adaptive_lod(value.unwrap_or(0.0) as u32),
+        Target::AdaptiveLod => {
+            let target = value.unwrap_or(0.0) as u32;
+            ADAPTIVE_TARGET_FPS.store(target, Ordering::Release);
+            ADAPTIVE_DISTANCE_PRESSURE.store(0, Ordering::Relaxed);
+            ADAPTIVE_WANT_TIER.fetch_min(6, Ordering::AcqRel);
+            kn_gpu::ask_adaptive_lod(target);
+        }
+        Target::AdaptiveLodDistance => {
+            let on = value == Some(1.0);
+            ADAPTIVE_DISTANCE_ON.store(on, Ordering::Release);
+            ADAPTIVE_DISTANCE_PRESSURE.store(0, Ordering::Relaxed);
+            ADAPTIVE_WANT_TIER.fetch_min(6, Ordering::AcqRel);
+            if on {
+                kn_gpu::set_frame_telemetry_hook(adaptive_distance_frame);
+            }
+        }
         Target::WaveMode => kn_gpu::ask_wave_mode(value.map(|v| v as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
@@ -682,6 +700,14 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => kn_gpu::cardmem::texture_drop_status(),
         Target::StreamBudget => kn_gpu::pager::stream_budget_status(),
         Target::AdaptiveLod => kn_gpu::adaptive_lod_status(),
+        Target::AdaptiveLodDistance => {
+            let tier = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
+            if tier > 6 {
+                format!("LOD {tier}/8 · ×{:.2}", adaptive_distance_factor(tier))
+            } else {
+                String::new()
+            }
+        }
         Target::WaveMode => kn_gpu::wave_mode_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
@@ -824,6 +850,7 @@ pub fn load(path: PathBuf) {
     APPLIED.store(false, Ordering::Release);
     PRESET_SETTLE_ASKS.store(0, Ordering::Release);
     LAST_FSR_OVERRIDE.store(u8::MAX, Ordering::Release);
+    LOD_OVERRIDE.store(false, Ordering::Release);
     ADAPTIVE_WANT_TIER.store(0, Ordering::Release);
     ADAPTIVE_APPLIED_TIER.store(0, Ordering::Release);
     ADAPTIVE_SNAP_OFF.store(false, Ordering::Release);
@@ -1037,18 +1064,25 @@ fn sync_lod_want(s: &State) {
         .as_ref()
         .map(|(_, v)| *v)
         .or_else(|| lod_opt.wanted.map(|i| lod_opt.def.choices[i].value));
+    LOD_OVERRIDE.store(explicit.is_some(), Ordering::Release);
     if let Some(v) = explicit {
+        ADAPTIVE_WANT_TIER.fetch_min(6, Ordering::AcqRel);
+        ADAPTIVE_DISTANCE_PRESSURE.store(0, Ordering::Relaxed);
         lod_want(Some(v).filter(|v| v.is_finite() && *v > 0.0));
         return;
     }
-    if let (Some(scale), Some(base)) = (draw_scale_value(&s.opts), lod_opt.title)
-        && base > 0.0
-    {
-        let scaled = (base * scale).clamp(0.15, 4.0);
-        lod_want(Some(scaled).filter(|v| v.is_finite() && *v > 0.0));
-    } else {
-        lod_want(None);
+    let tier = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
+    lod_want(scaled_lod(lod_opt.title, draw_scale_value(&s.opts), tier));
+}
+
+/// Always scale the captured title value rather than the previous tier's
+/// output. A direct `lod_scale` override bypasses this path entirely.
+fn scaled_lod(base: Option<f64>, scale: Option<f64>, tier: u8) -> Option<f64> {
+    if scale.is_none() && tier <= 6 {
+        return None;
     }
+    let base = base.filter(|v| v.is_finite() && *v > 0.0)?;
+    Some((base * scale.unwrap_or(1.0) * adaptive_distance_factor(tier)).clamp(0.15, 4.0))
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -1110,18 +1144,73 @@ fn adaptive_small_cull_add(tier: u8) -> f64 {
     f64::from(tier.min(6)) * 0.45
 }
 
-/// Updates the live `adaptive_lod` clutter/grass tier (`0..=6`) from
-/// `dist_scale` (`1.0..=2.20`). Drives `small_cull_threshold` (`+0.00..+2.70`)
-/// and `grass_lod` (`1.00..0.40x`) via [`asking`] (`When::Now`) without ever
-/// lowering `lod_scale`, preserving 100% 3D-mesh-to-impostor cross-fade overlap
-/// on trees, buildings, and SLOD hierarchies.
+fn adaptive_distance_factor(tier: u8) -> f64 {
+    match tier {
+        7 => 0.8,
+        8 => 0.6,
+        _ => 1.0,
+    }
+}
+
+/// Native presents only. The base governor stops sending scale changes when
+/// saturated, so count actual over-budget frames, not time spent at tier 6.
+/// A 3% dead band and 45 net frames of pressure avoid chasing isolated spikes.
+fn adaptive_distance_frame(frame_us: u32, draws: u64) {
+    if !ADAPTIVE_DISTANCE_ON.load(Ordering::Acquire) || LOD_OVERRIDE.load(Ordering::Acquire) {
+        return;
+    }
+    let target = ADAPTIVE_TARGET_FPS.load(Ordering::Acquire);
+    let tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+    if target == 0 || tier < 6 || tier != ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire)
+        || draws < 250 || !(1..500_000).contains(&frame_us)
+    {
+        ADAPTIVE_DISTANCE_PRESSURE.store(0, Ordering::Relaxed);
+        return;
+    }
+    // A user-imposed cap is not GPU pressure. When the cap is the limit,
+    // hitting it is sufficient for recovery: faster frames are impossible.
+    let (target, recover_below) = match kn_core::pacing::configured_rate() {
+        Some(kn_core::pacing::Rate::Fps(cap)) if cap <= target => (cap, 1_010_000),
+        _ => (target, 970_000),
+    };
+    let budget_ratio = u64::from(frame_us) * u64::from(target);
+    let prev = ADAPTIVE_DISTANCE_PRESSURE.load(Ordering::Relaxed);
+    let pressure = if budget_ratio > 1_030_000 && tier < 8 {
+        prev + 1
+    } else if budget_ratio < recover_below && tier > 6 {
+        prev - 1
+    } else {
+        prev - prev.signum()
+    };
+    if pressure.abs() < 45 {
+        ADAPTIVE_DISTANCE_PRESSURE.store(pressure, Ordering::Relaxed);
+        return;
+    }
+    ADAPTIVE_DISTANCE_PRESSURE.store(0, Ordering::Relaxed);
+    let next = if pressure > 0 { tier + 1 } else { tier - 1 };
+    // Do not overwrite a simultaneous F10 reset.
+    let _ = ADAPTIVE_WANT_TIER.compare_exchange(tier, next, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn adaptive_wanted_tier() -> u8 {
+    let tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+    if ADAPTIVE_DISTANCE_ON.load(Ordering::Acquire) && !LOD_OVERRIDE.load(Ordering::Acquire) {
+        tier
+    } else {
+        tier.min(6)
+    }
+}
+
+/// Updates clutter/grass from the base governor; leave tiers 7/8 active while
+/// its hysteresis still requests maximum clutter reduction.
 pub fn set_adaptive_lod_dist_scale(dist_scale: f32) {
-    let prev = ADAPTIVE_WANT_TIER.load(Ordering::Relaxed);
+    let prev = ADAPTIVE_WANT_TIER.load(Ordering::Relaxed).min(6);
     let next = adaptive_tier_with_hysteresis(dist_scale, prev);
     if !dist_scale.is_finite() || dist_scale <= 1.001 {
         ADAPTIVE_SNAP_OFF.store(true, Ordering::Release);
     }
     if next != prev {
+        ADAPTIVE_DISTANCE_PRESSURE.store(0, Ordering::Relaxed);
         ADAPTIVE_WANT_TIER.store(next, Ordering::Release);
     }
 }
@@ -1294,6 +1383,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::StreamBudget
             | Target::AdaptiveLod
+            | Target::AdaptiveLodDistance
             | Target::WaveMode
             | Target::FirstPerson
             | Target::Fov(_)
@@ -1350,6 +1440,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::StreamBudget
             | Target::AdaptiveLod
+            | Target::AdaptiveLodDistance
             | Target::WaveMode
             | Target::FirstPerson
             | Target::Fov(_)
@@ -1395,14 +1486,9 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     unsafe { apply_draw_scale_with_adaptive(block, opts, scale, 0) };
 }
 
-/// Applies explicit `draw_scale` (`scale`) together with quantized `adaptive_lod`
-/// (`adaptive_tier` `0..=6`) to un-overridden fields in `block`.
-///
-/// `adaptive_tier` scales **only** `small_cull_threshold` (`+0.00..+2.70`, read by
-/// all 7 viewport cullers for small screen-space props without impostors) and
-/// `grass_lod` (`1.00..0.40x`), leaving `lod_scale` (`0x524` / `0x0A15_E200`) 100%
-/// untouched so 3D tree meshes and distant tree impostors maintain their full
-/// artist-authored cross-fade overlap band.
+/// Tiers 1..=6 affect only small props and grass, preserving tree cross-fade.
+/// Opt-in tiers 7/8 also scale object distance, without compounding reductions
+/// or changing the user's saved settings.
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
@@ -1420,10 +1506,11 @@ unsafe fn apply_draw_scale_with_adaptive(
             continue;
         };
         let val = match o.def.key {
-            "lod_scale" => match scale {
-                Some(s) if base > 0.0 => (base * s).clamp(0.15, 4.0),
-                _ => base,
-            },
+            "lod_scale" => {
+                let scaled = scaled_lod(Some(base), scale, adaptive_tier);
+                lod_want(scaled);
+                scaled.unwrap_or(base)
+            }
             "grass_lod" => {
                 let factor = scale.unwrap_or(1.0) * adaptive_grass_factor(adaptive_tier);
                 if (scale.is_some() || adaptive_tier > 0) && base > 0.0 {
@@ -1453,10 +1540,6 @@ unsafe fn apply_draw_scale_with_adaptive(
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
-        if o.def.key == LOD_KEY {
-            // Hold only finite positive values asked for by `draw_scale` (never by `adaptive_lod`).
-            lod_want(scale.map(|_| val).filter(|v| v.is_finite() && *v > 0.0));
-        }
     }
 }
 
@@ -1474,11 +1557,13 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     APPLIED.store(true, Ordering::Release);
     let draw_scale = draw_scale_value(&s.opts);
-    let had_adaptive = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire) > 0;
-    let adaptive_tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+    let previous_tier = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
+    let adaptive_tier = adaptive_wanted_tier();
+    let affected_tier = previous_tier.max(adaptive_tier);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
+            LOD_OVERRIDE.store(o.written().is_some(), Ordering::Release);
             lod_want(o.written());
         }
         if o.def.key == "frame_rate" {
@@ -1491,8 +1576,8 @@ pub unsafe fn applying(block: *mut u8) {
         match o.written() {
             None => {
                 let preserve_title = (draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
-                    || ((had_adaptive || adaptive_tier > 0)
-                        && is_adaptive_lod_controlled(o.def.key));
+                    || (affected_tier > 0 && is_adaptive_lod_controlled(o.def.key))
+                    || (affected_tier > 6 && o.def.key == LOD_KEY);
                 if first || o.title.is_none() || !preserve_title {
                     o.title = Some(was);
                 }
@@ -1520,7 +1605,7 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     ADAPTIVE_APPLIED_TIER.store(adaptive_tier, Ordering::Release);
-    if draw_scale.is_some() || had_adaptive || adaptive_tier > 0 {
+    if draw_scale.is_some() || affected_tier > 0 {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale_with_adaptive(block, &s.opts, draw_scale, adaptive_tier) };
         if first && let Some(scale) = draw_scale {
@@ -1580,12 +1665,14 @@ pub unsafe fn asking(manager: usize) {
     count::asked();
     let queued = QUEUED.load(Ordering::Acquire);
     let adaptive_due = if APPLIED.load(Ordering::Acquire) {
-        let want = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+        let want = adaptive_wanted_tier();
         let applied = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
         if want == applied {
             ADAPTIVE_COOLDOWN_ASKS.store(0, Ordering::Relaxed);
             false
-        } else if want == 0 && ADAPTIVE_SNAP_OFF.load(Ordering::Acquire) {
+        } else if (want == 0 && ADAPTIVE_SNAP_OFF.load(Ordering::Acquire))
+            || (applied > 6 && !ADAPTIVE_DISTANCE_ON.load(Ordering::Acquire))
+        {
             ADAPTIVE_COOLDOWN_ASKS.store(0, Ordering::Relaxed);
             true
         } else {
@@ -1669,7 +1756,7 @@ pub unsafe fn asking(manager: usize) {
             }
         }
     }
-    let want_tier = ADAPTIVE_WANT_TIER.load(Ordering::Acquire);
+    let want_tier = adaptive_wanted_tier();
     let prev_tier = ADAPTIVE_APPLIED_TIER.load(Ordering::Acquire);
     let adaptive_changed = if adaptive_due && want_tier != prev_tier {
         recalc_draw_scale = true;
@@ -1714,7 +1801,17 @@ pub unsafe fn asking(manager: usize) {
                 "; it took no change"
             }
         );
-    } else if let Some((from, to)) = adaptive_changed {
+    }
+    if let Some((from, to)) = adaptive_changed {
+        if from > 6 || to > 6 {
+            tracing::info!(
+                from_tier = from,
+                to_tier = to,
+                lod_scale = f32::from_bits(LOD_WANT.load(Ordering::Relaxed)),
+                changed = (changed & 1 != 0),
+                "adaptive_lod_distance: updated tier (lod_scale 0 = title default)"
+            );
+        }
         tracing::debug!(
             from_tier = from,
             to_tier = to,
@@ -2070,6 +2167,7 @@ mod tests {
 
     #[test]
     fn draw_scale_scales_restores_and_respects_lod_scale_overrides() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
         let draw_def = find("draw_scale");
         let lod_def = find("lod_scale");
@@ -2211,7 +2309,119 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_lod_distance_requires_opt_in_and_sustained_pressure_after_tier_six() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut distance = opt_with_title("adaptive_lod_distance", 0.0);
+        distance.title = None;
+        let dir = std::env::temp_dir().join(format!("kn-distance-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse("[picture]\nadaptive_lod = 33 fps\n"),
+            opts: vec![distance, opt_with_title(LOD_KEY, 1.0)],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        let frames = |n, us, draws| {
+            for _ in 0..n {
+                adaptive_distance_frame(us, draws);
+            }
+            adaptive_wanted_tier()
+        };
+        let saved_rate = kn_core::pacing::configured_rate();
+        kn_core::pacing::set_configured_rate(Some(kn_core::pacing::Rate::Uncut));
+        LOD_OVERRIDE.store(false, Ordering::Release);
+        ours(Target::AdaptiveLod, Some(33.0));
+        ours(Target::AdaptiveLodDistance, None);
+        set_adaptive_lod_dist_scale(2.2);
+        ADAPTIVE_APPLIED_TIER.store(6, Ordering::Release);
+        assert_eq!(frames(100, 35_000, 9000), 6); // Off by default.
+        menu::change(&mut s, 0, Some(1));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("adaptive_lod_distance = on"));
+        assert!(saved.contains("adaptive_lod = 33 fps"));
+        assert_eq!(parse(s.opts[0].def, "on"), Some(Some(1)));
+
+        ADAPTIVE_APPLIED_TIER.store(5, Ordering::Release);
+        assert_eq!(frames(100, 35_000, 9000), 6); // Tier 6 not yet committed.
+        ADAPTIVE_APPLIED_TIER.store(6, Ordering::Release);
+        assert_eq!(frames(100, 35_000, 100), 6); // Menus and loading.
+        assert_eq!(frames(100, 500_000, 9000), 6);
+        assert_eq!(frames(100, 30_303, 9000), 6); // At target.
+        kn_core::pacing::set_configured_rate(Some(kn_core::pacing::Rate::Fps(30)));
+        assert_eq!(frames(100, 33_333, 9000), 6); // Capped at 30, not a missed 33.
+        assert_eq!(frames(45, 38_000, 9000), 7); // Truly below the cap.
+        ADAPTIVE_APPLIED_TIER.store(7, Ordering::Release);
+        assert_eq!(frames(45, 33_333, 9000), 6); // Back at the cap.
+        ADAPTIVE_APPLIED_TIER.store(6, Ordering::Release);
+        kn_core::pacing::set_configured_rate(Some(kn_core::pacing::Rate::Uncut));
+        assert_eq!(frames(44, 35_000, 9000), 6);
+        assert_eq!(frames(1, 35_000, 9000), 7);
+        set_adaptive_lod_dist_scale(2.18);
+        assert_eq!(frames(100, 35_000, 9000), 7); // Wait for the tier-7 commit.
+        ADAPTIVE_APPLIED_TIER.store(7, Ordering::Release);
+        assert_eq!(frames(45, 35_000, 9000), 8);
+        ADAPTIVE_APPLIED_TIER.store(8, Ordering::Release);
+        assert_eq!(frames(100, 35_000, 9000), 8);
+        assert_eq!(frames(45, 29_000, 9000), 7); // Headroom restores distance.
+        ADAPTIVE_APPLIED_TIER.store(7, Ordering::Release);
+        menu::change(&mut s, 0, Some(0));
+        assert_eq!(adaptive_wanted_tier(), 6);
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("adaptive_lod_distance = off"));
+
+        menu::change(&mut s, 0, Some(1));
+        ADAPTIVE_APPLIED_TIER.store(6, Ordering::Release);
+        s.opts[1].wanted = Some(1);
+        sync_lod_want(&s);
+        assert_eq!(frames(100, 35_000, 9000), 6); // Explicit lod_scale wins.
+        s.opts[1].wanted = None;
+        sync_lod_want(&s);
+        assert_eq!(frames(45, 35_000, 9000), 7);
+        set_adaptive_lod_dist_scale(1.0);
+        assert_eq!(frames(100, 35_000, 9000), 0); // Base governor off.
+        ours(Target::AdaptiveLodDistance, None);
+        ours(Target::AdaptiveLod, None);
+        kn_core::pacing::set_configured_rate(saved_rate);
+        ADAPTIVE_APPLIED_TIER.store(0, Ordering::Release);
+        ADAPTIVE_SNAP_OFF.store(false, Ordering::Release);
+        std::fs::remove_file(&s.path).unwrap();
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn adaptive_lod_distance_restores_the_original_scale_without_compounding() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut opts = [opt_with_title(LOD_KEY, 0.589), opt_with_title("grass_lod", 1.0)];
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        let lod = opts[0].def.target;
+        let grass = opts[1].def.target;
+        // SAFETY: the aligned test allocation covers every field of the settings block.
+        unsafe {
+            for (tier, factor) in [(6, 1.0), (7, 0.8), (8, 0.6), (8, 0.6), (7, 0.8), (6, 1.0)] {
+                apply_draw_scale_with_adaptive(block, &opts, Some(0.75), tier);
+                let expected = 0.589 * 0.75 * factor;
+                assert!((get(block, lod).unwrap() - expected).abs() < 1e-6);
+                assert!((get(block, grass).unwrap() - 0.3).abs() < 1e-6);
+                assert_eq!(LOD_WANT.load(Ordering::Relaxed), (expected as f32).to_bits());
+            }
+            apply_draw_scale_with_adaptive(block, &opts, None, 8);
+            assert!((get(block, lod).unwrap() - 0.589 * 0.6).abs() < 1e-6);
+            apply_draw_scale_with_adaptive(block, &opts, None, 0);
+            assert!((get(block, lod).unwrap() - 0.589).abs() < 1e-6);
+            assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0);
+            opts[0].running = Some(1);
+            put(block, lod, 0.5);
+            apply_draw_scale_with_adaptive(block, &opts, Some(0.75), 8);
+            assert_eq!(get(block, lod), Some(0.5));
+        }
+    }
+
+    #[test]
     fn adaptive_lod_scales_clutter_and_grass_without_touching_tree_lod_scale() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Hysteresis holds steady across ±0.12 jitter and snaps cleanly to 0 at <= 1.01.
         assert_eq!(adaptive_tier_with_hysteresis(1.00, 0), 0);
         assert_eq!(adaptive_tier_with_hysteresis(1.12, 0), 0);

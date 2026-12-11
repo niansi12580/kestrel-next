@@ -68,6 +68,8 @@ pub enum Target {
     /// Dynamic distant-LOD CPU frame-rate governor (`kn_recomp::lod`): 0 off,
     /// or target native FPS (20, 25, 30, 45).
     AdaptiveLod,
+    /// Optional distance reduction once clutter and grass have reached tier 6.
+    AdaptiveLodDistance,
     /// Shader translation wave lane width (`kn_gpu::ask_wave_mode`): 0 auto
     /// (Wave32 on NVIDIA and AMD RDNA 3/4, Wave64 on RDNA 2), 32 Wave32, 64 Wave64.
     WaveMode,
@@ -135,7 +137,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("auto (dynamic VRAM watermark governor)"),
             Target::StreamBudget => Some("auto (1600 MB on 8 GB GPUs, full on >= 10 GB GPUs)"),
-            Target::AdaptiveLod => Some("off"),
+            Target::AdaptiveLod | Target::AdaptiveLodDistance => Some("off"),
             Target::WaveMode => Some("auto (Wave32 on NVIDIA / RDNA 3-4, Wave64 on RDNA 2)"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
@@ -170,6 +172,7 @@ impl Target {
             | Target::TextureDetail
             | Target::StreamBudget
             | Target::AdaptiveLod
+            | Target::AdaptiveLodDistance
             | Target::WaveMode
             | Target::FirstPerson
             | Target::Fov(_)
@@ -699,7 +702,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "adaptive_lod",
         page: Page::Picture,
         label: "Adaptive CPU LOD",
-        about: "Pre-emptively scales only faraway small clutter and grass LODs when CPU draw spikes approach the target native FPS (keeping 3D trees and hero geometry at 100%). 33/36 fps targets add headroom for 2x Frame Generation so brief dips stay above 60 FG FPS.",
+        about: "Adjusts distant clutter and grass to maintain the target native FPS. Object distance stays unchanged unless Adaptive LOD distance is enabled. 33/36 fps leave headroom for 2x frame generation.",
         target: Target::AdaptiveLod,
         choices: &[
             c("off", 0.0),
@@ -713,6 +716,18 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_ADAPTIVE_LOD"),
+        group: None,
+        series_x: None,
+    },
+    Setting {
+        key: "adaptive_lod_distance",
+        page: Page::Picture,
+        label: "Adaptive LOD distance",
+        about: "If native FPS stays below target at tier 6, reduce object distance to 80%, then 60% of your draw scale. Trees may pop in. An explicit lod_scale takes priority.",
+        target: Target::AdaptiveLodDistance,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("KN_ADAPTIVE_LOD_DISTANCE"),
         group: None,
         series_x: None,
     },
@@ -1116,6 +1131,14 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(keys.len(), unique.len(), "every setting key must be unique");
+
+        let distance = SETTINGS.iter().find(|s| s.key == "adaptive_lod_distance").unwrap();
+        assert_eq!(distance.page, Page::Picture);
+        assert_eq!(distance.target, Target::AdaptiveLodDistance);
+        assert_eq!(distance.when, When::Now);
+        assert_eq!(distance.env, Some("KN_ADAPTIVE_LOD_DISTANCE"));
+        assert_eq!(distance.target.layer_default(), Some("off"));
+        assert!(!distance.target.in_block());
 
         let draw = SETTINGS.iter().find(|s| s.key == "draw_scale").expect("draw_scale");
         assert_eq!(draw.page, Page::Picture);
