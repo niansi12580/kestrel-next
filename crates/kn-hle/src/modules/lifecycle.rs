@@ -231,16 +231,17 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     None
 }
 
+fn presentation_closed() {
+    end_title("window closed", Box::new(|| {}));
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    if kn_gpu::presentation_window_message(hwnd as usize, message, wparam) {
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -381,6 +382,9 @@ fn end() {
 }
 
 pub(crate) fn module() -> HleModule {
+    // Registry initialization precedes guest execution, even when the
+    // title never creates a window and the GPU owns the message pump.
+    kn_gpu::on_presentation_close(presentation_closed);
     HleModule {
         name: "lifecycle",
         dlls: &[

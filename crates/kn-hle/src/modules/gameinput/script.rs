@@ -21,6 +21,11 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! For interactive playtesting, `KN_INPUT_WATCH=1` also accepts replacements
+//! of that same file. Publish by atomic rename. Seconds in a replacement
+//! start at acceptance; frame numbers stay absolute. Empty = release pad.
+//! Only the scripted pad changes; there is no desktop or keyboard injection.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -167,12 +172,41 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     Ok(steps)
 }
 
+/// Read the opt-in test route off the input thread. Identical content is a
+/// no-op; changing a comment explicitly replays it. Reject a bad replacement
+/// as a whole. The bounded channel cannot accumulate stale control sequences.
+fn watch(path: std::path::PathBuf, mut previous: String) -> Option<std::sync::mpsc::Receiver<Vec<Step>>> {
+    if kn_core::env_var("KN_INPUT_WATCH").as_deref() != Ok("1") {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let read = move || loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if text == previous {
+            continue;
+        }
+        previous = text;
+        match parse(&previous) {
+            Ok(steps) => {
+                if tx.send(steps).is_err() {
+                    break;
+                }
+            }
+            Err((line, reason)) => tracing::warn!(line, %reason, "input script: ignored invalid replacement"),
+        }
+    };
+    std::thread::Builder::new().name("kn-route".into()).spawn(read).ok()?;
+    Some(rx)
+}
+
 /// The host's input with the script's pad on host slot 0.
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
+    replacements: Option<std::sync::mpsc::Receiver<Vec<Step>>>,
     buttons: u32,
     /// A press's release: when, and the button.
     releases: Vec<(Instant, u32)>,
@@ -185,6 +219,15 @@ impl Scripted {
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
         let now = Instant::now();
+        if let Some(steps) = self.replacements.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.pending = steps;
+            self.started = now;
+            self.buttons = 0;
+            self.sticks = [None; 2];
+            self.triggers = [None; 2];
+            self.releases.clear();
+            tracing::info!(steps = self.pending.len(), "input script: replaced test route");
+        }
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -327,6 +370,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 host,
                 started,
                 pending: steps,
+                replacements: watch(path, text),
                 buttons: 0,
                 releases: Vec::new(),
                 sticks: [None; 2],
@@ -337,5 +381,40 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    struct NoPad;
+    impl Source for NoPad {
+        fn pad(&mut self, _: usize) -> Option<PadState> { None }
+        fn keys(&mut self) -> Vec<super::super::KeyState> { Vec::new() }
+        fn rumbler(&self) -> super::super::Rumbler { Box::new(|_, _, _| {}) }
+    }
+
+    #[test]
+    fn replacing_a_route_cancels_old_inputs_and_restarts_relative_time() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut source = Scripted {
+            host: Box::new(NoPad),
+            started: Instant::now() - Duration::from_secs(90),
+            pending: parse("99s press X").unwrap(),
+            replacements: Some(rx),
+            buttons: A,
+            releases: vec![(Instant::now() + PRESS, A)],
+            sticks: [Some((0.1, 0.5)), Some((0.2, -0.4))],
+            triggers: [Some(0.8), None],
+        };
+        tx.send(parse("0s stick l -1 0\n30s press B").unwrap()).unwrap();
+        let pad = source.pad(0).unwrap();
+        assert_eq!((pad.buttons, pad.left_x, pad.left_y, pad.right_x, pad.left_trigger), (0, -1.0, 0.0, 0.0, 0.0));
+        assert_eq!(source.pending.len(), 1);
+        assert!(source.releases.is_empty());
+        assert!(parse("0s press A\nbad").is_err());
+        tx.send(parse("").unwrap()).unwrap();
+        assert_eq!(source.pad(0).unwrap().left_x, 0.0);
+        assert!(source.pending.is_empty());
     }
 }

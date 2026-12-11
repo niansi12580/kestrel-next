@@ -48,7 +48,15 @@ param(
     [string]$BarrierCoalesce = '',
     [ValidateSet('', '0', '1')]
     [string]$ShaderPack = '',
-    [string]$LogFilter = 'info'
+    [string]$LogFilter = 'info',
+    [ValidateSet('', '0', '1')]
+    [string]$FsrFgProxy = '',
+    [ValidateSet('', '0', '1')]
+    [string]$EvenPacing = '',
+    [ValidateSet('', '0', '1')]
+    [string]$NoTearing = '',
+    [ValidateSet('', '2', '3', '4')]
+    [string]$SwapBuffers = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -352,6 +360,11 @@ $envVars = [ordered]@{
 }
 if ($FsrVersion)                         { $envVars['KN_FSR_VERSION']      = $FsrVersion }
 if ($FsrFgVersion)                       { $envVars['KN_FSR_FG_VERSION']   = $FsrFgVersion }
+# Explicit overrides only: keep default launches independent of inherited KN_* settings.
+if ($FsrFgProxy -ne '')                  { $envVars['KN_FSR_FG_PROXY']     = $FsrFgProxy }
+if ($EvenPacing -ne '')                  { $envVars['KN_EVEN_PACING']      = $EvenPacing }
+if ($NoTearing -ne '')                   { $envVars['KN_NO_TEARING']       = $NoTearing }
+if ($SwapBuffers -ne '')                 { $envVars['KN_SWAP_BUFFERS']     = $SwapBuffers }
 if ($PipelineWaitMs)                     { $envVars['KN_PIPELINE_WAIT_MS'] = $PipelineWaitMs }
 if ($Rt -eq 'on')                        { $envVars['KN_RT']               = '1' }
 elseif ($Rt -eq 'off')                   { $envVars['KN_RT']               = '0' }

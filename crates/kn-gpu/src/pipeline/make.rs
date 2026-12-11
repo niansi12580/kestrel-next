@@ -1665,6 +1665,13 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    tracing::info!(
+                        from_cache = super::blobs::LOADED.load(Ordering::Relaxed),
+                        compiled = super::blobs::MADE.load(Ordering::Relaxed),
+                        skipped_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        held_ms = held_ms(),
+                        "pipeline startup: host cache results at input unlock"
+                    );
                     if drawn {
                         {
                             // Under the queue's lock, then every worker
@@ -1718,8 +1725,13 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 56;
     let title = kn_core::i18n::text("overlay.compiling_pipelines");
-    let hint = kn_core::i18n::lookup("overlay.compiling_hint")
-        .unwrap_or("Shaders are compiling — game continues automatically at 100%.");
+    let hint = format!(
+        "{} {}  ·  {} {}",
+        kn_core::i18n::text("overlay.pipeline_cached"),
+        super::blobs::LOADED.load(Ordering::Relaxed),
+        kn_core::i18n::text("overlay.pipeline_built"),
+        super::blobs::MADE.load(Ordering::Relaxed),
+    );
     let pct = if of == 0 { 100 } else { (made.min(of) * 100 / of).min(100) };
     let count = format!("{made} / {of} ({pct}%)");
     let count_w = kn_core::i18n::display_width(&count) as u16;
@@ -1744,7 +1756,7 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
             },
             Row {
                 band: Band::Plain,
-                spans: vec![Span { column: 0, text: hint.into(), tone: Tone::Dim }],
+                spans: vec![Span { column: 0, text: hint, tone: Tone::Dim }],
             },
         ],
     }

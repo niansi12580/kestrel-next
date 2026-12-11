@@ -1627,8 +1627,9 @@ fn switch(
 
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
-/// swap chain's, which fits `shown`. True: its picture is shown by us,
-/// after the frames generated before it. False: the caller presents it as
+/// swap chain's, which fits `shown`. Some: we show the frame, returning the
+/// time spent in AMD's synchronous Present (zero for our async pacer).
+/// None: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
 /// nothing of ours waits to be shown.
 ///
@@ -1643,9 +1644,9 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
-) -> bool {
-    if queue_shown(host, swap_chain, shown, over, size, window, format, plain) {
-        return true;
+) -> Option<Duration> {
+    if let Some(call) = queue_shown(host, swap_chain, shown, over, size, window, format, plain) {
+        return Some(call);
     }
     // The caller presents this frame: nothing of ours waits to be shown,
     // so once a Present of ours under way has returned, none comes before
@@ -1655,7 +1656,7 @@ pub(crate) fn present(
         drop(held(&SHOWING));
         note_wait(2, waited.elapsed());
     }
-    false
+    None
 }
 
 /// Whether the pacer was started (and may still be showing a picture).
@@ -1671,7 +1672,7 @@ fn queue_shown(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
-) -> bool {
+) -> Option<Duration> {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -1680,12 +1681,12 @@ fn queue_shown(
     let hudless = crate::hudless::presented(&shown.texture).map(|h| h.bare);
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
-        return false;
+        return None;
     }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
-        return false;
+        return None;
     }
     // Serialize the proxy's configuration, preparation and Present. In
     // particular, the callback in Present must see this frame's inputs.
@@ -1697,11 +1698,11 @@ fn queue_shown(
     let _zone = kn_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
-        return false;
+        return None;
     }
     let generator = target.0;
     let amd_path = proxy && generator == Generator::Fsr;
-    let Some(p) = presenting.as_mut() else { return false };
+    let p = presenting.as_mut()?;
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -1729,7 +1730,7 @@ fn queue_shown(
         }
         // The caller presents this frame, after nothing of ours.
         p.drop_waiting();
-        false
+        None
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
@@ -2009,7 +2010,7 @@ fn queue_shown(
         p.waiting.push_back((Instant::now(), Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
-        return true;
+        return Some(Duration::ZERO);
     }
     p.failures = 0;
     p.anew = false;
@@ -2032,8 +2033,7 @@ fn queue_shown(
         }
         p.proxy_rect = Some(rect);
         drop(presenting);
-        present_on(&chain);
-        return true;
+        return Some(present_on(&chain));
     }
     // All of them for the pacer, the first due now and the others and the
     // title's own at even steps of its frame time: only the pacer calls
@@ -2046,7 +2046,7 @@ fn queue_shown(
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
-    true
+    Some(Duration::ZERO)
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -2149,14 +2149,17 @@ fn enable_high_res_timer() {
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
 /// under [`PRESENTING`].
-fn present_on(swap_chain: &IDXGISwapChain3) {
+fn present_on(swap_chain: &IDXGISwapChain3) -> Duration {
     let _zone = kn_tracy::zone!("frame generation: swap chain Present");
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
-    note_wait(0, started.elapsed());
+    let result = unsafe { swap_chain.Present(0, crate::host::present_flags()) };
+    let call = started.elapsed();
+    crate::host::presented(result);
+    note_wait(0, call);
     PRESENTED.fetch_add(1, Relaxed);
     shown_pacing();
+    call
 }
 
 /// The thread that shows the pictures that wait, each at its time.

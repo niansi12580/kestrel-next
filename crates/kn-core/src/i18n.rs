@@ -168,9 +168,6 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.ray_tracing.about" => {
                 Some("实时 DXR 1.1 加速结构遍历与每帧 BVH 构建开关。注意：Series X 模式依赖硬件 RTGI 提供背光面间接反弹光照，若要关闭光追建议启动时加 -SeriesS 参数切换非光追全局光照。")
             }
-            "setting.adaptive_lod.about" => {
-                Some("当 CPU 绘制峰值逼近目标原生帧率时，提前平滑缩减远景细碎杂物与草丛密度（树木与近景模型始终保持 100%）。33/36 fps 档位专为 2x 帧生成预留余量，防止瞬时波动跌破 60 帧。")
-            }
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
             "menu.choice.vr_hud_panel" => Some("悬浮面板"),
@@ -541,9 +538,6 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.ray_tracing.about" => {
                 Some("即時 DXR 1.1 加速結構遍歷與每幀 BVH 建置開關。注意：Series X 模式依賴硬體 RTGI 提供背光面間接反彈光照，若要關閉光追建議啟動時加 -SeriesS 參數切換非光追全域光照。")
             }
-            "setting.adaptive_lod.about" => {
-                Some("當 CPU 繪製峰值逼近目標原生幀率時，提前平滑縮減遠景細碎雜物與草叢密度（樹木與近景模型始終保持 100%）。33/36 fps 檔位專為 2x 幀生成預留餘量，防止瞬時波動跌破 60 幀。")
-            }
             "menu.choice.vr_immersive" => Some("沉浸 6DoF"),
             "menu.choice.vr_screen" => Some("3D 巨幕"),
             "menu.choice.vr_hud_panel" => Some("懸浮面板"),
@@ -736,9 +730,6 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.ray_tracing.about" => {
                 Some("Live DXR 1.1 acceleration-structure traversal and per-frame BVH builds. Off pauses ray-query dispatches and BVH builds (note: Series X mode relies on hardware RTGI for shadowed bounce lighting; launch with -SeriesS for non-RT GI if turning RT off).")
-            }
-            "setting.adaptive_lod.about" => {
-                Some("Pre-emptively scales only faraway small clutter and grass LODs when CPU draw spikes approach the target native FPS (keeping 3D trees and hero geometry at 100%). 33/36 fps targets add headroom for 2x Frame Generation so brief dips stay above 60 FG FPS.")
             }
             "menu.choice.vr_immersive" => Some("Immersive 6DoF"),
             "menu.choice.vr_screen" => Some("3D Cinema Screen"),

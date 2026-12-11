@@ -1754,6 +1754,11 @@ impl Store {
         // every pool's holes, which a texture of another size does not fit:
         // #889, and prevents hoarding 15-25+ GB of stale mips on big GPUs).
         let cap = kept_cap().unwrap_or_else(|| default_kept_cap_for_budget(f.budget));
+        // Deferred releases still count against DXGI usage for a few
+        // frames. Credit them once so the same spike cannot drain the LRU
+        // over and over while the GPU finishes a submission.
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let cap = f.kept_limit(self.kept_bytes.saturating_add(going), cap);
         while self.kept_bytes > cap {
             if self.drop_oldest(frame).is_none() {
                 break;

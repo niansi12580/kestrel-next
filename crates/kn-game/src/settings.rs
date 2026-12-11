@@ -62,12 +62,14 @@ pub enum Target {
     /// for (`kn_gpu::cardmem` `ask_texture_drop_mode`): -1 auto VRAM guard, 0 to 2.
     TextureDetail,
     /// Title streaming pool budget cap (`kn_gpu::pager::ask_stream_budget`):
-    /// 0 auto (1600 MB on 8 GB GPUs, 1280 MB on 6 GB GPUs, full on >= 10 GB GPUs),
+    /// 0 auto (DXGI, output size and ray tracing),
     /// -1 full console budget, or explicit MB (1280..=2048).
     StreamBudget,
     /// Dynamic distant-LOD CPU frame-rate governor (`kn_recomp::lod`): 0 off,
     /// or target native FPS (20, 25, 30, 45).
     AdaptiveLod,
+    /// Optional distance reduction once clutter and grass have reached tier 6.
+    AdaptiveLodDistance,
     /// Shader translation wave lane width (`kn_gpu::ask_wave_mode`): 0 auto
     /// (Wave32 on NVIDIA and AMD RDNA 3/4, Wave64 on RDNA 2), 32 Wave32, 64 Wave64.
     WaveMode,
@@ -134,8 +136,8 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("auto (dynamic VRAM watermark governor)"),
-            Target::StreamBudget => Some("auto (1600 MB on 8 GB GPUs, full on >= 10 GB GPUs)"),
-            Target::AdaptiveLod => Some("off"),
+            Target::StreamBudget => Some("auto (GPU budget, output resolution and ray tracing)"),
+            Target::AdaptiveLod | Target::AdaptiveLodDistance => Some("off"),
             Target::WaveMode => Some("auto (Wave32 on NVIDIA / RDNA 3-4, Wave64 on RDNA 2)"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
@@ -170,6 +172,7 @@ impl Target {
             | Target::TextureDetail
             | Target::StreamBudget
             | Target::AdaptiveLod
+            | Target::AdaptiveLodDistance
             | Target::WaveMode
             | Target::FirstPerson
             | Target::Fov(_)
@@ -679,7 +682,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "stream_budget",
         page: Page::Picture,
         label: "Stream pool budget",
-        about: "Cap on the title's streaming pool and 10 category budgets: auto caps 8 GB GPUs at 1984 MB and 6 GB GPUs at 1536 MB (leaving >= 10 GB GPUs at full console budget) so heavy story missions never starve while 8 GB cards evict old assets cleanly instead of overflowing VRAM. Takes effect at next start.",
+        about: "Auto sizes the streaming pool using the GPU memory budget, output resolution and ray tracing. Full keeps the game's own size. Changes take effect at the next start.",
         target: Target::StreamBudget,
         choices: &[
             c("auto", 0.0),
@@ -699,7 +702,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "adaptive_lod",
         page: Page::Picture,
         label: "Adaptive CPU LOD",
-        about: "Pre-emptively scales only faraway small clutter and grass LODs when CPU draw spikes approach the target native FPS (keeping 3D trees and hero geometry at 100%). 33/36 fps targets add headroom for 2x Frame Generation so brief dips stay above 60 FG FPS.",
+        about: "Adjusts distant clutter and grass to maintain the target native FPS. Object distance stays unchanged unless Adaptive LOD distance is enabled. 33/36 fps leave headroom for 2x frame generation.",
         target: Target::AdaptiveLod,
         choices: &[
             c("off", 0.0),
@@ -713,6 +716,18 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("KN_ADAPTIVE_LOD"),
+        group: None,
+        series_x: None,
+    },
+    Setting {
+        key: "adaptive_lod_distance",
+        page: Page::Picture,
+        label: "Adaptive LOD distance",
+        about: "If native FPS stays below target at tier 6, reduce object distance to 80%, then 60% of your draw scale. Trees may pop in. An explicit lod_scale takes priority.",
+        target: Target::AdaptiveLodDistance,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("KN_ADAPTIVE_LOD_DISTANCE"),
         group: None,
         series_x: None,
     },
@@ -1116,6 +1131,14 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(keys.len(), unique.len(), "every setting key must be unique");
+
+        let distance = SETTINGS.iter().find(|s| s.key == "adaptive_lod_distance").unwrap();
+        assert_eq!(distance.page, Page::Picture);
+        assert_eq!(distance.target, Target::AdaptiveLodDistance);
+        assert_eq!(distance.when, When::Now);
+        assert_eq!(distance.env, Some("KN_ADAPTIVE_LOD_DISTANCE"));
+        assert_eq!(distance.target.layer_default(), Some("off"));
+        assert!(!distance.target.in_block());
 
         let draw = SETTINGS.iter().find(|s| s.key == "draw_scale").expect("draw_scale");
         assert_eq!(draw.page, Page::Picture);

@@ -571,6 +571,19 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
+/// The bytes of [`Host::zeros`].
+pub(crate) const ZEROS_LEN: u64 = 1 << 16;
+
+/// The copies from [`Host::zeros`] that fill `tail` bytes from offset `len`
+/// of a buffer with zeros: where in the buffer, and how many bytes, each
+/// [`ZEROS_LEN`] at most. None for no tail.
+pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
+        let done = i * ZEROS_LEN;
+        (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
@@ -818,6 +831,29 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 mod copy_runs_tests {
     use super::*;
 
+    /// A tail's zeros come in pieces of the zeros' size at most, end to
+    /// end from the upload's end, all of the tail and nothing past it.
+    #[test]
+    fn zero_pieces_cover_the_tail_and_nothing_else() {
+        assert_eq!(zero_pieces(1024, 0).count(), 0);
+        assert_eq!(zero_pieces(1024, 64_512).collect::<Vec<_>>(), [(1024, 64_512)]);
+        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
+        assert_eq!(
+            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
+            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
+
+    #[test]
+    fn placed_copy_zero_tail_survives_full_and_partial_object_rewrites() {
+        let mut batch = vec![(1, 0, 1024)];
+        batch.extend(zero_pieces(1024, ZEROS_LEN - 1024).map(|(at, len)| (1, at, len)));
+        // A later whole-object upload may subsume the initial data, never
+        // the padding. Subsequent dirty spans must stay after that upload.
+        batch.extend([(1, 0, 1024), (1, 256, 256), (1, 768, 256)]);
+        assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), [vec![1, 2], vec![3, 4]]);
+    }
+
     fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
         if copies.is_empty() {
             return Vec::new();
@@ -992,15 +1028,19 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Physical RAM and commit still available to this process, in bytes.
+fn available_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    available_memory().map(|(physical, _)| physical)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -2060,12 +2100,6 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
-
-/// Wall-clock microseconds spent blocked inside `IDXGISwapChain::Present`
-/// (or frame-generation presentation handoff) since the last frame-rate tick.
-/// With async late submission (`late()`), GPU flip-queue backpressure lands
-/// here rather than in `Host::submit`'s fence wait (`SUBMISSION_US[1]`).
-static PRESENT_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -7623,6 +7657,27 @@ impl Host {
         }
     }
 
+    /// Both submission modes must append the same zero-fill to the initial
+    /// upload. Borrow the COM objects: up's shadows and staging buffers retire
+    /// only after the submission, and the zero source lives for the run.
+    fn append_owned_copies<'a>(&self, up: &'a [crate::shadow::OwnedSend], copies: &mut Vec<CopyRef<'a>>) {
+        for send in up {
+            let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+            let to = &send.copy.buffer;
+            send.spans.for_each(|at, offset, len| {
+                copies.push(CopyRef { class, to, from: &send.upload, offset, at, len });
+            });
+            if send.tail != 0 {
+                // Only placed copies get a tail, and placement required this
+                // very OnceLock to have succeeded before publication.
+                let zeros = self.zeros().expect("placed copies require a zero source");
+                for (at, len) in zero_pieces(send.copy.span().1, send.tail) {
+                    copies.push(CopyRef { class, to, from: zeros, offset: 0, at, len });
+                }
+            }
+        }
+    }
+
     /// Unified path (`KN_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
@@ -7645,7 +7700,7 @@ impl Host {
         } else {
             None
         };
-        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        let up_copies: usize = up.iter().map(crate::shadow::OwnedSend::copy_count).sum();
         let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
@@ -7663,19 +7718,7 @@ impl Host {
                     len: c.len,
                 });
             }
-            for send in &up {
-                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                send.spans.for_each(|at, offset, len| {
-                    copies.push(CopyRef {
-                        class,
-                        to: &send.copy.buffer,
-                        from: &send.upload,
-                        offset,
-                        at,
-                        len,
-                    });
-                });
-            }
+            self.append_owned_copies(&up, &mut copies);
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
                     copies.push(CopyRef {
@@ -7732,22 +7775,11 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies);
-            for send in &up {
-                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                send.spans.for_each(|at, offset, len| {
-                    copies.push(CopyUp {
-                        class,
-                        to: send.copy.buffer.clone(),
-                        from: send.upload.clone(),
-                        offset,
-                        at,
-                        len,
-                    });
-                });
-            }
-            self.copy_send(number, &copies);
+            let up_copies: usize = up.iter().map(crate::shadow::OwnedSend::copy_count).sum();
+            let mut copies = Vec::with_capacity(up_copies);
+            self.append_owned_copies(&up, &mut copies);
+            self.copy_send_refs(number, &copies);
+            drop(copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -14522,7 +14554,7 @@ pub fn ask_output_resolution(res: Option<(u32, u32)>) {
     ASKED_OUTPUT_RES.store(packed, Ordering::Relaxed);
 }
 
-fn asked_output_resolution() -> Option<(u32, u32)> {
+pub(crate) fn asked_output_resolution() -> Option<(u32, u32)> {
     let packed = ASKED_OUTPUT_RES.load(Ordering::Relaxed);
     if packed == 0 {
         None
@@ -14639,7 +14671,7 @@ pub fn adaptive_lod_status() -> String {
     let cull_add = f32::from(tier) * 0.45;
     let grass_factor = (1.0 - f32::from(tier) * 0.10).clamp(0.40, 1.0);
     format!(
-        "target {target} FPS · clutter tier {tier}/6 (small cull +{cull_add:.2}, grass {grass_factor:.2}x, trees 1.00x)"
+        "target {target} FPS · clutter tier {tier}/6 (small cull +{cull_add:.2}, grass {grass_factor:.2}x)"
     )
 }
 
@@ -14668,9 +14700,47 @@ fn step_adaptive_lod(frame_us: u32, frame_draws: u64) {
     }
 }
 
+/// Non-overlapping parts of the title thread's presentation time. AMD's
+/// proxy calls Present inside the FG handoff; our asynchronous pacer's
+/// Present runs on a different thread and is reported by dlssfg::line.
+#[derive(Default)]
+struct PresentTimes {
+    direct: std::time::Duration,
+    handoff: std::time::Duration,
+    proxy: std::time::Duration,
+}
+
+impl PresentTimes {
+    fn fg_attempt(&mut self, elapsed: std::time::Duration, proxy: Option<std::time::Duration>) {
+        // Even a fallback frame can wait for the pacer before the caller
+        // presents it directly. Keep that wait in the handoff bucket.
+        let proxy = proxy.unwrap_or_default();
+        self.handoff += elapsed.saturating_sub(proxy);
+        self.proxy += proxy;
+    }
+
+    fn take_ms(&mut self, frames: f64) -> [f64; 3] {
+        let times = std::mem::take(self);
+        [times.direct, times.handoff, times.proxy].map(|t| t.as_secs_f64() * 1000.0 / frames)
+    }
+}
+
+#[test]
+fn present_times_do_not_charge_the_proxy_twice() {
+    use std::time::Duration as D;
+    let mut times = PresentTimes::default();
+    times.direct += D::from_millis(6);
+    times.fg_attempt(D::from_millis(56), Some(D::from_millis(51)));
+    times.fg_attempt(D::from_millis(1), Some(D::ZERO));
+    times.fg_attempt(D::from_millis(3), None);
+    assert_eq!(times.take_ms(3.0), [2.0, 3.0, 17.0]);
+    assert_eq!(times.take_ms(1.0), [0.0; 3]);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    present: PresentTimes,
     since: std::time::Instant,
     frames: u32,
     copy_stats_frames: u64,
@@ -14690,6 +14760,7 @@ impl Meter {
         let now = std::time::Instant::now();
         let drawn = crate::draw::drawn();
         Meter {
+            present: PresentTimes::default(),
             since: now,
             frames: 0,
             copy_stats_frames: 0,
@@ -14776,11 +14847,12 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions, ms waiting for GPU fences in submit,
-        // and ms blocked inside SwapChain::Present (DXGI flip-queue GPU backpressure).
+        // and ms in the presentation path (including any synchronous FG work).
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        let present_ms = PRESENT_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+        let [direct_ms, handoff_ms, proxy_ms] = self.present.take_ms(frames);
+        let present_ms = direct_ms + handoff_ms + proxy_ms;
         let (rec_ms, rec_calls_k) = crate::recstat::take_frame_stats(frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
@@ -14954,7 +15026,6 @@ impl Meter {
                     tier,
                     small_cull_add = format_args!("+{cull_add:.2}"),
                     grass_factor = format_args!("{grass_factor:.2}"),
-                    tree_lod_factor = "1.00",
                     dist_scale = format_args!("{scale:.2}"),
                     "adaptive_lod: active"
                 );
@@ -15065,6 +15136,23 @@ impl Meter {
                  {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host pipeline ({making} being made), \
                  {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
+            );
+            // Keep the same one-second sample as the FPS line. A healthy
+            // baseline before a stall is as useful as the slow sample.
+            let memory = available_memory();
+            let video = host().and_then(Host::video_memory_groups);
+            tracing::info!(
+                direct_ms = format_args!("{direct_ms:.2}"),
+                fg_handoff_ms = format_args!("{handoff_ms:.2}"),
+                proxy_present_ms = format_args!("{proxy_ms:.2}"),
+                fsr_proxy = crate::fsrfg::proxy(),
+                ram_free_mib = memory.map(|(ram, _)| ram >> 20),
+                commit_free_mib = memory.map(|(_, commit)| commit >> 20),
+                vram_used_mib = video.map(|[local, _]| local[1] >> 20),
+                vram_budget_mib = video.map(|[local, _]| local[0] >> 20),
+                shared_used_mib = video.map(|[_, shared]| shared[1] >> 20),
+                wb_recreations_total = crate::shadow::WB_RECREATIONS.load(Ordering::Relaxed),
+                "present breakdown"
             );
             let line_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             crate::listfast::line(line_frames);
@@ -16375,6 +16463,18 @@ impl Host {
         let own = (desc.Width as u32, desc.Height);
         let over_max = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         let active_hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut std::ffi::c_void);
+        // A later subclass can consume WM_CLOSE and destroy the presenter
+        // without forwarding it to either of our procedures. Only a *gone*
+        // HWND counts, never an obscured, minimized or unfocused window.
+        // Check before taking the presenter lock, including on the FG path.
+        if frame.is_multiple_of(32)
+            && !active_hwnd.0.is_null()
+            // SAFETY: a plain lifetime query, including for stale handles.
+            && !unsafe { IsWindow(Some(active_hwnd)) }.as_bool()
+            && presentation_window_message(active_hwnd.0 as usize, WM_CLOSE, 0)
+        {
+            return None;
+        }
         let monitor_cap = if !active_hwnd.0.is_null() {
             monitor_physical_size(active_hwnd)
         } else {
@@ -16450,8 +16550,11 @@ impl Host {
         }
         if !crate::vr::active() {
             let fg_called = std::time::Instant::now();
-            if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
-                PRESENT_WAIT_US.fetch_add(fg_called.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let proxy_call = crate::dlssfg::present(
+                self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now,
+            );
+            p.meter.present.fg_attempt(fg_called.elapsed(), proxy_call);
+            if proxy_call.is_some() {
                 crate::rt::on_present();
                 p.meter.frame(p.hwnd);
                 return Some(false);
@@ -16611,7 +16714,7 @@ impl Host {
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
                 let elapsed = called.elapsed();
-                PRESENT_WAIT_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                p.meter.present.direct += elapsed;
                 if flown != 0 {
                     present_ahead(flown, air, elapsed);
                 }
@@ -16782,6 +16885,88 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Installed by the HLE module before the title starts. The callback starts
+/// suspension asynchronously, leaving the window thread free to pump messages.
+static ON_PRESENTATION_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_presentation_close(close: fn()) {
+    let _ = ON_PRESENTATION_CLOSE.set(close);
+}
+
+fn dispatch_close(
+    hwnd: usize,
+    shown: usize,
+    fallback: bool,
+    message: u32,
+    wparam: usize,
+    close: Option<fn()>,
+) -> bool {
+    // The GPU creates its own window solely to present. Its message pump
+    // may receive a close before the swap chain publishes SHOWN_IN.
+    let requested = message == WM_CLOSE
+        || (message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_CLOSE as usize);
+    if hwnd == 0 || !(hwnd == shown || (fallback && shown == 0 && requested)) {
+        return false;
+    }
+    if !requested && message != WM_NCDESTROY {
+        return false;
+    }
+    let Some(close) = close else { return false };
+    close();
+    // Never swallow destruction: the original proc still owns its cleanup.
+    requested
+}
+
+/// Both the title's window procedure and the GPU fallback use this route.
+/// Only intercept requests handled by the registered lifecycle callback.
+pub fn presentation_window_message(hwnd: usize, message: u32, wparam: usize) -> bool {
+    route_close(hwnd, message, wparam, false)
+}
+
+fn route_close(hwnd: usize, message: u32, wparam: usize, fallback: bool) -> bool {
+    if !matches!(message, WM_CLOSE | WM_SYSCOMMAND | WM_NCDESTROY) {
+        return false;
+    }
+    dispatch_close(
+        hwnd, SHOWN_IN.load(Ordering::Acquire), fallback, message, wparam,
+        ON_PRESENTATION_CLOSE.get().copied(),
+    )
+}
+
+#[cfg(test)]
+mod presentation_close_tests {
+    use super::*;
+
+    #[test]
+    fn close_suspends_the_presenter_but_not_helper_windows() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        fn close() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let send = |hwnd, shown, fallback, msg, wp| dispatch_close(hwnd, shown, fallback, msg, wp, Some(close));
+        for fallback in [false, true] {
+            assert!(send(42, 42, fallback, WM_CLOSE, 0));
+            assert!(send(42, 42, fallback, WM_SYSCOMMAND, SC_CLOSE as usize | 2));
+            assert!(!send(77, 42, fallback, WM_CLOSE, 0));
+            assert!(!send(77, 42, fallback, WM_SYSCOMMAND, SC_CLOSE as usize));
+            assert!(!send(77, 42, fallback, WM_NCDESTROY, 0));
+            assert!(!send(42, 42, fallback, WM_SYSCOMMAND, SC_MOVE as usize));
+            assert!(!send(42, 42, fallback, WM_KILLFOCUS, 0));
+            assert!(!send(42, 42, fallback, WM_SIZE, SIZE_MINIMIZED as usize));
+            assert!(!send(42, 42, fallback, WM_SHOWWINDOW, 0));
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 4);
+        assert!(!send(0, 0, true, WM_CLOSE, 0));
+        assert!(!send(42, 0, false, WM_CLOSE, 0));
+        assert!(!send(42, 0, true, WM_NCDESTROY, 0)); // Creation failed before first use.
+        assert!(send(42, 0, true, WM_CLOSE, 0));
+        assert!(!dispatch_close(42, 42, true, WM_CLOSE, 0, None));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 5);
+        assert!(!send(42, 42, false, WM_NCDESTROY, 0));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 6);
+    }
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -17229,6 +17414,32 @@ impl Host {
         }
     }
 
+    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
+    /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
+    /// buffer as the system made it, which nothing writes. Made at the
+    /// first call. A temporary allocation failure must not disable pooling
+    /// for the rest of the run. Only the initializing thread retries.
+    pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
+        static ZEROS: OnceLock<ID3D12Resource> = OnceLock::new();
+        static RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        if let Some(zeros) = ZEROS.get() {
+            return Some(zeros);
+        }
+        let mut after = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(zeros) = ZEROS.get() {
+            return Some(zeros);
+        }
+        if after.is_some_and(|deadline| std::time::Instant::now() < deadline) {
+            return None;
+        }
+        let Some(zeros) = self.uav_buffer(Pool::Copies, ZEROS_LEN) else {
+            *after = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            return None;
+        };
+        name(&zeros, || "zeros for copies' tails".to_owned());
+        Some(ZEROS.get_or_init(|| zeros))
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).
@@ -17510,6 +17721,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if route_close(hwnd.0 as usize, message, wparam.0, true) {
+        return LRESULT(0);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }

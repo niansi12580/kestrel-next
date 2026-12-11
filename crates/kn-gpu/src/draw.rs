@@ -2100,31 +2100,76 @@ struct Span<T = crate::shadow::Shadow> {
     max_to: u64,
 }
 
-/// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
-/// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
-/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
-/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
-/// `u64::MAX`, which is admitted once.
-/// Publish the stamp after recording all descriptor updates and refresh requests.
-struct HeapPass<'a> {
-    completed: &'a AtomicU64,
-    stamp: u64,
-    _lock: std::sync::MutexGuard<'a, ()>,
+/// One recorder claims the descriptor sweep before taking the whole-pass lock
+/// (LarpCity #5664). A claim is NOT a completion fence: siblings can record
+/// their own lists while the winner queues the refreshes. Only winners from
+/// different frames serialize. Zero means never; the two highest frame numbers
+/// share a saturated stamp, as in `Shadow::whole_due`.
+struct HeapPassGate {
+    claimed: AtomicU64,
+    completed: AtomicU64,
+    /// Highest pass that actually entered, even if it unwound. A delayed older
+    /// winner must not replay stale descriptor work after an interrupted pass.
+    started: Mutex<u64>,
 }
 
-impl<'a> HeapPass<'a> {
-    fn begin(completed: &'a AtomicU64, lock: &'a Mutex<()>, frame: u64) -> Option<Self> {
-        let stamp = frame.saturating_add(1);
-        if completed.load(Ordering::Acquire) >= stamp {
-            return None;
-        }
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder for this frame or a newer one may have finished while we waited.
-        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+impl HeapPassGate {
+    const fn new() -> Self {
+        Self { claimed: AtomicU64::new(0), completed: AtomicU64::new(0), started: Mutex::new(0) }
     }
 
+    fn begin(&self, frame: u64) -> Option<HeapPass<'_>> {
+        let stamp = frame.saturating_add(1);
+        // Keep the common duplicate a read-only operation, including while
+        // the winning recorder is itself waiting for the previous frame.
+        if self.claimed.load(Ordering::Acquire) >= stamp || self.claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+            return None;
+        }
+        self.enter_claimed(stamp)
+    }
+
+    fn enter_claimed(&self, stamp: u64) -> Option<HeapPass<'_>> {
+        let mut started = self.started.lock().unwrap_or_else(|e| {
+            // The protected value is a stamp, not the descriptor cache. Drop
+            // has already reopened the unfinished claim before unlocking.
+            self.started.clear_poison();
+            e.into_inner()
+        });
+        if *started > stamp || self.completed.load(Ordering::Relaxed) >= stamp {
+            return None;
+        }
+        let retry = *started == stamp;
+        *started = stamp;
+        Some(HeapPass { gate: self, stamp, retry, _lock: started })
+    }
+}
+
+struct HeapPass<'a> {
+    gate: &'a HeapPassGate,
+    stamp: u64,
+    retry: bool,
+    _lock: std::sync::MutexGuard<'a, u64>,
+}
+
+impl HeapPass<'_> {
     fn finish(self) {
-        self.completed.store(self.stamp, Ordering::Release);
+        // Still under the lock. Publish only after the last refresh was recorded.
+        self.gate.completed.store(self.stamp, Ordering::Release);
+    }
+}
+
+impl Drop for HeapPass<'_> {
+    fn drop(&mut self) {
+        if self.gate.completed.load(Ordering::Relaxed) < self.stamp {
+            // Unfinished: reopen this frame (not earlier frames) unless another
+            // recorder already claimed a newer one. Never undo its reservation.
+            let _ = self.gate.claimed.compare_exchange(
+                self.stamp,
+                self.stamp - 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 
@@ -4295,10 +4340,9 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        static HEAP_PASS: HeapPassGate = HeapPassGate::new();
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HEAP_PASS.begin(frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -4313,6 +4357,14 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        // An unwinding sweep may have drained buffer_changes() and updated
+        // only part of the indexes. Rebuild rather than trust such a cache.
+        let discarded = if HEAP_PICKS.is_poisoned() {
+            HEAP_PICKS.clear_poison();
+            kept.take()
+        } else {
+            None
+        };
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4478,6 +4530,7 @@ impl State {
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
+        drop(discarded);
         // Memory that is not write-watched is copied whole by every refresh
         // (and must be refreshed every frame so streamed geometry is never
         // drawn from stale buffers). Each copy tracks its own monotonic
@@ -4485,7 +4538,9 @@ impl State {
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
         for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
+            // An interrupted list may have claimed the shadow's stamp without
+            // recording the copy. A same-frame retry must queue that copy again.
+            if shadow.unwatched() && !shadow.whole_due(frame) && !pass.retry {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
@@ -8353,9 +8408,9 @@ mod host_input_views_tests {
 #[cfg(test)]
 mod picks_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
-    use super::{HeapPass, Mutex, Picked, Picks};
+    use super::{HeapPassGate, Picked, Picks};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -8466,55 +8521,144 @@ mod picks_tests {
 
     #[test]
     fn heap_pass_publishes_only_after_refresh() {
-        let completed = AtomicU64::new(0);
-        let lock = Mutex::new(());
-        let pass = HeapPass::begin(&completed, &lock, 0).unwrap();
-        // Another recorder can read this stamp while the first is still refreshing.
-        assert_eq!(completed.load(Ordering::Acquire), 0);
+        let gate = HeapPassGate::new();
+        let pass = gate.begin(0).unwrap();
+        assert_eq!(gate.claimed.load(Ordering::Acquire), 1);
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
         pass.finish();
-        assert_eq!(completed.load(Ordering::Acquire), 1);
-        assert!(HeapPass::begin(&completed, &lock, 0).is_none());
+        assert_eq!(gate.completed.load(Ordering::Acquire), 1);
+        assert!(gate.begin(0).is_none());
     }
 
-    fn run_heap_pass(gate: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
-        let Some(pass) = HeapPass::begin(gate, lock, frame) else { return false };
+    #[test]
+    fn heap_pass_eight_recorders_skip_without_waiting_for_the_winner() {
+        use std::sync::{Barrier, mpsc};
+        use std::time::Duration;
+
+        let gate = HeapPassGate::new();
+        let start = Barrier::new(8);
+        let (tx, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let tx = tx.clone();
+                let (gate, start, wait) = (&gate, &start, &wait);
+                scope.spawn(move || {
+                    start.wait();
+                    let pass = gate.begin(42);
+                    tx.send(pass.is_some()).unwrap();
+                    if let Some(pass) = pass {
+                        wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                        pass.finish();
+                    }
+                });
+            }
+            // The winner holds the lock until all seven siblings have returned.
+            let winners = (0..8).filter(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).count();
+            assert_eq!(winners, 1);
+            assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+            release.send(()).unwrap();
+        });
+        assert_eq!(gate.completed.load(Ordering::Acquire), 43);
+    }
+
+    #[test]
+    fn heap_pass_new_frame_claims_before_waiting_and_survives_abandoned_predecessor() {
+        use std::time::{Duration, Instant};
+
+        let gate = HeapPassGate::new();
+        std::thread::scope(|scope| {
+            let first = gate.begin(10).unwrap();
+            let second = scope.spawn(|| {
+                let pass = gate.begin(11).unwrap();
+                assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+                pass.finish();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while gate.claimed.load(Ordering::Acquire) != 12 {
+                assert!(Instant::now() < deadline, "frame 11 did not claim before waiting");
+                std::thread::yield_now();
+            }
+            assert!(gate.started.try_lock().is_err());
+            assert!(!second.is_finished());
+            drop(first);
+            second.join().unwrap();
+        });
+        assert_eq!(gate.claimed.load(Ordering::Acquire), 12);
+        assert_eq!(gate.completed.load(Ordering::Acquire), 12);
+        assert!(gate.begin(10).is_none());
+        assert!(gate.begin(11).is_none());
+    }
+
+    #[test]
+    fn heap_pass_delayed_winner_cannot_run_after_a_newer_pass() {
+        let gate = HeapPassGate::new();
+        // Frame 10 won the atomic claim but was descheduled before locking.
+        let delayed = 11;
+        gate.claimed.store(delayed, Ordering::Release);
+        let newer = gate.begin(11).unwrap();
+        drop(newer);
+        assert!(gate.enter_claimed(delayed).is_none());
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+        assert!(run_heap_pass(&gate, 11));
+        assert!(gate.enter_claimed(delayed).is_none());
+        assert_eq!(gate.completed.load(Ordering::Acquire), 12);
+    }
+
+    #[test]
+    fn heap_pass_unwind_reopens_only_the_aborted_frame() {
+        let gate = HeapPassGate::new();
+        let aborted = std::panic::catch_unwind(|| {
+            let _pass = gate.begin(8).unwrap();
+            panic!("interrupted refresh");
+        });
+        assert!(aborted.is_err());
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+        assert!(gate.begin(7).is_none());
+        let retry = gate.begin(8).unwrap();
+        assert!(retry.retry);
+        retry.finish();
+        assert!(gate.begin(8).is_none());
+        assert!(run_heap_pass(&gate, 9));
+    }
+
+    fn run_heap_pass(gate: &HeapPassGate, frame: u64) -> bool {
+        let Some(pass) = gate.begin(frame) else { return false };
         pass.finish();
         true
     }
 
     #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
-        let gate = AtomicU64::new(0);
-        let lock = Mutex::new(());
+        let gate = HeapPassGate::new();
         let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, &lock, f)).collect();
+        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, f)).collect();
         assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(gate.load(Ordering::Relaxed), 13);
+        assert_eq!(gate.completed.load(Ordering::Acquire), 13);
 
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 1));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, 0));
+        assert!(run_heap_pass(&gate, u64::MAX - 2));
+        assert_eq!(gate.completed.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(run_heap_pass(&gate, u64::MAX - 1));
+        assert_eq!(gate.completed.load(Ordering::Acquire), u64::MAX);
+        assert!(!run_heap_pass(&gate, u64::MAX));
+        assert!(!run_heap_pass(&gate, 0));
     }
 
     #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
-        let gate = AtomicU64::new(0);
-        let lock = Mutex::new(());
-        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+        let gate = HeapPassGate::new();
+        let fast_path = |frame: u64| gate.claimed.load(Ordering::Acquire) >= frame.saturating_add(1);
 
         assert!(!fast_path(u64::MAX - 2));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
+        assert!(run_heap_pass(&gate, u64::MAX - 2));
         assert!(fast_path(u64::MAX - 2));
 
-        // Both recorders miss the fast path. By the time the earlier frame
-        // acquires the mutex, the later frame has already finished.
+        // Both recorders miss the fast path; the later frame wins the race.
         assert!(!fast_path(u64::MAX - 1));
         assert!(!fast_path(u64::MAX));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX - 1));
+        assert!(run_heap_pass(&gate, u64::MAX));
+        assert!(!run_heap_pass(&gate, u64::MAX - 1));
 
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));
