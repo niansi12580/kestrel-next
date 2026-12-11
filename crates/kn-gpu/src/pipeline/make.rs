@@ -2425,6 +2425,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Vec::new(),
+            ambient: None,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })

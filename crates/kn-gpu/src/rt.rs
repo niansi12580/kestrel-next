@@ -386,6 +386,12 @@ pub(crate) fn live_enabled() -> bool {
     !STANDBY_FROM_START.load(Ordering::Relaxed) && traversal_enabled()
 }
 
+/// A failed DXR setup is not an active light source, even if the menu still
+/// requests RT. Never initialize hardware while recording a fallback pass.
+pub(crate) fn lights_scene() -> bool {
+    live_enabled() && !matches!(READY.get(), Some(None)) && crate::bvh::hooked()
+}
+
 /// Clears `HEAP_SLOTS.built` and resets every tracked slot's active `Shown` to
 /// `None`, returning all tracked handles and the removed `Shown` values for
 /// retirement outside `HEAP_SLOTS`'s lock.
@@ -557,6 +563,7 @@ fn make_ready() -> Option<Ready> {
     if !current_toggle().want_live {
         STANDBY_FROM_START.store(true, Ordering::Release);
         tracing::info!(
+            fallback = crate::ambient::rt_off_note(),
             "host ray tracing: off at start (settings.ini / KN_RT=0); skipping host BVH pools and dropping ray-query dispatches"
         );
         return None;

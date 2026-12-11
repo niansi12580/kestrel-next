@@ -4796,6 +4796,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.after_ambient_dispatch(list, p, false);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7525,12 +7526,15 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.after_ambient_dispatch(list, p, true);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
 }
+
+mod ambient_pass;
 
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's

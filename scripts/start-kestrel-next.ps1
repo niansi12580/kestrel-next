@@ -22,7 +22,7 @@ param(
     [string]$Resolution = '3840x2160',
     [ValidateSet('windowed', 'borderless', 'fullscreen')]
     [string]$DisplayMode = 'borderless',
-    [string]$Language = 'zh-CN',
+    [string]$Language = 'en',
     [string]$Cores = 'fast',
     [string]$FramePriority = 'highest',
     [string]$PipelineHold = 'drawn',
@@ -60,6 +60,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# English on a fresh install. Pass the initial language as a CLI argument,
+# not an environment lock: a saved F10 choice remains editable and wins.
+if (-not $PSBoundParameters.ContainsKey('Language')) {
+    if ($env:KN_LANGUAGE) { $Language = $env:KN_LANGUAGE }
+    elseif ($env:LARP_LANGUAGE) { $Language = $env:LARP_LANGUAGE }
+}
 
 if ($SeriesS -and $SeriesX) {
     throw 'Cannot specify both -SeriesS and -SeriesX.'
@@ -242,7 +249,7 @@ if ($GpuVendor -eq 'nvidia' -and -not $DryRun) {
     }
 }
 
-# Seed unlocked F10 settings.ini on first launch tailored to NVIDIA/AMD and Series X (RTGI ON) vs Series S (non-RT GI)
+# Seed editable F10 settings for this GPU and console profile on first launch.
 if ($DetectedTitleId) {
     $TitleDataDir = Join-Path $DataDir $DetectedTitleId
     New-Item -ItemType Directory -Path $TitleDataDir -Force | Out-Null
@@ -324,18 +331,13 @@ public static class KnNativeDisplay {
             ) -join "`n"
         }
         [System.IO.File]::WriteAllText($SettingsIni, $seedIni, [System.Text.UTF8Encoding]::new($false))
-    } elseif ($effectiveConsole -eq 'series-x' -and $Rt -eq 'auto') {
-        $existingIni = Get-Content -LiteralPath $SettingsIni -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-        if ($existingIni -match '(?m)^\s*ray_tracing\s*=\s*off\b') {
-            Write-Host '  [Lighting Tip] Series X mode uses hardware RTGI for indirect bounce lighting.' -ForegroundColor Yellow
-            Write-Host '                 If shadowed surfaces look too dark, set Ray Tracing = ON in F10 (and restart once), or pass -SeriesS for non-RT GI.' -ForegroundColor Yellow
-        }
     }
 }
 
-Get-ChildItem Env:KN_*, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
-}
+Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notmatch '^KN_AMBIENT(?:_|$)' } | ForEach-Object {
+        Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+    }
 
 $effectiveControls = if (($Gamepad -or $Vr) -and -not $PSBoundParameters.ContainsKey('Controls')) { 'auto' } else { $Controls }
 $effectivePrompts  = if (($Gamepad -or $Vr) -and -not $PSBoundParameters.ContainsKey('Prompts'))  { 'auto' } else { $Prompts }

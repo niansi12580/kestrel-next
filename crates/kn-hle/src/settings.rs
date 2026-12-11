@@ -601,8 +601,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
-                Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
-                _ => None,
+                Some(v) if v < 0.0 => Some("auto"),
+                Some(v) => LANG_TAGS.get(v as usize).copied(),
+                None => None,
             };
             kn_core::i18n::set_language(tag);
         }
