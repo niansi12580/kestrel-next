@@ -1177,6 +1177,30 @@ impl CameraMotion {
     }
 }
 
+/// While Windows moves or resizes a window, the cursor belongs on its non-client
+/// frame. Clipping it to the client on each WM_MOVE pushes it (and the window)
+/// down again. The input poller must respect the same suspension as the window.
+struct SizeMove(AtomicBool);
+
+impl SizeMove {
+    fn on_message(&self, message: u32, release: impl FnOnce()) {
+        match message {
+            wm::WM_ENTERSIZEMOVE => {
+                self.0.store(true, Ordering::Release);
+                release();
+            }
+            // Let the next poll re-evaluate focus, F6 and any open UI.
+            wm::WM_EXITSIZEMOVE | wm::WM_NCDESTROY => self.0.store(false, Ordering::Release),
+            _ => {}
+        }
+    }
+
+    fn permits(&self, requested: bool) -> bool {
+        requested && !self.0.load(Ordering::Acquire)
+    }
+}
+
+static SIZE_MOVE: SizeMove = SizeMove(AtomicBool::new(false));
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static MOTION: Mutex<CameraMotion> = Mutex::new(CameraMotion {
     pending: VecDeque::new(),
@@ -1280,6 +1304,9 @@ extern "system" fn mnk_window_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    if hwnd as usize == GAME_HWND.load(Ordering::Relaxed) {
+        SIZE_MOVE.on_message(message, || apply_capture(false));
+    }
     let settings_open = crate::settings::is_open();
     if settings_open {
         if mouse_captured() {
@@ -1486,7 +1513,10 @@ pub(crate) fn on_raw_input(lparam: isize) {
 
 /// Keeps the cursor inside the window's client area (1 px in).
 pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
-    if !mouse_captured() || hwnd.is_null() {
+    if !SIZE_MOVE.permits(mouse_captured())
+        || hwnd.is_null()
+        || hwnd as usize != GAME_HWND.load(Ordering::Relaxed)
+    {
         return;
     }
     let mut rect = RECT::default();
@@ -1518,6 +1548,11 @@ pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
             right: br.x,
             bottom: br.y,
         });
+        // A polling thread can already be inside ClientToScreen when
+        // the window receives WM_ENTERSIZEMOVE and releases its clip.
+        if !SIZE_MOVE.permits(mouse_captured()) {
+            wm::ClipCursor(std::ptr::null());
+        }
     }
 }
 
@@ -1539,7 +1574,7 @@ fn notify_window_cursor(hwnd: HWND) {
 
 /// Takes the mouse or lets it go.
 fn apply_capture(capture: bool) {
-    let capture = capture && native_mouse_enabled();
+    let capture = SIZE_MOVE.permits(capture && native_mouse_enabled());
     if CAPTURED.swap(capture, Ordering::SeqCst) == capture {
         return;
     }
@@ -1776,7 +1811,8 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let release_for_ui = settings_open
         || release_for_map
         || (mousehook::is_menu_or_paused() && !game_menu_open && !map_open);
-    let active_capture = USER_WANTS.load(Ordering::Relaxed) && focused() && !release_for_ui;
+    let active_capture =
+        SIZE_MOVE.permits(USER_WANTS.load(Ordering::Relaxed) && focused() && !release_for_ui);
     apply_capture(active_capture);
 
     let now = now_us();
@@ -1931,6 +1967,27 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_move_releases_and_blocks_clipping_until_the_drag_ends() {
+        let gate = SizeMove(AtomicBool::new(false));
+        let mut captured = true;
+        gate.on_message(wm::WM_ENTERSIZEMOVE, || {
+            assert!(!gate.permits(true));
+            captured = false;
+        });
+        assert!(!captured);
+        for message in [wm::WM_MOVE, wm::WM_SIZE, wm::WM_INPUT, wm::WM_MOVE] {
+            gate.on_message(message, || panic!("unexpected release"));
+            assert!(!gate.permits(true), "poll or clip during drag");
+        }
+        gate.on_message(wm::WM_EXITSIZEMOVE, || panic!("unexpected release"));
+        assert!(!gate.permits(false), "F6, focus or UI still owns the cursor");
+        assert!(gate.permits(true));
+        gate.on_message(wm::WM_ENTERSIZEMOVE, || {});
+        gate.on_message(wm::WM_NCDESTROY, || {});
+        assert!(gate.permits(true), "a replacement window can capture again");
+    }
 
     #[test]
     fn bindings_with_a_byte_order_mark_are_read() {
