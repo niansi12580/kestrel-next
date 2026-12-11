@@ -16463,6 +16463,18 @@ impl Host {
         let own = (desc.Width as u32, desc.Height);
         let over_max = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         let active_hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut std::ffi::c_void);
+        // A later subclass can consume WM_CLOSE and destroy the presenter
+        // without forwarding it to either of our procedures. Only a *gone*
+        // HWND counts, never an obscured, minimized or unfocused window.
+        // Check before taking the presenter lock, including on the FG path.
+        if frame.is_multiple_of(32)
+            && !active_hwnd.0.is_null()
+            // SAFETY: a plain lifetime query, including for stale handles.
+            && !unsafe { IsWindow(Some(active_hwnd)) }.as_bool()
+            && presentation_window_message(active_hwnd.0 as usize, WM_CLOSE, 0)
+        {
+            return None;
+        }
         let monitor_cap = if !active_hwnd.0.is_null() {
             monitor_physical_size(active_hwnd)
         } else {
@@ -16874,10 +16886,86 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Only the actual presentation window may end a title on a direct WM_CLOSE.
-/// Child and helper windows keep their own close behavior.
-pub fn is_presentation_window(hwnd: usize) -> bool {
-    hwnd != 0 && SHOWN_IN.load(Ordering::Acquire) == hwnd
+/// Installed by the HLE module before the title starts. The callback starts
+/// suspension asynchronously, leaving the window thread free to pump messages.
+static ON_PRESENTATION_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_presentation_close(close: fn()) {
+    let _ = ON_PRESENTATION_CLOSE.set(close);
+}
+
+fn dispatch_close(
+    hwnd: usize,
+    shown: usize,
+    fallback: bool,
+    message: u32,
+    wparam: usize,
+    close: Option<fn()>,
+) -> bool {
+    // The GPU creates its own window solely to present. Its message pump
+    // may receive a close before the swap chain publishes SHOWN_IN.
+    let requested = message == WM_CLOSE
+        || (message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_CLOSE as usize);
+    if hwnd == 0 || !(hwnd == shown || (fallback && shown == 0 && requested)) {
+        return false;
+    }
+    if !requested && message != WM_NCDESTROY {
+        return false;
+    }
+    let Some(close) = close else { return false };
+    close();
+    // Never swallow destruction: the original proc still owns its cleanup.
+    requested
+}
+
+/// Both the title's window procedure and the GPU fallback use this route.
+/// Only intercept requests handled by the registered lifecycle callback.
+pub fn presentation_window_message(hwnd: usize, message: u32, wparam: usize) -> bool {
+    route_close(hwnd, message, wparam, false)
+}
+
+fn route_close(hwnd: usize, message: u32, wparam: usize, fallback: bool) -> bool {
+    if !matches!(message, WM_CLOSE | WM_SYSCOMMAND | WM_NCDESTROY) {
+        return false;
+    }
+    dispatch_close(
+        hwnd, SHOWN_IN.load(Ordering::Acquire), fallback, message, wparam,
+        ON_PRESENTATION_CLOSE.get().copied(),
+    )
+}
+
+#[cfg(test)]
+mod presentation_close_tests {
+    use super::*;
+
+    #[test]
+    fn close_suspends_the_presenter_but_not_helper_windows() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        fn close() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let send = |hwnd, shown, fallback, msg, wp| dispatch_close(hwnd, shown, fallback, msg, wp, Some(close));
+        for fallback in [false, true] {
+            assert!(send(42, 42, fallback, WM_CLOSE, 0));
+            assert!(send(42, 42, fallback, WM_SYSCOMMAND, SC_CLOSE as usize | 2));
+            assert!(!send(77, 42, fallback, WM_CLOSE, 0));
+            assert!(!send(77, 42, fallback, WM_SYSCOMMAND, SC_CLOSE as usize));
+            assert!(!send(77, 42, fallback, WM_NCDESTROY, 0));
+            assert!(!send(42, 42, fallback, WM_SYSCOMMAND, SC_MOVE as usize));
+            assert!(!send(42, 42, fallback, WM_KILLFOCUS, 0));
+            assert!(!send(42, 42, fallback, WM_SIZE, SIZE_MINIMIZED as usize));
+            assert!(!send(42, 42, fallback, WM_SHOWWINDOW, 0));
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 4);
+        assert!(!send(0, 0, true, WM_CLOSE, 0));
+        assert!(!send(42, 0, false, WM_CLOSE, 0));
+        assert!(!send(42, 0, true, WM_NCDESTROY, 0)); // Creation failed before first use.
+        assert!(send(42, 0, true, WM_CLOSE, 0));
+        assert!(!dispatch_close(42, 42, true, WM_CLOSE, 0, None));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 5);
+        assert!(!send(42, 42, false, WM_NCDESTROY, 0));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 6);
+    }
 }
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
@@ -17633,6 +17721,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if route_close(hwnd.0 as usize, message, wparam.0, true) {
+        return LRESULT(0);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }

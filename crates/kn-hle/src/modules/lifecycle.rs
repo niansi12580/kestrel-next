@@ -231,18 +231,8 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     None
 }
 
-fn close_requested(message: u32, wparam: WPARAM, presenting: bool) -> bool {
-    (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
-        || (message == wm::WM_CLOSE && presenting)
-}
-
-#[test]
-fn close_suspends_the_presenter_but_not_helper_windows() {
-    assert!(close_requested(wm::WM_CLOSE, 0, true));
-    assert!(!close_requested(wm::WM_CLOSE, 0, false));
-    assert!(close_requested(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 2, true));
-    assert!(!close_requested(wm::WM_SYSCOMMAND, wm::SC_MOVE as usize, true));
-    assert!(!close_requested(wm::WM_DESTROY, 0, true));
+fn presentation_closed() {
+    end_title("window closed", Box::new(|| {}));
 }
 
 extern "system" fn window_proc(
@@ -251,10 +241,7 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A direct close request used to destroy the window while the title
-    // kept rendering. Use the same suspend/cache flush as Alt+F4.
-    if close_requested(message, wparam, message == wm::WM_CLOSE && kn_gpu::is_presentation_window(hwnd as usize)) {
-        end_title("window closed", Box::new(|| {}));
+    if kn_gpu::presentation_window_message(hwnd as usize, message, wparam) {
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -395,6 +382,9 @@ fn end() {
 }
 
 pub(crate) fn module() -> HleModule {
+    // Registry initialization precedes guest execution, even when the
+    // title never creates a window and the GPU owns the message pump.
+    kn_gpu::on_presentation_close(presentation_closed);
     HleModule {
         name: "lifecycle",
         dlls: &[
