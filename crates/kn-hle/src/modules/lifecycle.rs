@@ -231,15 +231,29 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     None
 }
 
+fn close_requested(message: u32, wparam: WPARAM, presenting: bool) -> bool {
+    (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || (message == wm::WM_CLOSE && presenting)
+}
+
+#[test]
+fn close_suspends_the_presenter_but_not_helper_windows() {
+    assert!(close_requested(wm::WM_CLOSE, 0, true));
+    assert!(!close_requested(wm::WM_CLOSE, 0, false));
+    assert!(close_requested(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 2, true));
+    assert!(!close_requested(wm::WM_SYSCOMMAND, wm::SC_MOVE as usize, true));
+    assert!(!close_requested(wm::WM_DESTROY, 0, true));
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A direct close request used to destroy the window while the title
+    // kept rendering. Use the same suspend/cache flush as Alt+F4.
+    if close_requested(message, wparam, message == wm::WM_CLOSE && kn_gpu::is_presentation_window(hwnd as usize)) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }

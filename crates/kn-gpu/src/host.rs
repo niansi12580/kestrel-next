@@ -571,6 +571,19 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
+/// The bytes of [`Host::zeros`].
+pub(crate) const ZEROS_LEN: u64 = 1 << 16;
+
+/// The copies from [`Host::zeros`] that fill `tail` bytes from offset `len`
+/// of a buffer with zeros: where in the buffer, and how many bytes, each
+/// [`ZEROS_LEN`] at most. None for no tail.
+pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
+        let done = i * ZEROS_LEN;
+        (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
@@ -817,6 +830,29 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    /// A tail's zeros come in pieces of the zeros' size at most, end to
+    /// end from the upload's end, all of the tail and nothing past it.
+    #[test]
+    fn zero_pieces_cover_the_tail_and_nothing_else() {
+        assert_eq!(zero_pieces(1024, 0).count(), 0);
+        assert_eq!(zero_pieces(1024, 64_512).collect::<Vec<_>>(), [(1024, 64_512)]);
+        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
+        assert_eq!(
+            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
+            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
+
+    #[test]
+    fn placed_copy_zero_tail_survives_full_and_partial_object_rewrites() {
+        let mut batch = vec![(1, 0, 1024)];
+        batch.extend(zero_pieces(1024, ZEROS_LEN - 1024).map(|(at, len)| (1, at, len)));
+        // A later whole-object upload may subsume the initial data, never
+        // the padding. Subsequent dirty spans must stay after that upload.
+        batch.extend([(1, 0, 1024), (1, 256, 256), (1, 768, 256)]);
+        assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), [vec![1, 2], vec![3, 4]]);
+    }
 
     fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
         if copies.is_empty() {
@@ -7621,6 +7657,27 @@ impl Host {
         }
     }
 
+    /// Both submission modes must append the same zero-fill to the initial
+    /// upload. Borrow the COM objects: up's shadows and staging buffers retire
+    /// only after the submission, and the zero source lives for the run.
+    fn append_owned_copies<'a>(&self, up: &'a [crate::shadow::OwnedSend], copies: &mut Vec<CopyRef<'a>>) {
+        for send in up {
+            let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+            let to = &send.copy.buffer;
+            send.spans.for_each(|at, offset, len| {
+                copies.push(CopyRef { class, to, from: &send.upload, offset, at, len });
+            });
+            if send.tail != 0 {
+                // Only placed copies get a tail, and placement required this
+                // very OnceLock to have succeeded before publication.
+                let zeros = self.zeros().expect("placed copies require a zero source");
+                for (at, len) in zero_pieces(send.copy.span().1, send.tail) {
+                    copies.push(CopyRef { class, to, from: zeros, offset: 0, at, len });
+                }
+            }
+        }
+    }
+
     /// Unified path (`KN_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
@@ -7643,7 +7700,7 @@ impl Host {
         } else {
             None
         };
-        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        let up_copies: usize = up.iter().map(crate::shadow::OwnedSend::copy_count).sum();
         let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
@@ -7661,19 +7718,7 @@ impl Host {
                     len: c.len,
                 });
             }
-            for send in &up {
-                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                send.spans.for_each(|at, offset, len| {
-                    copies.push(CopyRef {
-                        class,
-                        to: &send.copy.buffer,
-                        from: &send.upload,
-                        offset,
-                        at,
-                        len,
-                    });
-                });
-            }
+            self.append_owned_copies(&up, &mut copies);
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
                     copies.push(CopyRef {
@@ -7730,22 +7775,11 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies);
-            for send in &up {
-                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                send.spans.for_each(|at, offset, len| {
-                    copies.push(CopyUp {
-                        class,
-                        to: send.copy.buffer.clone(),
-                        from: send.upload.clone(),
-                        offset,
-                        at,
-                        len,
-                    });
-                });
-            }
-            self.copy_send(number, &copies);
+            let up_copies: usize = up.iter().map(crate::shadow::OwnedSend::copy_count).sum();
+            let mut copies = Vec::with_capacity(up_copies);
+            self.append_owned_copies(&up, &mut copies);
+            self.copy_send_refs(number, &copies);
+            drop(copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -14520,7 +14554,7 @@ pub fn ask_output_resolution(res: Option<(u32, u32)>) {
     ASKED_OUTPUT_RES.store(packed, Ordering::Relaxed);
 }
 
-fn asked_output_resolution() -> Option<(u32, u32)> {
+pub(crate) fn asked_output_resolution() -> Option<(u32, u32)> {
     let packed = ASKED_OUTPUT_RES.load(Ordering::Relaxed);
     if packed == 0 {
         None
@@ -16840,6 +16874,12 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Only the actual presentation window may end a title on a direct WM_CLOSE.
+/// Child and helper windows keep their own close behavior.
+pub fn is_presentation_window(hwnd: usize) -> bool {
+    hwnd != 0 && SHOWN_IN.load(Ordering::Acquire) == hwnd
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -17284,6 +17324,32 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
+    /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
+    /// buffer as the system made it, which nothing writes. Made at the
+    /// first call. A temporary allocation failure must not disable pooling
+    /// for the rest of the run. Only the initializing thread retries.
+    pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
+        static ZEROS: OnceLock<ID3D12Resource> = OnceLock::new();
+        static RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        if let Some(zeros) = ZEROS.get() {
+            return Some(zeros);
+        }
+        let mut after = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(zeros) = ZEROS.get() {
+            return Some(zeros);
+        }
+        if after.is_some_and(|deadline| std::time::Instant::now() < deadline) {
+            return None;
+        }
+        let Some(zeros) = self.uav_buffer(Pool::Copies, ZEROS_LEN) else {
+            *after = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            return None;
+        };
+        name(&zeros, || "zeros for copies' tails".to_owned());
+        Some(ZEROS.get_or_init(|| zeros))
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
