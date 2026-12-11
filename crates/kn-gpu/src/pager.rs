@@ -164,7 +164,7 @@ static SETTINGS_STREAM_BUDGET: AtomicU64 = AtomicU64::new(STREAM_BUDGET_AUTO);
 static ACTIVE_STREAM_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the requested stream pool budget from `settings.ini` / `KN_STREAM_BUDGET`:
-/// `None` or `Some(0)` = auto (1600 MB on 8 GB GPUs, 1280 MB on 6 GB GPUs, full on >= 10 GB GPUs),
+/// `None` or `Some(0)` = auto from DXGI budget, output size and ray tracing;
 /// `Some(STREAM_BUDGET_UNLIMITED)` = keep title's full console budget, else explicit bytes.
 pub fn ask_stream_budget(bytes: Option<u64>) {
     SETTINGS_STREAM_BUDGET.store(bytes.unwrap_or(STREAM_BUDGET_AUTO), Relaxed);
@@ -180,20 +180,64 @@ pub fn stream_budget_status() -> String {
     }
 }
 
-/// Computes the automatic stream-pool cap for discrete GPUs with limited VRAM:
-/// - `< 6.84 GiB` (6 GB GPUs): `1536 MB`
-/// - `6.84 .. 9.28 GiB` (8 GB GPUs): `1984 MB` (heavy-mission safe ceiling; paired with Dynamic VRAM Watermark Texture Governor at 82%/92%)
-/// - `>= 9.28 GiB` (10 GB / 12 GB / 16 GB / 24 GB GPUs): `None` (title default untouched)
-pub(crate) const fn auto_stream_budget_bytes(dedicated_vram_bytes: u64) -> Option<u64> {
-    if dedicated_vram_bytes == 0 {
-        None
-    } else if dedicated_vram_bytes < (7_000 << 20) {
-        Some(1536 << 20)
-    } else if dedicated_vram_bytes < (9_500 << 20) {
-        Some(1984 << 20)
+/// Estimate only at pager initialization, before the title allocates from
+/// its ten categories. Never shrink an active pool behind live allocations.
+/// Model adapted from MiniXS v2.1.2 (pager); keep Kestrel's mission-tested
+/// 6/8 GiB floors and let the existing live cache governor absorb changes.
+fn auto_stream_budget_bytes(
+    dedicated: u64,
+    dxgi: u64,
+    output: (u32, u32),
+    rt: bool,
+) -> Option<u64> {
+    const MIB: u128 = 1 << 20;
+    let usable = match (dedicated, dxgi) {
+        (0, 0) => return None,
+        (0, live) => u128::from(live),
+        (physical, 0) => u128::from(physical) * 85 / 100,
+        (physical, live) => u128::from(live.min(physical)),
+    };
+    // Do not let a temporarily reduced process budget make an 8 GB
+    // adapter take the smaller 6 GB pool in the middle of a mission.
+    let small = if dedicated > 0 { dedicated < 7_000 << 20 } else { usable < 6_200 * MIB };
+    let floor = if small { 1536 * MIB } else { 1984 * MIB };
+    let pixels = u128::from(output.0) * u128::from(output.1);
+    let fixed = (2200 + 512 + if rt { 450 } else { 0 }) * MIB + pixels * 135 * MIB / 1_000_000;
+    let bytes = (usable.saturating_sub(fixed) * 72 / 100).max(floor);
+    Some((bytes as u64) & !(PAGE as u64 - 1))
+}
+
+fn pool_cap(cli: u64, setting: u64, auto: impl FnOnce() -> Option<u64>) -> Option<(u64, &'static str)> {
+    if cli != 0 {
+        Some((cli, "--stream-budget"))
     } else {
-        None
+        match setting {
+            STREAM_BUDGET_UNLIMITED => None,
+            STREAM_BUDGET_AUTO => auto().map(|bytes| (bytes, "auto DXGI")),
+            bytes => Some((bytes, "settings stream_budget")),
+        }
     }
+}
+
+fn startup_cap() -> Option<u64> {
+    let host = crate::host::host()?;
+    let dedicated = host.dedicated_vram_bytes().unwrap_or(0);
+    let dxgi = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let (w, h) = crate::host::asked_output_resolution().unwrap_or_else(|| match crate::console::current() {
+        crate::console::Console::SeriesX => (3840, 2160),
+        crate::console::Console::SeriesS => (1920, 1080),
+    });
+    let rt = crate::rt::live_enabled();
+    let cap = auto_stream_budget_bytes(dedicated, dxgi, (w, h), rt);
+    tracing::info!(
+        dedicated_mib = dedicated >> 20,
+        budget_mib = dxgi >> 20,
+        output = format_args!("{w}x{h}"),
+        rt,
+        cap_mib = cap.map(|n| n >> 20),
+        "streamed memory: automatic startup pool estimate"
+    );
+    cap
 }
 
 /// The front end replaced the pager's entry points; `title` is where the
@@ -214,27 +258,18 @@ fn lower_budget() {
 
     let cli_asked = ASKED.load(Relaxed);
     let settings_asked = SETTINGS_STREAM_BUDGET.load(Relaxed);
-    let (raw_asked, source) = if cli_asked != 0 {
-        (cli_asked, "--stream-budget")
-    } else if settings_asked == STREAM_BUDGET_UNLIMITED {
+    let Some((raw_asked, source)) = pool_cap(cli_asked, settings_asked, startup_cap) else {
         return;
-    } else if settings_asked != STREAM_BUDGET_AUTO {
-        (settings_asked, "settings stream_budget")
-    } else {
-        let vram = crate::host::host()
-            .and_then(|h| h.dedicated_vram_bytes())
-            .unwrap_or(0);
-        match auto_stream_budget_bytes(vram) {
-            Some(auto_bytes) => (auto_bytes, "auto 8GB VRAM guard"),
-            None => return,
-        }
     };
-
     let asked = raw_asked & !0xFFFF;
     if asked == 0 {
         return;
     }
     if own == 0 || asked >= own {
+        if cli_asked == 0 && settings_asked == STREAM_BUDGET_AUTO {
+            tracing::info!(title_mib = own >> 20, "streamed memory: full title budget fits; keeping it");
+            return;
+        }
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
@@ -1087,15 +1122,41 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod auto_budget_tests {
-    use super::auto_stream_budget_bytes;
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    const HD: (u32, u32) = (1920, 1080);
+    const UHD: (u32, u32) = (3840, 2160);
 
     #[test]
-    fn auto_stream_budget_targets_6gb_and_8gb_cards_and_leaves_10gb_plus_untouched() {
-        assert_eq!(auto_stream_budget_bytes(0), None);
-        assert_eq!(auto_stream_budget_bytes(6_000 << 20), Some(1536 << 20)); // 6 GB GPU
-        assert_eq!(auto_stream_budget_bytes(8_000 << 20), Some(1984 << 20)); // 8 GB GPU
-        assert_eq!(auto_stream_budget_bytes(10_000 << 20), None); // 10 GB GPU
-        assert_eq!(auto_stream_budget_bytes(12_000 << 20), None); // 12 GB GPU
-        assert_eq!(auto_stream_budget_bytes(24_000 << 20), None); // 24 GB GPU
+    fn explicit_caps_and_full_never_consult_the_adapter() {
+        assert_eq!(pool_cap(1024, STREAM_BUDGET_UNLIMITED, || panic!()), Some((1024, "--stream-budget")));
+        assert_eq!(pool_cap(0, STREAM_BUDGET_UNLIMITED, || panic!()), None);
+        assert_eq!(pool_cap(0, 2048, || panic!()), Some((2048, "settings stream_budget")));
+        assert_eq!(pool_cap(0, 0, || None), None);
+        assert_eq!(pool_cap(0, 0, || Some(10)), Some((10, "auto DXGI")));
+    }
+
+    #[test]
+    fn auto_preserves_mission_floors_and_handles_missing_dxgi() {
+        let cap = auto_stream_budget_bytes;
+        assert_eq!(cap(0, 0, HD, false), None);
+        assert_eq!(cap(6000 * MIB, 5100 * MIB, UHD, true), Some(1536 * MIB));
+        assert_eq!(cap(8000 * MIB, 5900 * MIB, UHD, true), Some(1984 * MIB));
+        assert_eq!(cap(0, 6800 * MIB, UHD, true), Some(1984 * MIB));
+        assert_eq!(cap(12000 * MIB, 0, UHD, true), cap(12000 * MIB, 10200 * MIB, UHD, true));
+        assert_eq!(cap(12000 * MIB, u64::MAX, HD, false), cap(12000 * MIB, 12000 * MIB, HD, false));
+    }
+
+    #[test]
+    fn startup_pool_uses_output_rt_and_live_budget_with_page_alignment() {
+        let cap = |budget, res, rt| auto_stream_budget_bytes(24576 * MIB, budget * MIB, res, rt).unwrap();
+        assert!(cap(10591, HD, true) > cap(10591, UHD, true));
+        assert!(cap(10591, UHD, false) > cap(10591, UHD, true));
+        assert!(cap(10591, UHD, true) < cap(13553, UHD, true));
+        assert!(cap(22000, UHD, true) > 6236 * MIB);
+        for budget in [5100, 6900, 9300, 10591, 13553, 22000] {
+            assert_eq!(cap(budget, UHD, true) % PAGE as u64, 0);
+        }
     }
 }

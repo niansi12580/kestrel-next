@@ -114,10 +114,26 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// Give tight (<6200 MiB) budgets room for required streaming. On
+    /// larger adapters keep the original pre-eviction safety margin.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let margin = if self.budget < 6200 << 20 {
+            (self.budget / 32).max(160 << 20)
+        } else {
+            (self.budget / 16).max(MARGIN_LEAST)
+        };
+        self.budget.saturating_sub(margin)
+    }
+
+    /// Bound only *unused* mip textures by live room. Reclaim these before
+    /// reducing the quality of textures in use. The system's usage already
+    /// includes kept bytes, so adding them back avoids double charging.
+    pub(crate) fn kept_limit(&self, kept: u64, cap: u64) -> u64 {
+        if self.budget == 0 {
+            return cap;
+        }
+        let active = self.used.saturating_sub(kept);
+        cap.min(self.target().saturating_sub(active))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -585,6 +601,24 @@ mod tests {
             (lvl16, st16) = advance_auto_texture_drop(lvl16, st16, used_12_3gb, budget_16gb);
         }
         assert_eq!((lvl16, st16), (0, 0));
+    }
+
+    #[test]
+    fn cached_mips_yield_to_live_usage_but_never_exceed_the_requested_cap() {
+        let mib = 1 << 20;
+        let mut f = Figures { system: 13553 * mib, budget: 13553 * mib, used: 11000 * mib };
+        assert_eq!(f.kept_limit(900 * mib, 512 * mib), 512 * mib);
+        let target = f.target();
+        f.used = target + 300 * mib;
+        assert_eq!(f.kept_limit(900 * mib, 1536 * mib), 600 * mib);
+        f.used = target + 1200 * mib;
+        assert_eq!(f.kept_limit(900 * mib, 1536 * mib), 0);
+        f.budget = 5100 * mib;
+        assert_eq!(f.target(), 4940 * mib);
+        f.budget = 7200 * mib;
+        assert_eq!(f.target(), 6750 * mib);
+        f.budget = 0;
+        assert_eq!(f.kept_limit(900 * mib, 512 * mib), 512 * mib);
     }
 
     #[test]

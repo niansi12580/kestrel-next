@@ -131,8 +131,8 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 ## FAQ
 
-- **Why does the first launch show a pipeline compilation bar?**
-  - On the very first launch, console shaders are compiled once into a local GPU cache. After that, **every launch boots into the game in ~7–14 seconds**, and caches carry over across updates.
+- **Does every launch compile pipelines again?**
+  - No. The startup panel counts **From cache** and **Compiled** separately. Hardware, driver or shader changes can require new work. Keep your `cache/` folder when updating.
 - **Where are my saves and settings stored?**
   - Everything lives cleanly inside the portable `data/` (saves & `settings.ini`), `cache/`, and `logs/` folders next to the launcher. Your game folder is strictly read-only.
 - **How do I get the highest FPS in dense city areas or on an 8 GB GPU?**

@@ -62,7 +62,7 @@ pub enum Target {
     /// for (`kn_gpu::cardmem` `ask_texture_drop_mode`): -1 auto VRAM guard, 0 to 2.
     TextureDetail,
     /// Title streaming pool budget cap (`kn_gpu::pager::ask_stream_budget`):
-    /// 0 auto (1600 MB on 8 GB GPUs, 1280 MB on 6 GB GPUs, full on >= 10 GB GPUs),
+    /// 0 auto (DXGI, output size and ray tracing),
     /// -1 full console budget, or explicit MB (1280..=2048).
     StreamBudget,
     /// Dynamic distant-LOD CPU frame-rate governor (`kn_recomp::lod`): 0 off,
@@ -136,7 +136,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("auto (dynamic VRAM watermark governor)"),
-            Target::StreamBudget => Some("auto (1600 MB on 8 GB GPUs, full on >= 10 GB GPUs)"),
+            Target::StreamBudget => Some("auto (GPU budget, output resolution and ray tracing)"),
             Target::AdaptiveLod | Target::AdaptiveLodDistance => Some("off"),
             Target::WaveMode => Some("auto (Wave32 on NVIDIA / RDNA 3-4, Wave64 on RDNA 2)"),
             Target::Language => Some("English"),
@@ -682,7 +682,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "stream_budget",
         page: Page::Picture,
         label: "Stream pool budget",
-        about: "Cap on the title's streaming pool and 10 category budgets: auto caps 8 GB GPUs at 1984 MB and 6 GB GPUs at 1536 MB (leaving >= 10 GB GPUs at full console budget) so heavy story missions never starve while 8 GB cards evict old assets cleanly instead of overflowing VRAM. Takes effect at next start.",
+        about: "Auto sizes the streaming pool using the GPU memory budget, output resolution and ray tracing. Full keeps the game's own size. Changes take effect at the next start.",
         target: Target::StreamBudget,
         choices: &[
             c("auto", 0.0),
