@@ -1605,6 +1605,8 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+mod nvidia_budget;
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1619,6 +1621,7 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    pressure: nvidia_budget::Pressure,
 }
 
 static KEPT_BYTES_ATOMIC: AtomicU64 = AtomicU64::new(0);
@@ -1753,7 +1756,7 @@ impl Store {
         // more than that kept, whatever the heaps' free space says (it counts
         // every pool's holes, which a texture of another size does not fit:
         // #889, and prevents hoarding 15-25+ GB of stale mips on big GPUs).
-        let cap = kept_cap().unwrap_or_else(|| default_kept_cap_for_budget(f.budget));
+        let cap = self.pressure.cap(f, kept_cap());
         // Deferred releases still count against DXGI usage for a few
         // frames. Credit them once so the same spike cannot drain the LRU
         // over and over while the GPU finishes a submission.

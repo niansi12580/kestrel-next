@@ -443,7 +443,8 @@ mod sampler {
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // The AMD proxy counts its generated callbacks directly.
+                    // AMD reports generated callbacks, Streamline reports
+                    // the actual number shown since the previous query.
                     // Do not multiply base frames when generation steps aside.
                     Some(match &xess {
                         Some((_, shown_each)) => rate * f64::from(*shown_each),
@@ -611,7 +612,8 @@ mod sampler {
             } else {
                 match running_gen {
                     Some(crate::dlssfg::Generator::Dlss) if each > 0 => {
-                        Some((format!("DLSS · {}x", each + 1), Tone::Now))
+                        let route = if crate::streamline::active() { "DLSS-G (SL)" } else { "DLSS" };
+                        Some((format!("{route} · {}x", each + 1), Tone::Now))
                     }
                     Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                         Some((format!("{} · {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Now))

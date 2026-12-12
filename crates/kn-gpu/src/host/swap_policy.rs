@@ -78,12 +78,15 @@ impl Policy {
         let xess = crate::xefg::on();
         let fsr_proxy = crate::fsrfg::proxy_asked();
         let vr = crate::vr::enabled() || crate::vr::active();
-        let buffers = mode.count(fg || xess || fsr_proxy, vr);
+        // Keep the known-good count for a potentially late F10 toggle.
+        // A user's explicit fixed buffer count is always respected.
+        let streamline = crate::streamline::ready();
+        let buffers = mode.count(fg || xess || fsr_proxy || streamline, vr);
         let no_tearing = NoTearing::parse(kn_core::env_var("KN_NO_TEARING").ok().as_deref());
         let oversized = desktop.is_some_and(|size| exceeds(output, size));
         let created_with_tearing = no_tearing.allow(supported, oversized);
         tracing::info!(
-            buffer_policy = ?mode, buffers, fg, xess, fsr_proxy, vr,
+            buffer_policy = ?mode, buffers, fg, xess, fsr_proxy, vr, streamline,
             no_tearing = ?no_tearing, supported, ?output, ?desktop, oversized, tearing = created_with_tearing,
             "swap chain: presentation policy at creation"
         );
