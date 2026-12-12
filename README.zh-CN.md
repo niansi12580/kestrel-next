@@ -126,6 +126,11 @@
   - **A**：按 `F10` 切到 **`[引擎画质]`** 标签页，把一键预设改为 **`高帧优先 (FPS Boost)`**，或者在 **`[核心设置]`** 里适当调低 `人群密度` / `车流密度`（例如 `65%`）并开启 `FSR 3.1` + `2x 帧生成`，帧率会立刻大幅提升。
 - **Q：市中心动态 CPU 稳帧 LOD 已到第 6 档，原生帧率还是不够怎么办？**
   - 在 `F10 → 核心设置` 选好目标原生帧率，再开启 **动态 LOD 视距**（`[picture]` 下的 `adaptive_lod_distance = on`）。这项默认关闭。杂物和草丛已到第 6 档且帧率持续不足时，物体视距才会降到当前绘制距离的 80%、60%（最低缩放值 0.15），帧率回稳后恢复。树木可能突然出现；手动设置的 `lod_scale` 优先。
+- **Q：0.20 怎么确认走的是 N 卡还是 A 卡方案？**
+  - 正常双击启动即可。新安装的「超分」和「帧生成器」默认自动选择，帧生成默认关闭。程序按**实际渲染的 D3D12 显卡**判断，不看显示器接在哪张卡上。已有 F10 设置会保留。若 RTX 笔记本之前手动选了 FSR，想使用自动选择，请把两项改回「默认」，选择 2× 帧生成后重启。
+  - **N 卡**：原生 Windows 上，符合条件时由 **NVIDIA Streamline 2.14.16 + NVIDIA Reflex** 调度 DLSS 帧生成。F9 显示 `DLSS-G (SL)`，倍率表示硬件支持范围内的设定值，输出帧率按 SDK 反馈计数。需要支持的显卡、驱动以及 Windows 硬件加速 GPU 计划（HAGS）。DLSS-G 工作时会临时启用 Reflex，已选 Boost 则保留。
+  - 在解压目录的 PowerShell 运行 `.\bin\kestrel-next.exe nvidia-check`，不用进游戏就能核对运行库、显卡和驱动支持情况。缺文件、校验失败、硬件不支持或无法创建代理时保留内置路径。要对比旧方案，运行 `.\start-kestrel-next.ps1 -NvidiaFG ngx`。`-NvidiaFG streamline` 只重试检测，不跳过硬件检查。手动指定 FSR、XeSS 帧生成、VR 和 Wine 沿用各自路径。
+  - **小显存**：原生 Windows 下，N 卡显存预算不超过 9 GiB 且空间吃紧时，自动少留一部分**闲置**纹理缓存，不改分辨率和光追。添加 `-NvidiaCache legacy` 可对比原缓存策略。去掉启动参数即恢复自动选择。
 - **Q：RX 7000 开 FSR 2× 后帧数高了，画面却忽快忽慢怎么办？**
   - 原生 Windows 下，受支持的 RDNA 3 显卡使用 FSR 超分和 FSR 帧生成、默认三缓冲和标准 SDR 格式时，检测到已验证的帧生成 3.1.6 和交换链 3.1.7 后，自动交给 AMD 安排显示节奏。仍可在 F10 开关帧生成，已开启的 Anti-Lag 2 会保持工作。不会自动替你打开帧生成。
   - 需要对比旧路径，退出后运行 `.\start-kestrel-next.ps1 -FsrFgProxy 0`。正常启动恢复自动选择。可加 `-Fsr2x` 仅为本次启动指定 FSR 2×。F9 的生成帧来自回调计数，不是显示器实测刷新次数。
@@ -141,3 +146,5 @@
 本项目基于 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 协议开源，详见 [LICENSE](LICENSE)。
 
 致谢开源社区的 clean-room 研究与 GPLv3 基础贡献（包括 `larp`、`larp-amd`、`Darner` 及 `larp-vr`）。
+
+N 卡路径参考了 [VODKA v0.7.0](https://github.com/skuza-oss/vodka/tree/ad61e45734ef790fe2de3f16e425eb566e48fc2d)。改动、署名、NVIDIA® DLSS、NGX 和 NVIDIA Reflex 运行库的独立许可见[第三方声明](THIRD-PARTY-NOTICES.md)。

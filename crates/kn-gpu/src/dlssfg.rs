@@ -10,7 +10,8 @@
 //! with either of the layer's upscalers: both answer the title's upscaler
 //! dispatch, which gives frame generation its inputs.
 //!
-//! DLSS's feature is NGX's frame generation, made and evaluated through the
+//! On supported NVIDIA systems Streamline handles DLSS-G and presentation
+//! (see nvidia). Otherwise DLSS's feature is NGX's, evaluated through the
 //! same core the upscaler uses ([`crate::dlss`]); nothing of NVIDIA's is
 //! linked. FSR's context is made and driven through AMD's runtime
 //! ([`crate::ffx`]). Both write into the same pictures of ours, and need
@@ -197,7 +198,16 @@ fn no_upscaler(runtime: Option<&str>) -> String {
 
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    GAVE_UP[generator.index()].get().is_none() && limit(generator).is_some()
+}
+
+/// Preserve the native NGX probe even when Streamline is ready. If the
+/// DXGI upgrade fails, switching the phase restores that exact capability.
+fn limit(generator: Generator) -> Option<u32> {
+    if generator == Generator::Dlss && let Some(n) = nvidia::limit() {
+        return Some(n);
+    }
+    OFFERED[generator.index()].get()?.as_ref().ok().copied()
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -205,6 +215,9 @@ fn can(generator: Generator) -> bool {
 fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
+    }
+    if let Some(n) = limit(generator) {
+        return Ok(n);
     }
     OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))
 }
@@ -293,6 +306,9 @@ pub fn status() -> String {
             Generator::Fsr => kn_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
         }
     };
+    if generator == Generator::Dlss && crate::streamline::active() {
+        said.push_str(" · NVIDIA Streamline");
+    }
     if asked > most {
         said.push(' ');
         said.push_str(&kn_core::i18n::format("status.fg_most", &[&(most + 1)]));
@@ -328,16 +344,33 @@ pub(crate) fn asked_count() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
-        _ => (generator, 0),
-    }
+    let most = if GAVE_UP[generator.index()].get().is_none() {
+        limit(generator).unwrap_or(0)
+    } else {
+        0
+    };
+    (generator, asked().min(most))
+}
+
+/// A user's explicit generator preference, even before the feature
+/// probes run. Do not take the NVIDIA factory for a requested FSR run.
+pub(crate) fn fsr_selected() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 2
+}
+
+pub(crate) fn streamline_candidate() -> bool {
+    crate::streamline::ready() && !crate::vr::active() && !crate::xefg::on()
+        && !crate::fsrfg::proxy_asked() && !fsr_selected()
+        && crate::dlss::on() && can(Generator::Dlss)
+}
+
+pub(crate) fn wants_dlss() -> bool {
+    matches!(wanted(), (Generator::Dlss, 1..))
 }
 
 /// The frames generated to each of the title's as of its last present (0:
-/// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// off), and the generator (its index and one; 0: off); changed at the
+/// present boundary, either by the internal pacer or by the SL presenter.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
@@ -396,6 +429,13 @@ pub fn prepare() -> Vec<String> {
             })
             .clone();
         let name = generator.name();
+        let found = if generator == Generator::Dlss && crate::streamline::ready() && CAMERA_SOURCE.get().is_some() {
+            let most = nvidia::prepare();
+            lines.push(format!("NVIDIA Streamline 2.14.16: supported, awaiting swap chain; native NGX alternative: {found:?}"));
+            Ok(most)
+        } else {
+            found
+        };
         lines.push(match found {
             Ok(most) => format!(
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
@@ -518,10 +558,11 @@ struct Inputs {
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+static SL_COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
@@ -595,9 +636,22 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    let key = [depth_key, vectors_key];
+    let mut ring = nvidia::owns_frame().then(|| held(&SL_COPIES));
+    let mut slot = ring.is_none().then(|| held(&COPIES));
+    if let Some(copies) = slot.as_deref().and_then(Option::as_ref).filter(|c| c.made_for == key) {
         return Some(copies.clone());
+    }
+    if let Some(pool) = ring.as_mut() {
+        // A registered list can be recorded well before it is submitted.
+        // Only overwrite input copies no other list or present retains.
+        if let Some(free) = pool.iter().find(|v| v.made_for == key && Arc::strong_count(v) == 1) {
+            return Some(free.clone());
+        }
+        pool.retain(|v| v.made_for == key || Arc::strong_count(v) != 1);
+        if pool.len() >= nvidia::COPY_SLOTS {
+            return None;
+        }
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -617,7 +671,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if let Some(slot) = slot.as_mut() {
+        **slot = Some(made.clone());
+    } else if let Some(pool) = ring.as_mut() {
+        pool.push(made.clone());
+    }
     Some(made)
 }
 
@@ -631,9 +689,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     let _zone = kn_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+        if nvidia::owns_frame() { pending_input(title_list, None); }
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors) else {
+        if nvidia::owns_frame() { pending_input(title_list, None); }
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -669,6 +731,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    pending_input(title_list, Some(inputs));
+}
+
+// A failed capture has an explicit empty entry: never present stale depth.
+fn pending_input(title_list: This, inputs: Option<Inputs>) {
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
@@ -696,8 +763,10 @@ pub(crate) fn submitted(lists: &[This]) {
             let (_, mut inputs) = pending.remove(i);
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            if let Some(input) = inputs.as_mut() {
+                input.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            }
+            *submitted = inputs;
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -986,6 +1055,7 @@ impl Drop for NgxFeature {
 }
 
 mod deadlines;
+pub(crate) mod nvidia;
 
 /// One of our pictures to show.
 #[derive(Clone, Copy, PartialEq)]
@@ -1557,6 +1627,7 @@ fn forget_inputs() {
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
+    held(&SL_COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1647,6 +1718,11 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> Option<Duration> {
+    if crate::streamline::active() && nvidia::select(host, swap_chain, window, format) {
+        // Use the regular back-buffer copy and Present exactly once. The
+        // SDK tags are recorded on that same list by Host::present.
+        return None;
+    }
     if let Some(call) = queue_shown(host, swap_chain, shown, over, size, window, format, plain) {
         return Some(call);
     }
@@ -2266,7 +2342,7 @@ pub(crate) fn line() {
         let presented = take(&PRESENTED);
         let fsr = take(&GENERATED[Generator::Fsr.index()]);
         let generated = take(&GENERATED[Generator::Dlss.index()]) + fsr;
-        let output = output_count(presented, fsr, crate::fsrfg::proxy());
+        let output = output_count(presented, fsr, crate::fsrfg::proxy()) + nvidia::take_extra();
         let (dropped, late) = (take(&DROPPED), take(&LATE));
         let aside = take(&NO_INPUTS) + take(&NO_CAMERA) + take(&STEPPED_ASIDE) + FAILED.iter().map(take).sum::<u64>();
         let waits: [u64; 4] = std::array::from_fn(|i| take(&WAITS_US[i]));
@@ -2319,7 +2395,7 @@ pub(crate) fn report(frames: f64) {
     let [dlss, fsr] = [Generator::Dlss, Generator::Fsr].map(|g| g.index());
     let (presented, title) = (PRESENTED.swap(0, Relaxed), take(&TITLE_FRAMES));
     let generated_fsr = GENERATED[fsr].swap(0, Relaxed);
-    let output = output_count(presented, generated_fsr, crate::fsrfg::proxy());
+    let output = output_count(presented, generated_fsr, crate::fsrfg::proxy()) + nvidia::take_extra();
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \

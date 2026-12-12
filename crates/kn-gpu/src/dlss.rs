@@ -654,6 +654,9 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// Share Kestrel's project identity between native NGX and Streamline.
+pub(crate) const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -690,7 +693,8 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder, searched after the program's own.
-    let model = kn_core::env_var("KN_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = crate::streamline::models().map(|dir| dir.to_string_lossy().into_owned())
+        .or_else(|| kn_core::env_var("KN_DLSS_PATH").ok().filter(|p| !p.trim().is_empty()));
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -706,8 +710,6 @@ pub fn prepare() -> Result<String, String> {
     }));
     // NGX writes its own files (logs) under this folder.
     let data = wide(&std::env::temp_dir().to_string_lossy());
-    // A project identifier of ours (GUID form), engine "custom".
-    const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
     // SAFETY: the export, with terminated strings, the live host device and
     // an information block that outlives the call.
     let result = unsafe {

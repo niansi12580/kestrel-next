@@ -142,6 +142,11 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
   - Press `F10`, open the **`[Engine]`** tab and pick the **`FPS Boost`** preset, or lower *Crowd Density* / *Traffic Density* on the **`[Picture]`** tab and enable *FSR 3.1* + *2× Frame Generation*.
 - **What if Adaptive CPU LOD is already at tier 6 downtown?**
   - In `F10 → Picture`, choose a native FPS target, then enable **Adaptive LOD distance** (`[picture]` → `adaptive_lod_distance = on`). It's off by default. Sustained misses after grass and clutter reach tier 6 lower object distance to 80%, then 60% of your draw scale, subject to the minimum LOD scale of 0.15. It recovers with headroom. Trees can pop in; a manual `lod_scale` takes priority.
+- **How do I tell which GPU path is active in 0.20?**
+  - Start normally. New installs leave **Upscaler** and **Frame generator** at **Default** and frame generation **off**. The renderer checks the **selected D3D12 adapter**, not the GPU driving the desktop. Existing F10 choices are preserved. To switch a saved FSR setup to automatic on an RTX laptop, set those two choices to Default, select 2× and restart.
+  - **NVIDIA:** On supported native Windows systems, NVIDIA DLSS Frame Generation uses **Streamline 2.14.16 + NVIDIA Reflex**. The F9 label is `DLSS-G (SL)`; the multiplier is the requested mode after capability limits. FPS uses the SDK's reported output, not a fixed multiplier. Hardware-accelerated GPU scheduling (HAGS), a compatible driver and a supported GPU are needed. Reflex runs at least in On mode while DLSS-G is requested; an existing Boost choice is kept.
+  - Run `.\bin\kestrel-next.exe nvidia-check` in PowerShell to check files, render adapter and eligibility without loading a game. Missing or mismatched files, unsupported hardware or a failed proxy keep the built-in route. `.\start-kestrel-next.ps1 -NvidiaFG ngx` selects the previous NGX/NVAPI path. `-NvidiaFG streamline` retries detection, not unsupported hardware. Explicit FSR, XeSS FG, VR and Wine retain their own paths.
+  - **Low VRAM:** On native Windows NVIDIA adapters with a budget up to 9 GiB, memory pressure reduces the retention of **unused** mip textures. It does not lower render resolution or change ray tracing. Add `-NvidiaCache legacy` to compare the old cache policy. Omit both switches to return to automatic selection.
 - **FSR 2× feels choppy on a Radeon RX 7000 even though the FPS counter increases.**
   - On native Windows, the standard three-buffer SDR path now uses AMD's frame pacing automatically when FSR upscaling and the FSR generator are selected on supported RDNA 3 cards with the tested FSR 3.1.6 and swap-chain 3.1.7 providers. You can switch frame generation on or off in F10. Anti-Lag 2 stays active if enabled. This does not turn on frame generation by itself.
   - To compare the previous pacing path, restart with `.\start-kestrel-next.ps1 -FsrFgProxy 0`. Omit the switch for automatic selection. Use `-Fsr2x` to request the FSR generator and 2× for one launch only. F9 counts generated callbacks, not physical display refreshes.
@@ -182,6 +187,8 @@ cargo build --release -p kestrel-next
 cargo test --workspace
 ```
 
+The optional Streamline binaries are not in Git. To stage the same production runtime alongside a source build, download the [official 2.14.16 SDK ZIP](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) and use `.\scripts\prepare-streamline.ps1 -SdkZip .\streamline-sdk-v2.14.16.zip -Bin .\target\release`. The script checks the archive, selects production files only and verifies signatures. Release ZIPs already include the runtime.
+
 </details>
 
 ---
@@ -191,3 +198,5 @@ cargo test --workspace
 Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 
 Built upon clean-room research and open-source GPLv3 community foundations including `larp`, `larp-amd`, `Darner`, and `larp-vr`.
+
+The NVIDIA path adapts parts of [VODKA v0.7.0](https://github.com/skuza-oss/vodka/tree/ad61e45734ef790fe2de3f16e425eb566e48fc2d). See [third-party notices](THIRD-PARTY-NOTICES.md) for changes, attribution, and separate terms for NVIDIA® DLSS, NGX and NVIDIA Reflex runtime files.

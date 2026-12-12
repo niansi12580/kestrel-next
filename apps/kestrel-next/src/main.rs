@@ -150,6 +150,8 @@ enum Command {
     /// Show the paths the environment gives (`KN_GAME_DIR`,
     /// `KN_CACHE_DIR`, `KN_DATA_DIR`) and check them.
     Config,
+    /// Check NVIDIA production files and DLSS-G eligibility without starting a game.
+    NvidiaCheck,
     /// Run a read-only hardware, D3D12 driver, display, upscaler/VR, cache and game check.
     Doctor {
         /// Optional game directory or executable path (defaults to KN_GAME_DIR or game_dir.txt).
@@ -253,6 +255,11 @@ fn main() -> Result<()> {
             if execute {
                 advisor::check();
                 mods::load_mfg();
+                // No graphics runtime for doctor, cache tools or bind-only
+                // checks. An existing third-party provider owns its route.
+                if !mods::mfg_loaded() {
+                    kn_gpu::streamline::preflight();
+                }
                 mods::load_mods();
             }
             run::run(
@@ -268,6 +275,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::NvidiaCheck => kn_gpu::streamline::diagnose().map_err(anyhow::Error::msg),
         Command::Doctor {
             path,
             console,

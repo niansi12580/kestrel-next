@@ -2628,20 +2628,23 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        // Manual integration: the SDK sees queue creation, while the host
+        // and all third-party runtimes continue using native D3D12 objects.
+        crate::streamline::bind(&device, ids.map(|(vendor, _)| vendor));
+        let queue = crate::streamline::create_queue(&device, true, &D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
         // The headset's session submits to the graphics queue too, so that
         // the present's copy of the picture and its draw are in order.
         crate::vr::device_made(&device, &queue);
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        let compute = crate::streamline::create_queue(&device, false, &D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        let copy_queue = crate::streamline::create_queue(&device, false, &D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
@@ -2730,7 +2733,7 @@ fn create() -> windows::core::Result<Host> {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -6643,6 +6646,11 @@ pub(crate) fn settle_now(why: usize) {
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
     host.settle(&mut submitted, why);
+}
+
+/// Drains submitted tag lists before the vendor releases FG resources.
+pub(crate) fn settle_for_fg() {
+    settle_now(WHY_SYNC);
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -15173,6 +15181,7 @@ impl Meter {
                 fg_handoff_ms = format_args!("{handoff_ms:.2}"),
                 proxy_present_ms = format_args!("{proxy_ms:.2}"),
                 fsr_proxy = crate::fsrfg::proxy(),
+                streamline = crate::streamline::active(),
                 ram_free_mib = memory.map(|(ram, _)| ram >> 20),
                 commit_free_mib = memory.map(|(_, commit)| commit >> 20),
                 vram_used_mib = video.map(|[local, _]| local[1] >> 20),
@@ -16463,6 +16472,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        reflex_frame: u64,
     ) -> Option<bool> {
         let _zone = kn_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -16542,6 +16552,10 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if crate::streamline::active() && !crate::dlssfg::nvidia::before_resize() {
+                // Never resize a live generator. Retry at the next Present.
+                return None;
+            }
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -16648,10 +16662,20 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
-            if drawn {
+            if !whole {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+            }
+            // On the native present list, before the separate UI planes.
+            // No extra queue submission and no second pacing thread.
+            if crate::dlssfg::nvidia::owns_frame() {
+                crate::dlssfg::nvidia::tag(
+                    copy, texture, &back, state, whole, [width, height], reflex_frame, read_now, p.hwnd,
+                );
+            }
+            if !over.is_empty() {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -16741,10 +16765,16 @@ impl Host {
                 let _zone = kn_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
-                presented(p.swap_chain.Present(0, present_flags()));
+                let result = p.swap_chain.Present(0, present_flags());
+                presented(result);
                 crate::xefg::after_present();
                 let elapsed = called.elapsed();
-                p.meter.present.direct += elapsed;
+                if crate::dlssfg::nvidia::owns_frame() {
+                    crate::dlssfg::nvidia::presented(result.0 == 0, elapsed);
+                    p.meter.present.proxy += elapsed;
+                } else {
+                    p.meter.present.direct += elapsed;
+                }
                 if flown != 0 {
                     present_ahead(flown, air, elapsed);
                 }
@@ -16810,15 +16840,19 @@ impl Host {
             let swap_chain = match crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc) {
                 Some(intel) => intel,
                 None => {
-                    let swap_chain = factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?;
-                    match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
-                        Ok(amd) => amd,
-                        Err(Some(ours)) => ours,
-                        Err(None) => factory
-                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?,
+                    let queue = &self.queues[crate::queues::GRAPHICS];
+                    let make = |f: &IDXGIFactory2, q: &ID3D12CommandQueue| {
+                        f.CreateSwapChainForHwnd(q, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
+                    };
+                    if let Some(nvidia) = crate::streamline::make_swap(&factory, make) {
+                        nvidia
+                    } else {
+                        let swap_chain = make(&factory, queue)?;
+                        match crate::fsrfg::wrap(swap_chain, queue) {
+                            Ok(amd) => amd,
+                            Err(Some(ours)) => ours,
+                            Err(None) => make(&factory, queue)?,
+                        }
                     }
                 }
             };
@@ -17053,7 +17087,9 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+    if result.0 == 0 || !crate::streamline::active() {
+        crate::overlay::perf::presented();
+    }
     if result.0 == 0 {
         return;
     }

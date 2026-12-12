@@ -39,7 +39,8 @@
 //! A tick that builds no frame (a change of the game's state) marks a
 //! simulation whose number no present takes.
 //!
-//! The calls are NVAPI's (`nvapi64.dll`): the driver's own on Windows, and
+//! A supported Streamline presentation uses its Reflex + PCL plugins.
+//! Otherwise calls use NVAPI (`nvapi64.dll`): the driver's own on Windows, and
 //! under Proton dxvk-nvapi's, which hands them to vkd3d-proton's low latency
 //! device (`VK_NV_low_latency2`). dxvk-nvapi numbers the frames anew in the
 //! order it first sees each; vkd3d-proton takes the number 0 as none,
@@ -149,7 +150,7 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return kn_core::i18n::text("status.reflex_next_frame").to_owned();
     }
@@ -162,14 +163,39 @@ pub fn status() -> String {
     }
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
-fn api() -> Option<&'static Api> {
-    let wanted = WANTED.load(Relaxed);
+// Adapted from VODKA v0.7.0 (see THIRD-PARTY-NOTICES.md). Exactly one
+// backend sleeps and tags the simulation, submission and matching present.
+#[derive(Clone, Copy)]
+enum Backend {
+    Native(&'static Api),
+    Streamline,
+}
+
+fn effective_mode(requested: u8, dlss_g: bool) -> u8 {
+    if requested == Mode::Off as u8 && dlss_g { Mode::On as u8 } else { requested }
+}
+
+fn wanted_now() -> u8 {
+    effective_mode(WANTED.load(Relaxed), crate::streamline::ready() && crate::dlssfg::wants_dlss())
+}
+
+pub(crate) fn backend_changed() {
+    ACTIVE.store(false, Relaxed);
+    GIVEN.store(NONE, Relaxed);
+}
+
+fn api() -> Option<Backend> {
+    let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+    if !ACTIVE.load(Relaxed) {
+        None
+    } else if crate::streamline::ready() {
+        Some(Backend::Streamline)
+    } else {
+        API.get()?.as_ref().ok().map(Backend::Native)
+    }
 }
 
 /// Gives the mode asked for to the driver: one thread at a time.
@@ -181,6 +207,15 @@ fn give(wanted: u8) {
         return;
     }
     let on = wanted != Mode::Off as u8;
+    if crate::streamline::ready() {
+        let ok = crate::streamline::reflex_mode(u32::from(wanted));
+        // The SDK requires Sleep + PCL markers even in low-latency Off.
+        // The options still reflect the user's mode outside DLSS-G.
+        ACTIVE.store(ok, Relaxed);
+        GIVEN.store(wanted, Relaxed);
+        tracing::info!(mode = wanted, accepted = ok, "Reflex: NVIDIA Streamline");
+        return;
+    }
     // Off with NVAPI never loaded: nothing to tell the driver.
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
@@ -319,23 +354,37 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
+fn mark(api: Backend, frame: u64, kind: Kind) -> bool {
+    let Backend::Native(api) = api else {
+        let accepted = crate::streamline::marker(kind as u32, frame);
+        if !accepted {
+            REFUSED.fetch_add(1, Relaxed);
+        }
+        return accepted;
+    };
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
-    if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
+    let accepted = unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } == 0;
+    if !accepted {
         REFUSED.fetch_add(1, Relaxed);
     }
+    accepted
 }
 
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    let frame = number();
     {
         let _zone = kn_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        // SAFETY: the host device.
-        if unsafe { (api.sleep)(api.device as *mut c_void) } != 0 {
+        let ok = match api {
+            // SAFETY: the host device.
+            Backend::Native(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            Backend::Streamline => crate::streamline::reflex_sleep(frame),
+        };
+        if !ok {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
@@ -343,7 +392,6 @@ pub fn tick_begin() {
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
-    let frame = number();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -410,7 +458,11 @@ pub(crate) fn present_begin() -> u64 {
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    // DLSS-G matches constants to the PresentStart token. Never tag
+    // inputs for a rejected token; native NVAPI retains its old behavior.
+    if !mark(api, frame, Kind::PresentStart) && matches!(api, Backend::Streamline) {
+        return 0;
+    }
     frame
 }
 
@@ -441,4 +493,12 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[test]
+fn reflex_requirement_is_scoped_to_streamline_generation() {
+    for mode in [Mode::Off, Mode::On, Mode::Boost] {
+        assert_eq!(effective_mode(mode as u8, false), mode as u8);
+        assert_eq!(effective_mode(mode as u8, true), (mode as u8).max(1));
+    }
 }

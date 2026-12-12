@@ -109,6 +109,7 @@ pub mod queue;
 mod queues;
 mod recstat;
 pub mod reflex;
+pub mod streamline;
 pub mod regions;
 mod residency;
 pub mod resource;

@@ -65,7 +65,11 @@ param(
     [string]$CompactMemory = 'auto',
     [switch]$PacingTrace,
     [switch]$UploadGrace,
-    [switch]$Fsr2x
+    [switch]$Fsr2x,
+    [ValidateSet('auto', 'ngx', 'streamline')]
+    [string]$NvidiaFG = 'auto',
+    [ValidateSet('auto', 'legacy')]
+    [string]$NvidiaCache = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -297,53 +301,31 @@ public static class KnNativeDisplay {
                 }
             } catch {}
         }
-        $hasDlssDll   = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlss.dll')
-        $hasDlssFgDll = Test-Path -LiteralPath (Join-Path $DlssDir 'nvngx_dlssg.dll')
-        $upMode       = 'quality'
-        if ($GpuVendor -eq 'nvidia' -and $hasDlssDll) {
-            $fgGen  = if ($hasDlssFgDll) { 'frame_generator = dlss' } else { 'frame_generator = default' }
-            $seedIni = @(
-                '[picture]',
-                "resolution = $seedRes",
-                'frame_rate = uncap',
-                'borderless = on',
-                'upscaler = dlss',
-                "upscaler_mode = $upMode",
-                'upscaler_sharpening = 0.2',
-                'frame_generation = off',
-                $fgGen,
-                "ray_tracing = $defaultRt",
-                'reflex = on',
-                'texture_detail = auto',
-                'stream_budget = auto',
-                'motion_blur = off',
-                'darner_mouse = on',
-                ''
-            ) -join "`n"
-        } else {
-            $seedIni = @(
-                '[picture]',
-                "resolution = $seedRes",
-                'frame_rate = uncap',
-                'borderless = on',
-                'upscaler = fsr',
-                "upscaler_mode = $upMode",
-                'upscaler_sharpening = 0.2',
-                'frame_generation = off',
-                'frame_generator = fsr',
-                "ray_tracing = $defaultRt",
-                'texture_detail = auto',
-                'stream_budget = auto',
-                'motion_blur = off',
-                'darner_mouse = on',
-                ''
-            ) -join "`n"
-        }
+        # WMI can see a dormant discrete GPU on a hybrid PC. Seed the
+        # renderer's auto choices instead of pinning F10 to that GPU.
+        # Existing settings.ini files are never rewritten here.
+        $seedIni = @(
+            '[picture]',
+            "resolution = $seedRes",
+            'frame_rate = uncap',
+            'borderless = on',
+            'upscaler = default',
+            'upscaler_mode = quality',
+            'upscaler_sharpening = 0.2',
+            'frame_generation = off',
+            'frame_generator = default',
+            "ray_tracing = $defaultRt",
+            'texture_detail = auto',
+            'stream_budget = auto',
+            'motion_blur = off',
+            'darner_mouse = on',
+            ''
+        ) -join "`n"
         [System.IO.File]::WriteAllText($SettingsIni, $seedIni, [System.Text.UTF8Encoding]::new($false))
     }
 }
 
-Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
+Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -notmatch '^KN_AMBIENT(?:_|$)' } | ForEach-Object {
         Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
     }
@@ -372,6 +354,10 @@ $envVars = [ordered]@{
 if ($FsrVersion)                         { $envVars['KN_FSR_VERSION']      = $FsrVersion }
 if ($FsrFgVersion)                       { $envVars['KN_FSR_FG_VERSION']   = $FsrFgVersion }
 # Explicit overrides only: keep default launches independent of inherited KN_* settings.
+# The launcher cannot choose the adapter for a hybrid laptop. Leave auto
+# detection to the renderer, using the actual D3D12 device and SDK result.
+if ($NvidiaFG -ne 'auto')                { $envVars['KN_NVIDIA_FG']          = $NvidiaFG }
+if ($NvidiaCache -ne 'auto')             { $envVars['KN_NVIDIA_CACHE']       = $NvidiaCache }
 if ($Fsr2x) {
     # This launch only. Regular F10 settings stay editable on the next normal launch.
     $envVars['KN_FRAME_GENERATOR'] = 'fsr'
