@@ -49,7 +49,7 @@ param(
     [ValidateSet('', '0', '1')]
     [string]$ShaderPack = '',
     [string]$LogFilter = 'info',
-    [ValidateSet('', '0', '1')]
+    [ValidateSet('', '0', '1', 'auto')]
     [string]$FsrFgProxy = '',
     [ValidateSet('', '0', '1')]
     [string]$EvenPacing = '',
@@ -64,7 +64,8 @@ param(
     [ValidateSet('auto', '0', '1')]
     [string]$CompactMemory = 'auto',
     [switch]$PacingTrace,
-    [switch]$UploadGrace
+    [switch]$UploadGrace,
+    [switch]$Fsr2x
 )
 
 $ErrorActionPreference = 'Stop'
@@ -371,6 +372,11 @@ $envVars = [ordered]@{
 if ($FsrVersion)                         { $envVars['KN_FSR_VERSION']      = $FsrVersion }
 if ($FsrFgVersion)                       { $envVars['KN_FSR_FG_VERSION']   = $FsrFgVersion }
 # Explicit overrides only: keep default launches independent of inherited KN_* settings.
+if ($Fsr2x) {
+    # This launch only. Regular F10 settings stay editable on the next normal launch.
+    $envVars['KN_FRAME_GENERATOR'] = 'fsr'
+    $envVars['KN_FRAME_GENERATION'] = '2x'
+}
 if ($FsrFgProxy -ne '')                  { $envVars['KN_FSR_FG_PROXY']     = $FsrFgProxy }
 if ($EvenPacing -ne '')                  { $envVars['KN_EVEN_PACING']      = $EvenPacing }
 if ($NoTearing -ne '')                   { $envVars['KN_NO_TEARING']       = $NoTearing }

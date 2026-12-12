@@ -443,10 +443,10 @@ mod sampler {
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    let amd = crate::fsrfg::proxy() && running_gen == Some(crate::dlssfg::Generator::Fsr);
+                    // The AMD proxy counts its generated callbacks directly.
+                    // Do not multiply base frames when generation steps aside.
                     Some(match &xess {
                         Some((_, shown_each)) => rate * f64::from(*shown_each),
-                        None if amd => rate * f64::from(each + 1),
                         None => rate,
                     })
                 }

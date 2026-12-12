@@ -4,7 +4,7 @@
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
 //! of the title's.
 //!
-//! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
+//! The internal path drives it by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
 //! [`crate::dlssfg`] shows and paces the pictures itself. The configuration
 //! and the preparation name `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`
@@ -26,7 +26,8 @@
 //! safety"): [`crate::dlssfg`] serializes its use, including the proxy's
 //! Present, which calls back into the context.
 //!
-//! **AMD's swap chain** (`KN_FSR_FG_PROXY=1`, launcher `FSR_FG_PROXY=1`):
+//! **AMD's swap chain** (automatic on supported Windows RDNA 3 systems;
+//! force with `KN_FSR_FG_PROXY=1`, opt out with `KN_FSR_FG_PROXY=0`):
 //! the layer's swap chain is wrapped by AMD's frame generation swap chain
 //! ([`wrap`]) when it is made. The context is then configured onto it, with
 //! a generation callback and without `NO_SWAPCHAIN_CONTEXT_NOTIFY`; a frame
@@ -43,6 +44,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
+
+mod proxy_policy;
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -156,7 +159,8 @@ fn pinned_version() -> Option<(u64, String)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let proxy_on = proxy_asked();
+    // A failed wrap must not change the internal generator provider.
+    let proxy_on = proxy();
     let generation = crate::host::host_amd_gen();
     let asked = default_fg_version_query(
         env_asked.as_deref(),
@@ -367,10 +371,9 @@ struct WaitForPresents {
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
-/// AMD's swap chain was asked for (`KN_FSR_FG_PROXY=1`).
+/// Decide once, before the first swap chain. This does not enable FG.
 pub(crate) fn proxy_asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| kn_core::env_var("KN_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    proxy_policy::selection().1
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
@@ -402,8 +405,6 @@ pub(crate) fn wrap(
         tracing::warn!("FSR frame generation: AMD's swap chain was asked for, but there is no FidelityFX runtime");
         return Err(Some(swap_chain));
     };
-    let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else { return Err(Some(swap_chain)) };
-    drop(swap_chain);
     let offered = ffx::versions(ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
     let wanted = kn_core::env_var("KN_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let pick = match &wanted {
@@ -412,6 +413,19 @@ pub(crate) fn wrap(
         // generation context was made (a player's log, 4.5); 3.1.7 is the one tested.
         None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
+    if proxy_policy::selection().0 == proxy_policy::Mode::Auto {
+        // Leave explicit buffer experiments and non-SDR formats untouched.
+        // SAFETY: descriptor query on the live, still unwrapped chain.
+        let supported = unsafe { swap_chain.GetDesc1() }.is_ok_and(|d| {
+            d.BufferCount == 3 && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+        });
+        if !supported || !pick.is_some_and(|(_, v)| v == proxy_policy::TESTED_SWAP) {
+            tracing::info!("FSR pacing: keeping the original swap chain for this format, buffer count or provider");
+            return Err(Some(swap_chain));
+        }
+    }
+    let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else { return Err(Some(swap_chain)) };
+    drop(swap_chain);
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
         picked = pick.map_or("the runtime's", |(_, name)| name.as_str()),
@@ -444,10 +458,18 @@ pub(crate) fn wrap(
     }
     // SAFETY: the one reference of ours, to the swap chain the call left there.
     let back = unsafe { IDXGISwapChain4::from_raw(raw) };
-    SWAP_CONTEXT.store(handle as usize, Relaxed);
+    let Ok(chain) = back.cast::<IDXGISwapChain3>() else {
+        // Do not publish a context the presenter cannot use. Drop our
+        // reference before allowing the host to create a replacement.
+        drop(back);
+        // SAFETY: successful creation above, no outstanding presents.
+        unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+        return Err(None);
+    };
     let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+    SWAP_CONTEXT.store(handle as usize, Relaxed);
     tracing::info!(provider, "FSR frame generation: AMD's swap chain presents and paces the frames");
-    back.cast::<IDXGISwapChain3>().map_err(|_| None)
+    Ok(chain)
 }
 
 /// AMD's swap chain calls this during Present to record frame generation
@@ -572,22 +594,21 @@ fn views(host: &crate::host::Host) -> Option<&'static Views> {
         .as_ref()
 }
 
-/// Every picture AMD's swap chain shows, real and generated alike (its present callback):
-/// a line every 5 s with how many a second, the one count of the generated pictures there
-/// is under it (the layer presents only the title's own).
+/// The SDK callback is not a scan-out timestamp. Count completed callbacks
+/// here, separate from the title's own Present cadence and from PresentMon.
+static CALLBACK_WINDOW: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+
 fn count_shown() {
-    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
     let now = std::time::Instant::now();
-    let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = CALLBACK_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     let (start, n) = held.get_or_insert((now, 0));
     *n += 1;
     let seconds = now.duration_since(*start).as_secs_f64();
     if seconds >= 5.0 {
-        tracing::info!(
-            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated)",
-            f64::from(*n) / seconds
-        );
+        let rate = f64::from(*n) / seconds;
         *held = Some((now, 0));
+        drop(held);
+        tracing::info!("FSR frame generation: AMD's swap chain processed {rate:.1} pictures a second (real and generated callbacks)");
     }
 }
 
@@ -597,7 +618,6 @@ fn count_shown() {
 /// swap chain copies the picture as it is.
 unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
-    count_shown();
     let Some(host) = crate::host::host() else { return ffx::ERROR };
     // SAFETY: the runtime's description, live through the call.
     let p = unsafe { &*params };
@@ -648,6 +668,12 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     }
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+    // Only a successfully recorded generated picture is extra. The host
+    // already counts one Present for the original, including passthrough.
+    if p.generated {
+        crate::dlssfg::proxy_generated();
+    }
+    count_shown();
     OK
 }
 
@@ -707,7 +733,10 @@ impl Context {
             tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be disabled");
         }
         match wait_for_presents() {
-            Ok(()) => set_interface(None),
+            Ok(()) => {
+                set_interface(None);
+                *CALLBACK_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             Err(result) => tracing::warn!(result, "FSR frame generation: AMD's presents could not be drained"),
         }
     }
