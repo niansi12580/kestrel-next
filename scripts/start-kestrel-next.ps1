@@ -69,7 +69,9 @@ param(
     [ValidateSet('auto', 'ngx', 'streamline')]
     [string]$NvidiaFG = 'auto',
     [ValidateSet('auto', 'legacy')]
-    [string]$NvidiaCache = 'auto'
+    [string]$NvidiaCache = 'auto',
+    [switch]$MipAhead,
+    [switch]$NoMipAhead
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +81,10 @@ $ErrorActionPreference = 'Stop'
 if (-not $PSBoundParameters.ContainsKey('Language')) {
     if ($env:KN_LANGUAGE) { $Language = $env:KN_LANGUAGE }
     elseif ($env:LARP_LANGUAGE) { $Language = $env:LARP_LANGUAGE }
+}
+
+if ($MipAhead -and $NoMipAhead) {
+    throw 'Choose either -MipAhead or -NoMipAhead, not both.'
 }
 
 if ($SeriesS -and $SeriesX) {
@@ -325,7 +331,7 @@ public static class KnNativeDisplay {
     }
 }
 
-Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
+Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:LARP_MIP_AHEAD, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -notmatch '^KN_AMBIENT(?:_|$)' } | ForEach-Object {
         Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
     }
@@ -370,6 +376,10 @@ if ($SwapBuffers -ne '')                 { $envVars['KN_SWAP_BUFFERS']     = $Sw
 if ($PresentWaitMode)                    { $envVars['KN_PRESENT_WAIT_MODE'] = $PresentWaitMode }
 if ($DlssPreset)                         { $envVars['KN_DLSS_PRESET']       = $DlssPreset }
 if ($PacingTrace)                        { $envVars['KN_PACING_TRACE']      = '1' }
+# Native desktop runs enable mip preparation automatically. Do not
+# pin the setting in F10 or change the active GPU's cache policy.
+if ($NoMipAhead)                         { $envVars['KN_MIP_AHEAD']         = '0' }
+elseif ($MipAhead)                       { $envVars['KN_MIP_AHEAD']         = '1' }
 if ($UploadGrace)                        { $envVars['KN_UPLOAD_GRACE']      = '1' }
 if ($CompactMemory -ne 'auto')           { $envVars['KN_COMPACT_MEMORY']    = $CompactMemory }
 if ($CompactMemory -eq '1')              { $envVars['KN_LOW_RAM']           = '1' }

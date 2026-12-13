@@ -1,4 +1,13 @@
-# Kestrel-Next 0.20 — graphics integration notices
+# Kestrel-Next 0.20.1 — graphics integration notices
+
+## Background mip preparation
+
+Inspired by [aptenstudio and LarpCity contributors, #6457](https://github.com/larpcity/larp/pull/6457)
+([2b297759](https://github.com/larpcity/larp/commit/2b297759085906c3c2fc403a02e7301209f429c9),
+GPL-3.0-or-later). Kestrel-Next contributors adapted the preparation
+strategy on 2026-12-13 with a 128-entry weak-reference queue, expiry,
+batch cancellation, memory checks and one-launch overrides.
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.1).
 
 ## VODKA and Larp contributors
 
@@ -15,7 +24,7 @@ adapter selection, pinned production files, manual device/queue and DXGI
 integration, ordered input copies and resource tagging on Kestrel's present
 list, original NGX fallback, lifecycle and frame accounting, and a
 pressure-sensitive NVIDIA-only cache policy. The source and build scripts for
-this release are available [at v0.20.0](https://github.com/niansi12580/kestrel-next/tree/v0.20.0)
+the original integration are available [at v0.20.0](https://github.com/niansi12580/kestrel-next/tree/v0.20.0)
 under [GPL-3.0-or-later](LICENSE). No game content is provided.
 
 ## NVIDIA® Streamline, NVIDIA DLSS, NVIDIA NGX and NVIDIA Reflex

@@ -132,6 +132,10 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 ## FAQ
 
+- **What changed in 0.20.1?**
+  - On native Windows outside VR, one background worker prepares destination textures for streamed mip levels. Copy commands, barriers and frame presentation stay on their original paths. If memory is tight, a request is late or the queue fills, the existing on-demand path still handles the texture. No cache reset or settings change is required.
+  - To compare with 0.20.0 for one launch, use `.\start-kestrel-next.cmd -NoMipAhead` (direct launch: `KN_MIP_AHEAD=0`). Start normally to restore automatic selection. Add `-PacingTrace` for the `mip ahead window` counters. VR and Wine keep on-demand creation.
+
 - **Does every launch compile pipelines again?**
   - No. The startup panel counts **From cache** and **Compiled** separately. Hardware, driver or shader changes can require new work. Keep your `cache/` folder when updating.
 - **What changes on a 16 GB PC?**
