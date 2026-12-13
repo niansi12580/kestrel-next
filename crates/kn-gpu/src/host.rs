@@ -1052,7 +1052,7 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 }
 
 /// Physical RAM and commit still available to this process, in bytes.
-fn available_memory() -> Option<(u64, u64)> {
+pub(crate) fn available_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -2485,7 +2485,10 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            crate::mips::ahead::prepare();
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
@@ -15045,6 +15048,7 @@ impl Meter {
             let window = std::mem::take(&mut self.window);
             self.intervals_line();
             window.report();
+            crate::mips::ahead::report();
             let alod_target = ADAPTIVE_LOD_TARGET_FPS.load(Ordering::Relaxed);
             if alod_target > 0 {
                 let scale = f32::from_bits(ADAPTIVE_LOD_SCALE_BITS.load(Ordering::Relaxed));

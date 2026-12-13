@@ -541,7 +541,13 @@ static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// can ever enqueue ops while leaving `HAS_OPS` false.
 fn with_ops<R>(f: impl FnOnce(&mut Vec<Op>) -> R) -> R {
     let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let start = g.len();
     let r = f(&mut g);
+    if g.len() > start {
+        ahead::enqueue(&g[start..]);
+    } else if start > 0 && g.is_empty() {
+        ahead::taken();
+    }
     HAS_OPS.store(!g.is_empty(), std::sync::atomic::Ordering::Release);
     r
 }
@@ -1606,6 +1612,7 @@ struct Stored {
 }
 
 mod nvidia_budget;
+pub(crate) mod ahead;
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.

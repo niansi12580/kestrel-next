@@ -490,7 +490,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -504,6 +504,8 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// A published mip handle destination, off the submit thread.
+    Ahead = 3,
 }
 
 impl Hosted {
@@ -597,39 +599,63 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = kn_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, bytes)) = self.create_texture(host) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
+                self.account_texture(by, bytes);
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    fn create_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let texture = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    fn account_texture(&self, by: Maker, bytes: u64) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
+    }
+
+    /// A worker may lose to a normal drain. No title or upload queue lock
+    /// and no OnceLock initializer covers the speculative driver call.
+    /// A failed speculative creation must leave normal creation available.
+    pub(crate) fn place_ahead(&self) -> Option<bool> {
+        let host = crate::host::host_if_initialized()?;
+        let value = self.create_texture(host)?;
+        Some(crate::mips::ahead::publish(&self.made, value, |(_, bytes)| {
+            self.account_texture(Maker::Ahead, *bytes);
+        }))
     }
 
     /// The texture if it was made.
@@ -4551,7 +4577,6 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4566,7 +4591,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot/ahead {}, the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
@@ -4579,7 +4604,7 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
@@ -5462,5 +5487,107 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mip_placement {
+    use super::*;
+    use crate::mips::Op;
+    use std::time::{Duration, Instant};
+
+    // Synthetic 128x128 RGBA8 handle. No title, asset, swapchain or view.
+    fn texture() -> Arc<Hosted> {
+        let mut value = Hosted::for_test();
+        let h = Arc::get_mut(&mut value).unwrap();
+        h.title = [3, 0, 0, 0, 128, 0, 128, 0x10001, 28, 1, 0, 0, 0, 0];
+        h.kind = MIP_HANDLE;
+        h.desc = crate::resource::placed_host_desc(&h.title).unwrap();
+        value
+    }
+
+    #[test]
+    #[ignore = "real D3D12; run alone in an Agility 620 test host, default or KN_MIP_AHEAD=1"]
+    fn isolated_mip_placement() {
+        let host = crate::host::host().expect("D3D12");
+        eprintln!("adapter {}", host.adapter_name());
+        assert!(kn_core::env_var("KN_MIP_AHEAD").ok().is_none_or(|s| s == "1"));
+        let original = ALIVE.each_ref().map(|v| v.load(Relaxed));
+        let mismatches = MADE_UNLIKE.load(Relaxed);
+        let failures = NOT_MADE.load(Relaxed);
+        let made = MADE[MIP_HANDLE].load(Relaxed);
+        let retired = RETIRED[MIP_HANDLE].load(Relaxed);
+        let mut wins = 0;
+        let mut total = 0;
+        for delay in [1, 0] {
+            for round in 0..34 {
+                for lane in 0..2 {
+                    let ahead = (lane + round) % 2 == 1;
+                    let ops: Vec<_> = (0..32).map(|handle| Op::Shows { handle, hosted: texture() }).collect();
+                    total += ops.len() as u64;
+                    let queue_at = Instant::now();
+                    if ahead {
+                        crate::mips::ahead::enqueue(&ops);
+                    }
+                    let queue_ns = queue_at.elapsed().as_nanos();
+                    if delay != 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                    if ahead {
+                        crate::mips::ahead::taken();
+                    }
+                    let count = ops.iter().filter(|op| matches!(op, Op::Shows { hosted, .. } if hosted.made().is_some())).count();
+                    if ahead { wins += count; } else { assert_eq!(count, 0); }
+                    let begin = Instant::now();
+                    for op in &ops {
+                        let Op::Shows { hosted, .. } = op else { unreachable!() };
+                        let texture = hosted.texture(Maker::Drain).expect("created on demand or by worker");
+                        assert_eq!(hosted.made(), Some(texture));
+                        assert!(!hosted.ready(), "creating a destination is not sending its copies");
+                    }
+                    let ns = begin.elapsed().as_nanos();
+                    println!("placement,{delay},{round},{ahead},{count},{queue_ns},{ns}");
+                }
+            }
+        }
+        let wait = Instant::now();
+        while (ALIVE[0].load(Relaxed) != original[0] || RETIRED[MIP_HANDLE].load(Relaxed) != retired + total) && wait.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert_eq!(ALIVE.each_ref().map(|v| v.load(Relaxed)), original);
+        assert_eq!(MADE[MIP_HANDLE].load(Relaxed) - made, total);
+        assert_eq!(RETIRED[MIP_HANDLE].load(Relaxed) - retired, total);
+        assert_eq!(MADE_UNLIKE.load(Relaxed), mismatches);
+        assert_eq!(NOT_MADE.load(Relaxed), failures);
+        assert!(wins > 0, "worker disabled or no memory headroom");
+        eprintln!("placement: {wins} already made; {total} created, {total} retired, no description mismatch");
+    }
+}
+
+#[cfg(test)]
+mod mip_sync_fallback {
+    use super::*;
+
+    #[test]
+    #[ignore = "real D3D12; run alone in an Agility 620 test host with KN_MIP_AHEAD=0"]
+    fn isolated_disabled_worker_keeps_synchronous_creation() {
+        use crate::mips::Op;
+        let host = crate::host::host().expect("D3D12");
+        assert_eq!(kn_core::env_var("KN_MIP_AHEAD").as_deref(), Ok("0"));
+        let mut hosted = Hosted::for_test();
+        let h = Arc::get_mut(&mut hosted).unwrap();
+        h.title = [3, 0, 0, 0, 128, 0, 128, 0x10001, 28, 1, 0, 0, 0, 0];
+        h.kind = MIP_HANDLE;
+        h.desc = crate::resource::placed_host_desc(&h.title).unwrap();
+        let before = MADE_BY.each_ref().map(|n| n.load(Relaxed));
+        crate::mips::ahead::enqueue(&[Op::Shows { handle: 1, hosted: hosted.clone() }]);
+        assert!(!crate::mips::ahead::worker_started());
+        assert!(!hosted.settled());
+        let first = hosted.texture(Maker::Drain).expect("synchronous creation");
+        assert_eq!(hosted.texture(Maker::Drain), Some(first));
+        assert_eq!(MADE_BY[Maker::Drain as usize].load(Relaxed), before[Maker::Drain as usize] + 1);
+        assert_eq!(MADE_BY[Maker::Ahead as usize].load(Relaxed), before[Maker::Ahead as usize]);
+        assert!(!hosted.ready());
+        eprintln!("{}: no mip worker, synchronous placement retained", host.adapter_name());
     }
 }
