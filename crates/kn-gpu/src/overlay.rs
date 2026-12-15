@@ -13,6 +13,7 @@
 //! panels over both the real and the interpolated frame. With none shown,
 //! the present reads one flag and nothing else is done.
 
+mod deck;
 mod font;
 pub mod perf;
 
@@ -27,6 +28,8 @@ pub enum Tone {
     Dim,
     /// A value as it stands.
     Value,
+    /// A real two-state setting, not a multi-choice setting currently at "off".
+    Switch(bool),
     /// A value fixed elsewhere (by the environment).
     Fixed,
     /// "Takes effect at once".
@@ -57,8 +60,8 @@ pub enum Band {
     Plain,
     /// The panel's title row.
     Title,
-    /// Compact subtitle band directly below [`Band::Title`].
-    Subhead,
+    /// Settings column headings and the visible slice of the scrolling list.
+    Subhead { first: usize, visible: usize, total: usize },
     /// The row the cursor is on.
     Selected,
     /// A thin row with a horizontal divider line across.
@@ -69,10 +72,13 @@ pub enum Band {
     /// the right margin: each bar's height (255 the row's) and colour.
     /// Its spans are not drawn.
     Bars(Vec<(u8, Tone)>),
-    /// A row of two lines' height whose first span is drawn at twice the
-    /// size (each of its characters takes two columns); the other spans
-    /// stand on its baseline.
+    /// F9's one-number view, or the full view's wordmark + session time.
+    Compact,
+    Brand,
+    /// Pairs of values and captions (output, native and frame time).
     Head,
+    /// Contextual help and the selected setting's status.
+    Help,
     /// A rounded progress / memory bar across the row, `thick` pixels high
     /// before scaling: a dark track, the parts laid on it from the left
     /// (each's length in 65,535ths of the track, and its colour), and a
@@ -225,7 +231,7 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
-    let base_size = (place == Place::Middle).then(|| size(&panel, &Look::menu(1)));
+    let base_size = (place == Place::Middle).then(|| size(&panel, &Look::menu(1.0)));
     let columns = panel.columns;
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -287,10 +293,10 @@ pub(crate) fn shown() -> bool {
 /// Grid metrics before scaling.
 const CELL_W: u32 = 11;
 const GLYPH_H: u32 = 20;
-const ROW_H: u32 = 28;
-const TITLE_H: u32 = 40;
-const SUBHEAD_H: u32 = 26;
-const FOOTER_H: u32 = 34;
+const ROW_H: u32 = 34;
+const TITLE_H: u32 = 68;
+const SUBHEAD_H: u32 = 36;
+const FOOTER_H: u32 = 50;
 const RULE_H: u32 = 10;
 const MARGIN: u32 = 20;
 
@@ -304,19 +310,21 @@ struct Look {
     margin: u32,
     /// A plain row's height.
     row: u32,
-    /// Rounded card frame and top gradient accent bar around the panel.
+    /// Use the central settings skin, not the compact HUD/progress skin.
+    menu: bool,
+    /// Rounded card frame around the panel.
     border: bool,
 }
 
 impl Look {
-    /// The settings menu's, at a whole scale.
-    fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
+    /// Settings text is rasterized at the output scale (not stretched).
+    fn menu(scale: f32) -> Look {
+        Look { scale, margin: MARGIN, row: ROW_H, menu: true, border: true }
     }
 
-    /// The corner / top HUD card's: compact spacing with the same rounded slate frame.
+    /// Compact spacing for both telemetry and pipeline warm-up.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 14, row: 24, border: true }
+        Look { scale, margin: 14, row: 24, menu: false, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -325,40 +333,38 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [13, 17, 26];
-const CORNER_BEZEL: [u8; 3] = [7, 9, 14];
-const BORDER: [u8; 3] = [52, 68, 96];
-const ACCENT_LEFT: [u8; 3] = [56, 189, 248];
-const ACCENT_RIGHT: [u8; 3] = [99, 102, 241];
-const TITLE_BAND: [u8; 3] = [22, 29, 44];
-const SUBHEAD_BAND: [u8; 3] = [18, 24, 36];
-const FOOTER_BAND: [u8; 3] = [18, 24, 36];
-const BAND_HAIRLINE: [u8; 3] = [38, 50, 72];
-const SELECTED_FILL: [u8; 3] = [24, 48, 84];
-const SELECTED_EDGE: [u8; 3] = [42, 82, 138];
-const SELECTED_BAR: [u8; 3] = [56, 189, 248];
-const RULE: [u8; 3] = [38, 48, 68];
-const GRAPH_WELL: [u8; 3] = [9, 12, 19];
-const GRAPH_BORDER: [u8; 3] = [28, 38, 56];
-const GRAPH_MIDLINE: [u8; 3] = [28, 36, 52];
-const METER_TRACK: [u8; 3] = [24, 32, 48];
+// Kestrel night palette. Teal is navigational, orange marks transients.
+const BACKGROUND: [u8; 3] = [10, 18, 30];
+const CORNER_BEZEL: [u8; 3] = [5, 11, 18];
+const BORDER: [u8; 3] = [47, 73, 92];
+const ACCENT_LEFT: [u8; 3] = [42, 218, 247];
+const ACCENT_RIGHT: [u8; 3] = [255, 117, 42];
+const TITLE_BAND: [u8; 3] = [17, 32, 48];
+const SUBHEAD_BAND: [u8; 3] = [16, 31, 47];
+const FOOTER_BAND: [u8; 3] = [12, 24, 39];
+const BAND_HAIRLINE: [u8; 3] = [34, 56, 75];
+const SELECTED_FILL: [u8; 3] = [14, 67, 88];
+const SELECTED_EDGE: [u8; 3] = [16, 40, 59];
+const RULE: [u8; 3] = [36, 58, 76];
+const METER_TRACK: [u8; 3] = [32, 47, 67];
 const MARK: [u8; 3] = [241, 245, 249];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
         Tone::Heading => [248, 250, 252],
         Tone::Text => [226, 232, 240],
-        Tone::Dim => [148, 163, 184],
-        Tone::Value => [125, 211, 252],
-        Tone::Fixed => [251, 191, 36],
+        Tone::Dim => [158, 181, 201],
+        Tone::Value | Tone::Switch(true) => [126, 223, 244],
+        Tone::Switch(false) => [158, 181, 201],
+        Tone::Fixed => [255, 176, 95],
         Tone::Now => [110, 231, 183],
         Tone::Later => [252, 211, 77],
         Tone::Rgb(colour) => colour,
-        Tone::TabActive => [248, 250, 252],
-        Tone::TabInactive => [148, 163, 184],
-        Tone::BadgeNow => [110, 231, 183],
-        Tone::BadgeLater => [252, 211, 77],
-        Tone::BadgeFixed => [216, 180, 254],
+        Tone::TabActive => ACCENT_LEFT,
+        Tone::TabInactive => [166, 188, 206],
+        Tone::BadgeNow => [115, 212, 189],
+        Tone::BadgeLater => [255, 189, 122],
+        Tone::BadgeFixed => [185, 181, 220],
         Tone::ValueEdit => [224, 242, 254],
         Tone::KeyCap => [248, 250, 252],
     }
@@ -366,30 +372,33 @@ fn tone(tone: Tone) -> [u8; 3] {
 
 #[derive(Clone, Copy)]
 enum ChipStyle {
+    Tab,
+    Status,
+    Switch(bool),
+    Pool,
     Pill { fill: [u8; 3], border: [u8; 3] },
     KeyCap,
 }
 
-fn chip_style(tone: Tone) -> Option<ChipStyle> {
-    match tone {
-        Tone::TabActive => Some(ChipStyle::Pill { fill: [37, 99, 235], border: [96, 165, 250] }),
-        Tone::TabInactive => Some(ChipStyle::Pill { fill: [26, 34, 50], border: [46, 58, 82] }),
+fn chip_style(span: &Span, menu: bool) -> Option<ChipStyle> {
+    match span.tone {
+        Tone::Switch(on) => Some(ChipStyle::Switch(on)),
+        Tone::Rgb(_) if !menu && span.column == 0 => Some(ChipStyle::Pool),
+        Tone::TabActive | Tone::TabInactive => Some(ChipStyle::Tab),
+        Tone::BadgeNow | Tone::BadgeLater | Tone::BadgeFixed if menu => Some(ChipStyle::Status),
         Tone::BadgeNow => Some(ChipStyle::Pill { fill: [14, 52, 40], border: [26, 98, 74] }),
         Tone::BadgeLater => Some(ChipStyle::Pill { fill: [58, 40, 14], border: [112, 78, 24] }),
         Tone::BadgeFixed => Some(ChipStyle::Pill { fill: [44, 34, 62], border: [84, 64, 118] }),
-        Tone::ValueEdit => Some(ChipStyle::Pill { fill: [18, 68, 110], border: [56, 189, 248] }),
+        Tone::ValueEdit => Some(ChipStyle::Pill { fill: [14, 78, 98], border: ACCENT_LEFT }),
         Tone::KeyCap => Some(ChipStyle::KeyCap),
         _ => None,
     }
 }
 
-fn font_weight(tone: Tone, band: &Band, span_index: usize) -> i32 {
-    if *band == Band::Head && span_index == 0 {
-        return 700;
-    }
+fn font_weight(tone: Tone, band: &Band) -> i32 {
     match tone {
         Tone::Heading | Tone::TabActive | Tone::ValueEdit | Tone::KeyCap => 700,
-        Tone::Value | Tone::BadgeNow | Tone::BadgeLater | Tone::BadgeFixed | Tone::Fixed | Tone::Now | Tone::Later => {
+        Tone::Value | Tone::Switch(_) | Tone::BadgeNow | Tone::BadgeLater | Tone::BadgeFixed | Tone::Fixed | Tone::Now | Tone::Later => {
             600
         }
         Tone::Text if *band == Band::Selected => 600,
@@ -399,11 +408,15 @@ fn font_weight(tone: Tone, band: &Band, span_index: usize) -> i32 {
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
-        Band::Title => TITLE_H,
-        Band::Subhead => SUBHEAD_H,
+        Band::Title => if look.menu { TITLE_H } else { 40 },
+        Band::Subhead { .. } => SUBHEAD_H,
         Band::Footer => FOOTER_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Compact => 64,
+        Band::Brand => 56,
+        Band::Head => 68,
+        Band::Help => 25,
+        Band::Bars(_) => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick).max(5) + 6,
         Band::Plain | Band::Selected => look.row,
     }
@@ -412,7 +425,9 @@ fn row_height(band: &Band, look: &Look) -> u32 {
 /// Where the first row starts before scaling: a title row sits directly under
 /// the `1px` border + `3px` accent bar, any other a margin below the top.
 fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) {
+    if panel.rows.first().is_some_and(|r| matches!(r.band, Band::Brand | Band::Compact)) {
+        1
+    } else if panel.rows.first().is_some_and(|r| r.band == Band::Title) {
         if look.border { 4 } else { 0 }
     } else {
         look.margin
@@ -422,7 +437,7 @@ fn top(panel: &Panel, look: &Look) -> u32 {
 /// Space below the last row before scaling: a footer band sits flush against
 /// the bottom border.
 fn bottom(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.last().is_some_and(|r| r.band == Band::Footer) {
+    if panel.rows.last().is_some_and(|r| matches!(r.band, Band::Footer | Band::Compact)) {
         u32::from(look.border)
     } else {
         look.margin
@@ -437,15 +452,25 @@ fn size(panel: &Panel, look: &Look) -> (u32, u32) {
     (width, height)
 }
 
-/// The largest whole scale at which the menu's panel fits the output, from
-/// one for each 1080 rows of it; 0 if it does not fit at 1.
-fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
-    let (w, h) = size(panel, &Look::menu(1));
-    let mut s = (height / 1080).max(1);
-    while s > 0 && (w * s > width || h * s > height) {
-        s -= 1;
-    }
-    s
+/// Leave breathing room on small back buffers. Use eighth steps at
+/// 1440p / ultrawide resolutions rather than jumping from 1× to 2×.
+fn scale(panel: &Panel, width: u32, height: u32) -> f32 {
+    let (w, h) = size(panel, &Look::menu(1.0));
+    let want = ((height as f32 / 1080. * 8.).round() / 8.).clamp(1., 3.);
+    let fit_w = width.saturating_sub(24) as f32 / w.max(1) as f32;
+    let fit_h = height.saturating_sub(24) as f32 / h.max(1) as f32;
+    want.min(fit_w).min(fit_h)
+}
+
+fn corner_visible(menu_left: Option<u32>, inset: u32, width: u32) -> bool {
+    menu_left.is_none_or(|edge| inset + width <= edge)
+}
+
+fn corner_look(panel: &Panel, wanted: f32, width: u32, height: u32, inset: u32) -> Option<Look> {
+    let (w, h) = size(panel, &Look::corner(1.));
+    let fit = (width as f32 / (w + 2 * inset) as f32).min(height as f32 / (h + 2 * inset) as f32);
+    let scale = wanted.min(fit);
+    (scale >= 0.5).then(|| Look::corner(scale))
 }
 
 /// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
@@ -680,20 +705,17 @@ fn raster(panel: &Panel, look: Look) -> Picture {
 /// normalized [`PanelGrid`] hit-testing layout.
 fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
     let (w, h) = size(panel, &look);
-    let base_size = size(panel, &Look::menu(1));
+    let base_size = size(panel, &Look::menu(1.0));
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let (inv_w, inv_h) = (1.0 / (width as f32), 1.0 / (height as f32));
     let one = px(1).max(1);
     let two = px(2).max(1);
     let mut canvas = Canvas::new(width, height, BACKGROUND);
+    let menu = look.menu;
 
-    if look.border {
-        let accent_y1 = if panel.rows.first().is_some_and(|r| r.band == Band::Title) {
-            px(4).max(one + 1)
-        } else {
-            (one + px(3).max(1)).min(height.saturating_sub(one))
-        };
+    if look.border && !menu && panel.rows.first().is_some_and(|r| r.band == Band::Title) {
+        let accent_y1 = px(4).max(one + 1);
         canvas.fill_horiz_gradient(
             one,
             one,
@@ -728,13 +750,40 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
         ));
 
         match &row.band {
+            Band::Compact | Band::Brand | Band::Head | Band::Bars(_) => {
+                match &row.band {
+                    Band::Compact => canvas.compact(look, row, y0, y1),
+                    Band::Brand => canvas.brand(look, row, y0, y1),
+                    Band::Head => canvas.rates(look, row, y0, y1),
+                    Band::Bars(bars) => canvas.graph(look, bars, y0 + two, y1.saturating_sub(two)),
+                    _ => unreachable!(),
+                }
+                spans_norm.push(Vec::new());
+                y += rh;
+                continue;
+            }
+            Band::Title if menu => {
+                canvas.ribbon(look, one, y1);
+                let center = (y0 + y1) / 2;
+                canvas.sprite(deck::Art::Eagle, px(20), center.saturating_sub(px(23)), px(54), px(45));
+                canvas.sprite(deck::Art::Wordmark, px(84), center.saturating_sub(px(10)), px(180), px(20));
+                canvas.fill(px(284), center.saturating_sub(px(13)), px(284) + one, center + px(13), [62, 91, 113]);
+            }
             Band::Title => {
                 canvas.fill(one, y0, width.saturating_sub(one), y1, TITLE_BAND);
                 if y1 > y0 + one {
                     canvas.fill(one, y1 - one, width.saturating_sub(one), y1, BAND_HAIRLINE);
                 }
             }
-            Band::Subhead => {
+            Band::Subhead { first, visible, total } => {
+                if total > visible && *visible != 0 {
+                    let height = px(look.row * *visible as u32);
+                    let at = |i: usize| y1 + (height as f32 * i as f32 / *total as f32).round() as u32;
+                    let track = width.saturating_sub(px(9));
+                    let edge = track + px(3).max(1);
+                    canvas.fill(track, y1, edge, y1 + height, BAND_HAIRLINE);
+                    canvas.fill(track, at(*first), edge, at(*first + visible), ACCENT_LEFT);
+                }
                 canvas.fill(one, y0, width.saturating_sub(one), y1, SUBHEAD_BAND);
                 if y1 > y0 + one {
                     canvas.fill(one, y1 - one, width.saturating_sub(one), y1, BAND_HAIRLINE);
@@ -745,109 +794,25 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 canvas.fill(one, y0, width.saturating_sub(one), (y0 + one).min(y1), BAND_HAIRLINE);
             }
             Band::Selected => {
-                let sx0 = px(look.margin / 2);
-                let sx1 = width.saturating_sub(sx0);
-                let sel_r = px(6).max(2) as f32;
-                canvas.round_rect(sx0, y0, sx1, y1, sel_r, SELECTED_FILL, Some((SELECTED_EDGE, one as f32)));
-
-                // 4px vertical electric-cyan indicator bar along the left rounded edge.
-                let bar_w = px(4).max(2);
-                let bar_x1 = (sx0 + bar_w).min(sx1);
-                if sx1 > sx0 && y1 > y0 {
-                    let (sw, sh) = ((sx1 - sx0) as f32, (y1 - y0) as f32);
-                    let r = sel_r.min(sw * 0.5).min(sh * 0.5);
-                    let (cx, cy) = (sx0 as f32 + sw * 0.5, y0 as f32 + sh * 0.5);
-                    let (hx, hy) = (sw * 0.5 - r, sh * 0.5 - r);
-                    for py_u in y0..y1 {
-                        let py = py_u as f32 + 0.5;
-                        for px_u in sx0..bar_x1 {
-                            let sd = round_box_sd(px_u as f32 + 0.5, py, cx, cy, hx, hy, r);
-                            let cov = (0.5 - sd).clamp(0.0, 1.0);
-                            if cov > 0.0 {
-                                let idx = (py_u * canvas.width + px_u) as usize;
-                                canvas.pixels[idx] = lerp_rgb(canvas.pixels[idx], SELECTED_BAR, cov);
-                            }
-                        }
-                    }
+                let edge = px(12);
+                canvas.fill_horiz_gradient(edge, y0, width.saturating_sub(edge), y1, SELECTED_FILL, SELECTED_EDGE);
+                canvas.fill(edge, y0, edge + px(4).max(1), y1, ACCENT_LEFT);
+                let cy = (y0 + y1) as f32 / 2.0;
+                let arrow = |x, dy| [px(x) as f32, cy + dy * look.scale];
+                canvas.stroke(arrow(25, -4.), arrow(29, 0.), 1.8 * look.scale, ACCENT_LEFT);
+                canvas.stroke(arrow(29, 0.), arrow(25, 4.), 1.8 * look.scale, ACCENT_LEFT);
+            }
+            Band::Help => {
+                canvas.fill(one, y0, width.saturating_sub(one), y1, [13, 26, 41]);
+                if row.spans.first().is_some_and(|sp| sp.tone != Tone::Text) {
+                    let ink = tone(row.spans[0].tone);
+                    let cy = (y0 + y1) / 2;
+                    canvas.fill(px(24), cy.saturating_sub(one), px(34), cy + one, ink);
                 }
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 canvas.fill(left_margin, line, right_margin, line + one, RULE);
-                spans_norm.push(Vec::new());
-                y += rh;
-                continue;
-            }
-            Band::Bars(bars) => {
-                let wy0 = px(y + 2);
-                let wy1 = px(y + rh.saturating_sub(2)).max(wy0 + 4);
-                let well_r = px(5).max(2) as f32;
-                canvas.round_rect(
-                    left_margin,
-                    wy0,
-                    right_margin,
-                    wy1,
-                    well_r,
-                    GRAPH_WELL,
-                    Some((GRAPH_BORDER, one as f32)),
-                );
-
-                // Subtle dashed mid-height reference line.
-                let mid_y = (wy0 + wy1) / 2;
-                let dash = px(4).max(2);
-                let ix0 = left_margin + 2 * one;
-                let ix1 = right_margin.saturating_sub(2 * one);
-                if ix1 > ix0 && mid_y + one <= wy1 {
-                    for x in ix0..ix1 {
-                        if ((x - ix0) / dash) % 2 == 0 {
-                            for dy in 0..one {
-                                canvas.pixels[((mid_y + dy) * canvas.width + x) as usize] = GRAPH_MIDLINE;
-                            }
-                        }
-                    }
-                }
-
-                // Contiguous 2px vertical gradient columns with bright 1px crest.
-                let iy0 = wy0 + 2 * one;
-                let iy1 = wy1.saturating_sub(one);
-                let col_w = two;
-                if ix1 > ix0 && iy1 > iy0 && !bars.is_empty() {
-                    let cap = ((ix1 - ix0) / col_w) as usize;
-                    let shown = bars.len().min(cap);
-                    let start_x = ix1 - (shown as u32) * col_w;
-                    let max_h = iy1 - iy0;
-
-                    for (idx, &(tall, tone_of)) in bars[bars.len() - shown..].iter().enumerate() {
-                        if tall == 0 {
-                            continue;
-                        }
-                        let bar_h = ((u32::from(tall) * max_h + 127) / 255).clamp(1, max_h);
-                        let bx0 = start_x + (idx as u32) * col_w;
-                        let bx1 = (bx0 + col_w).min(ix1);
-                        let by0 = iy1 - bar_h;
-
-                        let (top_c, bot_c, crest_c) = match tone_of {
-                            Tone::Fixed | Tone::Later | Tone::BadgeLater | Tone::BadgeFixed => {
-                                ([251, 191, 36], [92, 58, 16], [254, 240, 138])
-                            }
-                            Tone::Rgb(c) => (
-                                c,
-                                [c[0] / 3, c[1] / 3, c[2] / 3],
-                                [c[0].saturating_add(45), c[1].saturating_add(45), c[2].saturating_add(45)],
-                            ),
-                            _ => ([56, 189, 248], [20, 56, 96], [165, 243, 252]),
-                        };
-
-                        let crest_end = (by0 + one).min(iy1);
-                        canvas.fill(bx0, by0, bx1, crest_end, crest_c);
-                        let grad_h = iy1.saturating_sub(crest_end).max(1) as f32;
-                        for py_u in crest_end..iy1 {
-                            let c = lerp_rgb(top_c, bot_c, (py_u - crest_end) as f32 / grad_h);
-                            let row_off = (py_u * canvas.width) as usize;
-                            canvas.pixels[row_off + bx0 as usize..row_off + bx1 as usize].fill(c);
-                        }
-                    }
-                }
                 spans_norm.push(Vec::new());
                 y += rh;
                 continue;
@@ -907,45 +872,53 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain => {
+                if menu && row_idx % 2 == 1 {
+                    canvas.fill(px(12), y0, width.saturating_sub(px(12)), y1, [14, 24, 38]);
+                }
+            }
         }
 
         // Measure and rasterise all spans in this row so chips and right-aligned
         // spans align cleanly without overlapping.
-        let is_head = row.band == Band::Head;
-        let head_first_unscaled = y + rh.saturating_sub(GLYPH_H * 2) / 2;
         let row_px_h = y1.saturating_sub(y0);
-        let pad_x_chip = px(7);
         let pad_y_chip = px(3);
 
         let mut prepared = Vec::with_capacity(row.spans.len());
-        for (span_idx, span) in row.spans.iter().enumerate() {
-            let chip = chip_style(span.tone);
+        for span in &row.spans {
+            let chip = chip_style(span, menu);
             let render_text = if chip.is_some() { span.text.trim_matches(' ') } else { span.text.as_str() };
             if render_text.trim().is_empty() {
                 continue;
             }
 
-            let big = if is_head && span_idx == 0 { 2u32 } else { 1u32 };
-            let text_h = px(GLYPH_H * big).max(1);
-            let text_y0 = if is_head {
-                let unscaled_top = if span_idx == 0 { head_first_unscaled } else { head_first_unscaled + 16 };
-                px(unscaled_top)
-            } else {
-                y0 + row_px_h.saturating_sub(text_h) / 2
+            let (pad, trailing) = match chip {
+                Some(ChipStyle::Tab) => (41, 15),
+                Some(ChipStyle::Status | ChipStyle::Pool) => (15, 0),
+                Some(ChipStyle::Switch(_)) => (40, 0),
+                Some(_) => (8, 8),
+                None => (0, 0),
             };
-
-            let weight = font_weight(span.tone, &row.band, span_idx);
-            let max_span_w = max_content_w.saturating_sub(if chip.is_some() { 2 * pad_x_chip } else { 0 }).max(1);
+            let (pad_x, end_pad) = (px(pad), px(trailing));
+            let em = match (&row.band, span.tone) {
+                (Band::Title, Tone::Heading) if menu => 23,
+                (Band::Subhead { .. }, _) => 17,
+                (Band::Help | Band::Footer, _) => 18,
+                (_, Tone::BadgeNow | Tone::BadgeLater | Tone::BadgeFixed) => 17,
+                _ => GLYPH_H,
+            };
+            let text_h = px(em).max(1);
+            let text_y0 = y0 + row_px_h.saturating_sub(text_h) / 2;
+            let weight = font_weight(span.tone, &row.band);
+            let max_span_w = max_content_w.saturating_sub(pad_x + end_pad).max(1);
             let (text_w, mask) = font::rasterize_span(render_text, max_span_w, text_h, weight, is_zh_tw)
-                .unwrap_or_else(|| fallback_span_mask(render_text, max_span_w, text_h, look.scale * (big as f32)));
+                .unwrap_or_else(|| fallback_span_mask(render_text, max_span_w, text_h, em as f32 * look.scale / 20.));
             if text_w == 0 {
                 continue;
             }
 
-            let pad_x = if chip.is_some() { pad_x_chip } else { 0 };
-            let outer_w = text_w + 2 * pad_x;
-            let disp_w = kn_core::i18n::display_width(&span.text) as u32 * big;
+            let outer_w = text_w + pad_x + end_pad;
+            let disp_w = kn_core::i18n::display_width(&span.text) as u32;
             let is_right = span.column > 0 && u32::from(span.column) + disp_w >= u32::from(panel.columns);
 
             prepared.push(PreparedSpan {
@@ -965,7 +938,23 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
 
         // Horizontal layout pass.
         let footer_keycap_flow = row.band == Band::Footer && prepared.iter().any(|p| p.tone == Tone::KeyCap);
-        if footer_keycap_flow {
+        if row.band == Band::Title && menu {
+            // Preserve [heading, tab0, tab1, tab2] in the hit map. Align
+            // against actual glyph widths, not English character counts.
+            let mut right = right_margin;
+            for tab in prepared.iter_mut().skip(1).rev() {
+                tab.x0 = right.saturating_sub(tab.outer_w);
+                right = tab.x0.saturating_sub(px(6));
+            }
+            if let Some(heading) = prepared.first_mut() {
+                heading.x0 = px(303);
+                heading.outer_w = heading.outer_w.min(right.saturating_sub(heading.x0));
+            }
+        } else if footer_keycap_flow {
+            let total = prepared.iter().map(|p| p.outer_w).sum::<u32>();
+            let labels = prepared.len() / 2;
+            let gap = max_content_w.saturating_sub(total + labels as u32 * px(7))
+                / labels.saturating_sub(1).max(1) as u32;
             let mut flow_x = left_margin;
             for i in 0..prepared.len() {
                 if prepared[i].is_right {
@@ -975,9 +964,9 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                     prepared[i].x0 = flow_x;
                     let next_is_keycap = prepared.get(i + 1).is_some_and(|n| n.tone == Tone::KeyCap);
                     let gap = if prepared[i].tone == Tone::KeyCap {
-                        if next_is_keycap { px(4) } else { px(6) }
+                        if next_is_keycap { px(4) } else { px(7) }
                     } else {
-                        px(18)
+                        gap
                     };
                     flow_x = prepared[i].x0 + prepared[i].outer_w + gap;
                 }
@@ -1017,7 +1006,7 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
 
         // Draw pill / 3D keycap backgrounds and blit supersampled glyph coverage masks.
         let chip_r = px(4).max(2) as f32;
-        for p in &prepared {
+        for (index, p) in prepared.iter().enumerate() {
             if p.x0 >= right_margin {
                 continue;
             }
@@ -1028,6 +1017,21 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 let chip_y0 = p.text_y0.saturating_sub(pad_y_chip).max(y0 + one);
                 let chip_y1 = (p.text_y0 + p.text_h + pad_y_chip).min(y1.saturating_sub(one)).max(chip_y0 + 2);
                 match style {
+                    ChipStyle::Tab => {
+                        let active = p.tone == Tone::TabActive;
+                        if active {
+                            canvas.fill(p.x0, y0 + px(6), chip_x1, y1 - one, [17, 51, 69]);
+                            canvas.fill(p.x0, y1.saturating_sub(px(3)), chip_x1, y1, ACCENT_LEFT);
+                        }
+                        canvas.tab_icon(look, index.saturating_sub(1), p.x0 + px(13), (y0 + y1) / 2, tone(p.tone));
+                    }
+                    ChipStyle::Switch(on) => canvas.switch(look, p.x0, (y0 + y1) / 2, on),
+                    ChipStyle::Status | ChipStyle::Pool => {
+                        let dot = px(3).max(1);
+                        let cy = (y0 + y1) / 2;
+                        canvas.round_rect(p.x0, cy.saturating_sub(dot), p.x0 + 2 * dot, cy + dot,
+                            dot as f32, tone(p.tone), None);
+                    }
                     ChipStyle::Pill { fill, border } => {
                         canvas.round_rect(p.x0, chip_y0, chip_x1, chip_y1, chip_r, fill, Some((border, one as f32)));
                     }
@@ -1055,8 +1059,13 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 p.text_w,
                 p.text_h,
                 &p.mask,
-                tone(p.tone),
-                right_margin,
+                match (&row.band, p.tone) {
+                    _ if matches!(p.chip, Some(ChipStyle::Pool)) => tone(Tone::Dim),
+                    (Band::Selected, Tone::Value) => ACCENT_LEFT,
+                    (Band::Help, Tone::Text) => [190, 208, 225],
+                    _ => tone(p.tone),
+                },
+                chip_x1,
             );
         }
 
@@ -1079,7 +1088,7 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
     }
 
     if look.border {
-        let card_r = px(8).max(4) as f32;
+        let card_r = px(6).max(2) as f32;
         canvas.apply_card_frame(card_r, one as f32, BORDER, CORNER_BEZEL);
     }
 
@@ -1214,7 +1223,7 @@ mod copy {
 
     use super::{
         Look, MiddleLayout, PLACES, Panel, PanelGrid, Place, SLOTS, Texel, clear_middle_layout,
-        current_slot_number, encode, picture, scale, set_middle_layout, size,
+        corner_look, current_slot_number, encode, picture, scale, set_middle_layout,
     };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
@@ -1324,10 +1333,24 @@ mod copy {
         height: u32,
     ) -> Option<PreparedPanels> {
         let texel = texel(format)?;
+        // The centered menu owns its hit region. On narrow windows the
+        // larger telemetry view can otherwise cover the settings labels.
+        // Keep its state and history; it reappears when the menu closes.
+        let mut menu_left = None;
         let panels: Vec<_> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| prepare_one(host, format, texel, width, height, place))
+            .filter_map(|&place| {
+                let panel = prepare_one(host, format, texel, width, height, place)?;
+                if place == Place::Middle {
+                    menu_left = Some(panel.offset[0]);
+                } else if place == Place::Corner
+                    && !super::corner_visible(menu_left, panel.offset[0], panel.footprint.Footprint.Width)
+                {
+                    return None;
+                }
+                Some(panel)
+            })
             .collect();
         (!panels.is_empty()).then_some(PreparedPanels(panels))
     }
@@ -1368,13 +1391,9 @@ mod copy {
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
-                (s > 0).then(|| Look::menu(s))
+                (s >= 0.5).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => {
-                let look = Look::corner(corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
+            Place::Corner | Place::Top => corner_look(panel, corner_scale(height), width, height, CORNER_INSET),
         };
         if d.number != slot_number {
             let Some((number, picture, grid, look)) = picture(place, d.number, look_of) else {
@@ -1473,7 +1492,7 @@ mod tests {
                 ],
             },
             Row {
-                band: Band::Subhead,
+                band: Band::Subhead { first: 0, visible: 14, total: 14 },
                 spans: vec![span(1, "画面与超分辨率选项", Tone::Dim), span(73, "1/14", Tone::Value)],
             },
         ];
@@ -1510,21 +1529,21 @@ mod tests {
         });
 
         let panel = Panel { columns: 78, rows };
-        let (w, h) = size(&panel, &Look::menu(1));
+        let (w, h) = size(&panel, &Look::menu(1.0));
         assert_eq!(w, 898);
         assert!(h <= 1080, "menu height {h} exceeds 1080");
-        assert_eq!(scale(&panel, 1920, 1080), 1);
-        assert_eq!(scale(&panel, 3840, 2160), 2);
+        assert_eq!(scale(&panel, 1920, 1080), 1.0);
+        assert_eq!(scale(&panel, 3840, 2160), 2.0);
 
-        let pic = raster(&panel, Look::menu(1));
+        let pic = raster(&panel, Look::menu(1.0));
         assert_eq!(pic.width, w);
         assert_eq!(pic.height, h);
         // Exterior corner pixel is the dark rounded-card bezel, while mid-top border is BORDER.
         assert_eq!(pic.pixels[0], CORNER_BEZEL);
         assert_eq!(pic.pixels[(pic.width / 2) as usize], BORDER);
-        // Row y=1 in the middle sits inside the 3px cyan->indigo gradient accent bar.
+        // Row y=1 in the middle sits inside the 3px cyan accent line.
         let mid_accent = pic.pixels[(pic.width + pic.width / 2) as usize];
-        assert!(mid_accent[2] > 200, "expected cyan/indigo top accent bar, got {mid_accent:?}");
+        assert!(mid_accent[2] > 200, "expected cyan top accent bar, got {mid_accent:?}");
     }
 
     #[test]
@@ -1535,10 +1554,12 @@ mod tests {
                 Row {
                     band: Band::Head,
                     spans: vec![
-                        span(0, "60", Tone::Heading),
-                        span(5, "FG 120", Tone::BadgeNow),
-                        span(13, "FPS", Tone::Dim),
-                        span(25, "16.7 ms", Tone::Value),
+                        span(0, "120", Tone::Heading),
+                        span(0, "Output FPS", Tone::Dim),
+                        span(0, "60", Tone::Value),
+                        span(0, "Native FPS", Tone::Dim),
+                        span(0, "16.7", Tone::Text),
+                        span(0, "Frame time (ms)", Tone::Dim),
                     ],
                 },
                 Row {
@@ -1558,6 +1579,33 @@ mod tests {
         let pic = raster(&panel, Look::corner(0.875));
         assert!(pic.width > 200 && pic.height > 80);
         assert_eq!(pic.pixels[0], CORNER_BEZEL);
+    }
+
+    #[test]
+    fn compact_and_full_fit_small_outputs_without_covering_menu_targets() {
+        let mini = Panel {
+            columns: 15,
+            rows: vec![Row { band: Band::Compact, spans: vec![span(0, "101", Tone::Heading)] }],
+        };
+        let full = Panel {
+            columns: 36,
+            rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 26],
+        };
+        for panel in [&mini, &full] {
+            for (w, h) in [(960, 540), (1280, 720), (1920, 1080), (3840, 2160)] {
+                let look = corner_look(panel, 3., w, h, 16).expect("must fit");
+                let (a, b) = size(panel, &look);
+                assert!(look.px(a) + look.px(16) <= w && look.px(b) + look.px(16) <= h);
+            }
+        }
+        let view = raster(&mini, Look::corner(0.875));
+        assert!(view.width <= 175 && view.height <= 60);
+        assert!(corner_visible(None, 14, 371));
+        assert!(corner_visible(Some(191), 14, view.width));
+        assert!(!corner_visible(Some(191), 14, 371));
+        assert!(corner_visible(Some(511), 14, 371));
+        assert_eq!(PLACES[0], Place::Middle);
+        assert_eq!(PLACES[1], Place::Corner);
     }
 
     #[test]
@@ -1587,7 +1635,7 @@ mod tests {
                 },
             ],
         };
-        let (_, grid) = raster_with_grid(&panel, Look::menu(1));
+        let (_, grid) = raster_with_grid(&panel, Look::menu(1.0));
         assert_eq!(grid.rows.len(), 4);
         assert_eq!(grid.spans.len(), 4);
         assert!(grid.spans[1].is_empty());

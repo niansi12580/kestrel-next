@@ -356,7 +356,15 @@ mod windows_gdi {
 
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let count = i32::try_from(utf16.len()).ok()?;
-        let face = face_for(traditional_cjk);
+        static FIGURES: OnceLock<Vec<u16>> = OnceLock::new();
+        static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
+        let face = if weight >= 700 && (text == "FPS" || text.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
+            FIGURES.get_or_init(|| installed(&["Bahnschrift", "Segoe UI"]))
+        } else if text.is_ascii() {
+            LATIN.get_or_init(|| installed(&["Segoe UI"]))
+        } else {
+            face_for(traditional_cjk)
+        };
 
         let ss_h = height_px.saturating_mul(2).max(2);
         let font_px = (((ss_h as f32) * 0.84).round() as i32).max(8);

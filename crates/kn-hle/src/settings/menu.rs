@@ -885,9 +885,12 @@ pub fn on_mouse_move(nx: f32, ny: f32) {
     let Some(layout) = overlay::middle_layout() else {
         return;
     };
-    let Some((_, v)) = layout.panel_uv(nx, ny) else {
+    let Some((u, v)) = layout.panel_uv(nx, ny) else {
         return;
     };
+    if u >= 1.0 - layout.grid.margin_u * 0.6 {
+        return; // The scroll rail is not a setting.
+    }
     let Some(row_idx) = layout.grid.row_at(v) else {
         return;
     };
@@ -924,7 +927,7 @@ fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, n
     if row_idx == 0 {
         if let Some(spans) = layout.grid.spans.first() {
             for (tab_idx, tab_span) in spans.iter().skip(1).take(PAGE_COUNT).enumerate() {
-                if u >= (tab_span.u0 - 0.008) && u <= (tab_span.u1 + 0.008) {
+                if u >= tab_span.u0 && u <= tab_span.u1 {
                     if s.menu.page != tab_idx || s.menu.edit.is_some() {
                         s.menu.page = tab_idx;
                         s.menu.edit = None;
@@ -944,6 +947,23 @@ fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, n
     if (FIRST_ITEM_ROW..FIRST_ITEM_ROW + VISIBLE).contains(&row_idx) {
         let page = s.menu.page;
         let list = items_on_page(s, page);
+        // The narrow track to the right of the rows only navigates. A
+        // click there should never change the option underneath the cursor.
+        if u >= 1.0 - layout.grid.margin_u * 0.6 {
+            if list.len() <= VISIBLE || s.menu.edit.is_some() {
+                return false;
+            }
+            let start = layout.grid.rows[FIRST_ITEM_ROW].0;
+            let Some(&(_, end)) = layout.grid.rows.get(FIRST_ITEM_ROW + VISIBLE - 1) else {
+                return false;
+            };
+            let frac = ((v - start) / (end - start).max(f32::EPSILON)).clamp(0., 1.);
+            let index = (frac * list.len() as f32) as usize;
+            s.menu.cursor[page] = index.min(list.len() - 1);
+            s.menu.top[page] = index.saturating_sub(VISIBLE / 2).min(list.len() - VISIBLE);
+            s.menu.note = None;
+            return true;
+        }
         let target = s.menu.top[page] + (row_idx - FIRST_ITEM_ROW);
         let Some(&item) = list.get(target) else {
             return false;
@@ -1435,6 +1455,15 @@ fn setting_about(def: &kn_game::settings::Setting) -> &str {
     kn_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
+/// Use the option definition, not a translated label. Reflex, frame
+/// generation and other multi-choice items also have an "off" value.
+fn option_tone(opt: &super::Opt) -> Tone {
+    match (opt.def.choices, opt.wanted) {
+        ([off, on], Some(i)) if off.text == "off" && on.text == "on" => Tone::Switch(i == 1),
+        _ => Tone::Value,
+    }
+}
+
 /// Builds the panel for the menu as it stands.
 fn build_panel(s: &State) -> Panel {
     let page = s.menu.page.min(PAGE_COUNT - 1);
@@ -1470,23 +1499,19 @@ fn build_panel(s: &State) -> Panel {
         column += width + tab_gap;
     }
     rows.push(row(Band::Title, title));
-    let about_page = match TABS[page] {
-        MenuTab::Picture => kn_core::i18n::text("menu.page_about.picture"),
-        MenuTab::Controls => kn_core::i18n::lookup("menu.page_about.controls")
-            .unwrap_or("Mouse, keyboard, scope and vehicle controls (saved to controls.ini)"),
-        MenuTab::Untested => kn_core::i18n::text("menu.page_about.untested"),
-    };
     let counter = format!("{}/{}", if list.is_empty() { 0 } else { at + 1 }, list.len());
     let counter_w = kn_core::i18n::display_width(&counter) as u16;
     rows.push(row(
-        Band::Subhead,
+        Band::Subhead { first: top, visible: VISIBLE, total: list.len() },
         vec![
-            span(LABEL_AT, about_page, Tone::Dim),
+            span(LABEL_AT, kn_core::i18n::text("menu.column.item"), Tone::Dim),
+            span(VALUE_AT, kn_core::i18n::text("menu.column.value"), Tone::Dim),
+            span(WHEN_AT, kn_core::i18n::text("menu.column.when"), Tone::Dim),
             span(COLUMNS.saturating_sub(counter_w), counter, Tone::Dim),
         ],
     ));
     let label_max = (VALUE_AT - LABEL_AT - 2) as usize;
-    let value_max = (WHEN_AT - VALUE_AT - 2) as usize;
+    let value_max = (WHEN_AT - VALUE_AT) as usize;
     for slot in 0..VISIBLE {
         let Some(&item) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
@@ -1524,7 +1549,7 @@ fn build_panel(s: &State) -> Panel {
                     }
                     (None, None) => {
                         let val = fit_cols(&opt.display_text(opt.wanted), value_max);
-                        spans.push(span(VALUE_AT, val, Tone::Value));
+                        spans.push(span(VALUE_AT, val, option_tone(opt)));
                         let (w, t) = when_badge(opt.when(s.live));
                         spans.push(span(WHEN_AT, w, t));
                     }
@@ -1565,7 +1590,15 @@ fn build_panel(s: &State) -> Panel {
                     (None, None) => {
                         let cur = ctrl.current_index(s);
                         let val = fit_cols(&ctrl.display_choice_at(s, cur), value_max);
-                        spans.push(span(VALUE_AT, val, Tone::Value));
+                        let tone = if ctrl == ControlItem::DarnerMouse {
+                            s.opts.iter().find(|o| o.def.target == Target::DarnerMouse)
+                                .map_or(Tone::Switch(cur != 0), option_tone)
+                        } else if ctrl.choice_count(s) == 2 {
+                            Tone::Switch(cur != 0)
+                        } else {
+                            Tone::Value
+                        };
+                        spans.push(span(VALUE_AT, val, tone));
                         let (w, t) = when_badge(When::Now);
                         spans.push(span(WHEN_AT, w, t));
                     }
@@ -1620,7 +1653,7 @@ fn build_panel(s: &State) -> Panel {
     };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(LABEL_AT, line, Tone::Text)]));
+        rows.push(row(Band::Help, vec![span(LABEL_AT, line, Tone::Text)]));
     }
     let (status_or_effect, status_tone) = if let Some(note) = &s.menu.note {
         (note.clone(), Tone::Fixed)
@@ -1679,7 +1712,7 @@ fn build_panel(s: &State) -> Panel {
         }
     };
     rows.push(row(
-        Band::Plain,
+        Band::Help,
         vec![span(
             LABEL_AT,
             fit_cols(&status_or_effect, text_width),
@@ -1914,6 +1947,51 @@ mod swallow_tests {
             live: true,
             applied: false,
         }
+    }
+
+    #[test]
+    fn switch_visuals_only_describe_binary_options() {
+        let mut s = full_test_state(std::path::PathBuf::new());
+        for (name, binary) in [
+            ("borderless", true),
+            ("ray_tracing", true),
+            ("reflex", false),
+            ("frame_generation", false),
+        ] {
+            let o = s.opts.iter_mut().find(|o| o.def.key == name).unwrap();
+            assert_eq!(option_tone(o), Tone::Value);
+            for i in [0, 1] {
+                o.wanted = Some(i);
+                assert_eq!(option_tone(o), if binary { Tone::Switch(i == 1) } else { Tone::Value });
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_rail_navigates_without_applying_a_setting() {
+        let mut s = full_test_state(std::path::PathBuf::new());
+        let page = s.menu.page;
+        let len = items_on_page(&s, page).len();
+        let rows = (0..FIRST_ITEM_ROW + VISIBLE)
+            .map(|i| (i as f32 / 20., (i + 1) as f32 / 20.))
+            .collect();
+        let layout = MiddleLayout {
+            rect: [0., 0., 1., 1.],
+            grid: PanelGrid {
+                columns: COLUMNS, base_size: (898, 686), margin_u: 20. / 898., col_w_u: 11. / 898.,
+                rows, spans: vec![],
+            },
+        };
+        let values: Vec<_> = s.opts.iter().map(|o| o.wanted).collect();
+        assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.994, 0.749));
+        assert_eq!((s.menu.top[page], s.menu.cursor[page]), (len - VISIBLE, len - 1));
+        s.menu.edit = Some(1);
+        assert!(!handle_mouse_click_in_layout(&mut s, &layout, 0.994, 0.101));
+        assert_eq!(s.menu.cursor[page], len - 1);
+        s.menu.edit = None;
+        assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.994, 0.101));
+        assert_eq!((s.menu.top[page], s.menu.cursor[page]), (0, 0));
+        assert!(s.opts.iter().map(|o| o.wanted).eq(values));
     }
 
     #[test]

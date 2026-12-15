@@ -161,6 +161,12 @@ pub(crate) fn presents() -> bool {
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
+/// Cumulative extra frames that the active XeSS swap chain actually reported.
+/// A nominal multiplier would also count frames that were skipped.
+pub(crate) fn generated_presents() -> Option<u64> {
+    (SHOWN_EACH.load(Relaxed) > 1).then(|| GENERATED.load(Relaxed))
+}
+
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
