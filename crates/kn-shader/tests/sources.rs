@@ -49,6 +49,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 const SCOPED: &[&str] = &[
     "emit/alike.rs",
+    "emit/bitcode/opt/placement.rs",
     "emit/bitcode/pairs.rs",
     "emit/counted.rs",
     "emit/intersect.rs",
@@ -164,6 +165,10 @@ fn core_reaches_scoped_only_at_known_sites() {
                 continue;
             }
             if trimmed.contains("own_bits::")
+                || trimmed.contains("placement::")
+                || trimmed.contains("mod placement;")
+                || trimmed.contains(".place_shared_values(")
+                || trimmed.contains("::rays_pass(")
                 || trimmed.contains("alike::")
                 || trimmed.contains("rayquery::")
                 || trimmed.contains("self.synthetic(")
@@ -183,6 +188,10 @@ fn core_reaches_scoped_only_at_known_sites() {
     }
 
     let expected_refs: Vec<(String, String)> = vec![
+        ("emit/bitcode/opt.rs", "mod placement;"),
+        ("emit/bitcode/opt.rs", "use placement::{VALUES_MIN_MERGED, VALUES};"),
+        ("emit/bitcode/opt.rs", "pub(crate) use placement::rays_pass;"),
+        ("emit/bitcode/opt.rs", "&& self.place_shared_values(passes, effects.as_deref().expect(\"effects computed\"), least_merged)"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
@@ -200,6 +209,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
+        ("emit/shader.rs", "let passes = passes | super::bitcode::opt::rays_pass(compute, passes);"),
         ("emit/sites.rs", "mod plan;"),
         ("emit/sites.rs", "pub(crate) use plan::note;"),
         ("emit/sites.rs", "plan::substituted(c, native, p)"),
@@ -273,6 +283,10 @@ fn core_reaches_scoped_only_at_known_sites() {
     assert_eq!(
         extract_exports("emit/sites/plan.rs"),
         vec!["fn substituted", "fn note"]
+    );
+    assert_eq!(
+        extract_exports("emit/bitcode/opt/placement.rs"),
+        vec!["const VALUES: u32 = 2048;", "const VALUES_MIN_MERGED: usize = 3000;", "fn rays_pass", "fn place_shared_values"]
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),

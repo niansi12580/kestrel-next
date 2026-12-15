@@ -40,6 +40,10 @@
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+mod placement;
+use placement::{VALUES_MIN_MERGED, VALUES};
+pub(crate) use placement::rays_pass;
+
 use std::hash::{Hash, Hasher};
 
 use super::{
@@ -331,6 +335,7 @@ enum UsageCall {
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 struct Tree {
+    idom: Vec<usize>,
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
@@ -462,7 +467,11 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        self.optimise_placing(passes, VALUES_MIN_MERGED);
+    }
+
+    fn optimise_placing(&mut self, passes: u32, least_merged: usize) {
+        let effects = (passes & (MODULE | VALUES) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
@@ -498,6 +507,12 @@ impl Module {
                     break;
                 }
             }
+        }
+        // Only the measured compute program can set this private pass bit.
+        if passes & VALUES != 0 && self.blocks.len() > 1
+            && self.place_shared_values(passes, effects.as_deref().expect("effects computed"), least_merged)
+        {
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -606,6 +621,7 @@ impl Module {
             children[idom[b]].push(b);
         }
         Tree {
+            idom,
             order,
             children,
             preds,
@@ -2784,14 +2800,14 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    struct Kit {
-        m: Module,
-        b: usize,
-        reads: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) reads: V,
         writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();

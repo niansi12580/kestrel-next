@@ -1,4 +1,28 @@
-# Kestrel-Next 0.20.1 — graphics integration notices
+# Kestrel-Next 0.20.2 — graphics integration notices
+
+## Driving tests (2026-12-15)
+
+- The hardware-gated value-placement pass in `kn-shader` adapts
+  [LarpCity #6596](https://github.com/larpcity/larp/pull/6596)
+  (`38e9c32ae87c14cd51aaf171ab74b21b5cd1aa8a`, GPL-3.0-or-later).
+  Kestrel limits it to one profiled compute program and extends its
+  per-program cache key, not the global optimization mask.
+- The opt-in Gather Classified 3 replacement is specialized from
+  [GLinnik21's implementation](https://github.com/GLinnik21/larp/commit/004e88e2692107423f772c8cdb395134ee71fe8e)
+  ([LarpCity #6812](https://github.com/larpcity/larp/issues/6812),
+  GPL-3.0-or-later). Only class 3 is included.
+- [LarpCity #3969](https://github.com/larpcity/larp/pull/3969)
+  informs the existing car mask and resolve. This version adds
+  a Kestrel-specific generation callback, resource retirement and
+  silhouette protection for the tested FSR 3.1 proxy. AMD binaries
+  are unmodified.
+
+- [VODKA-RDNA v1.4.1-pre.2](https://github.com/VGLALALA/vodka-rdna/releases/tag/v1.4.1-pre.2)
+  informed the use of multiple HUD-free images. Kestrel limits the
+  number of images by the active adapter's budget and waits at reuse
+  when the ring is constrained.
+
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.2).
 
 ## Background mip preparation
 

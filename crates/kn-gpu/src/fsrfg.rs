@@ -45,6 +45,7 @@ use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
+pub(crate) mod proxy_car;
 mod proxy_policy;
 
 /// `FfxApiCreateContextFramegenerationFlags`.
@@ -379,11 +380,18 @@ pub(crate) fn proxy_asked() -> bool {
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
 /// for the run: it owns the swap chain the layer presents to.
 static SWAP_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+// Even an explicitly forced proxy must identify the tested runtime
+// before we may append commands to its interpolation list.
+static TESTED_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the layer's swap chain is AMD's: FSR frame generation is then
 /// given to it rather than generated and paced by the layer.
 pub(crate) fn proxy() -> bool {
     SWAP_CONTEXT.load(Relaxed) != 0
+}
+
+pub(crate) fn tested_proxy() -> bool {
+    proxy() && TESTED_PROXY.load(Relaxed)
 }
 
 /// Hands `swap_chain`, presenting on `queue`, to AMD's frame generation swap chain when it
@@ -467,6 +475,13 @@ pub(crate) fn wrap(
         return Err(None);
     };
     let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+    // Explicit overrides can select other versions, formats, or two
+    // buffers. Do not enable the postpass on an untested proxy layout.
+    // SAFETY: this is the newly wrapped live chain.
+    let tested = provider == proxy_policy::TESTED_SWAP && unsafe { chain.GetDesc1() }.is_ok_and(|d| {
+        d.BufferCount == 3 && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+    });
+    TESTED_PROXY.store(tested, Relaxed);
     SWAP_CONTEXT.store(handle as usize, Relaxed);
     tracing::info!(provider, "FSR frame generation: AMD's swap chain presents and paces the frames");
     Ok(chain)
@@ -479,7 +494,13 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
     let mut handle: ffx::Context = context;
     // SAFETY: the runtime's description and a live context of ours (the
     // swap chain is told to stop calling before it is destroyed).
-    unsafe { (api.dispatch)(&mut handle, params) }
+    let result = unsafe { (api.dispatch)(&mut handle, params) };
+    if result == OK && !params.is_null() {
+        // SAFETY: the runtime owns the dispatch description for the entire
+        // callback. Only a matching, armed generation can read its output.
+        unsafe { proxy_car::generated(context as usize, params) };
+    }
+    result
 }
 
 /// The title's UI planes and the layer's panels for one pair of presents.
@@ -500,7 +521,7 @@ pub(crate) fn set_interface(interface: Option<PresentUi>) {
     *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface.map(Arc::new);
 }
 
-fn wait_for_presents() -> Result<(), u32> {
+pub(crate) fn wait_for_presents() -> Result<(), u32> {
     let mut swap = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
     if swap.is_null() {
         return Ok(());
@@ -686,6 +707,7 @@ pub(crate) struct Context {
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
+    pub(crate) car: Option<proxy_car::Driver>,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
 }
@@ -735,6 +757,9 @@ impl Context {
         match wait_for_presents() {
             Ok(()) => {
                 set_interface(None);
+                if let Some(car) = &self.car {
+                    car.drained();
+                }
                 *CALLBACK_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Err(result) => tracing::warn!(result, "FSR frame generation: AMD's presents could not be drained"),
@@ -836,7 +861,13 @@ impl Context {
             let shadow = crate::fgcar::shadow_on();
             tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: runtime D3D12 car/edge passes active");
         }
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
+        let car = proxy_car::Driver::start(handle as usize, &provider, size, render, format);
+        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, car, memory })
+    }
+
+    /// Only read under SHOWING, after a successful prepare for this Present.
+    pub(crate) fn prepared_id(&self) -> u64 {
+        self.next.load(Relaxed).wrapping_sub(1)
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;

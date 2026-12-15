@@ -61,6 +61,7 @@ pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
 pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
+pub(crate) const SCOPED_RAYS: &str = include_str!("emit/bitcode/opt/placement.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 
 /// The translator's own sources digest, by which translations kept on disk
@@ -128,6 +129,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_INTERSECT,
         SCOPED_PERM,
         SCOPED_COUNTED,
+        SCOPED_RAYS,
     ]
 }
 

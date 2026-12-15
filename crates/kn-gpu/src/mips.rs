@@ -1763,7 +1763,9 @@ impl Store {
         // more than that kept, whatever the heaps' free space says (it counts
         // every pool's holes, which a texture of another size does not fit:
         // #889, and prevents hoarding 15-25+ GB of stale mips on big GPUs).
-        let cap = self.pressure.cap(f, kept_cap());
+        let explicit = kept_cap();
+        let cap = self.pressure.cap(f, explicit);
+        let cap = crate::idle_budget::kept_cap(cap, self.kept_bytes, explicit);
         // Deferred releases still count against DXGI usage for a few
         // frames. Credit them once so the same spike cannot drain the LRU
         // over and over while the GPU finishes a submission.

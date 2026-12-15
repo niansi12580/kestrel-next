@@ -94,6 +94,8 @@ struct Heap<T = ID3D12Heap> {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Reset by allocation. Only the last return starts the idle timer.
+    vacant_since: Option<Instant>,
 }
 
 impl<T> Heap<T> {
@@ -199,6 +201,7 @@ impl<T: Clone> Pool<T> {
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.vacant_since = None;
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
@@ -287,7 +290,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, vacant_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -335,6 +338,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        if h.empty() {
+            h.vacant_since = Some(Instant::now());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -342,13 +348,56 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    release_empty(kind, released);
+}
+
+// The driver's Release and our accounting are always outside POOLS.
+fn release_empty(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Spare reclamation is opportunistic. Keep the normal spare whenever
+/// growth is unavailable, when it was used in the last two seconds, or
+/// when even one tile or buffer remains live. Never compact a used heap.
+fn take_idle<T>(pool: &mut Pool<T>, now: Instant) -> Option<Heap<T>> {
+    if !matches!(pool.creation, HeapCreation::Ready(_)) {
+        return None;
+    }
+    for slot in &mut pool.heaps {
+        if let Some(h) = slot.as_ref()
+            && h.empty()
+            && h.free.len() == 1
+            && h.free.get(&0) == Some(&HEAP)
+            && h.vacant_since.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
+        {
+            return slot.take();
+        }
+    }
+    None
+}
+
+/// One per memory domain and report at most. Do not serialize the
+/// submitter behind an allocator or run driver code under its lock.
+pub(crate) fn retire_idle(card: bool, pc: bool, now: Instant) -> (u64, u64) {
+    let Ok(mut tables) = POOLS.try_lock() else { return (0, 0) };
+    let gpu = card.then(|| take_idle(&mut tables[Kind::Card as usize], now)).flatten();
+    let cpu = pc.then(|| {
+        [Kind::Upload, Kind::ReadBack, Kind::Shared].into_iter().find_map(|kind| {
+            take_idle(&mut tables[kind as usize], now).map(|heap| (kind, heap))
+        })
+    }).flatten();
+    drop(tables);
+    let bytes = (gpu.as_ref().map_or(0, |_| HEAP), cpu.as_ref().map_or(0, |_| HEAP));
+    release_empty(Kind::Card as usize, gpu);
+    if let Some((kind, heap)) = cpu {
+        release_empty(kind as usize, Some(heap));
+    }
+    bytes
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -558,6 +607,34 @@ mod tests {
 
     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
 
+    #[test]
+    fn only_idle_whole_spares_can_leave_a_ready_pool() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3);
+        let mut pool = Pool {
+            heaps: vec![Some(Heap {
+                heap: 42u8, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP,
+                vacant_since: Some(now),
+            })],
+            creation: HeapCreation::Ready(0),
+        };
+        assert!(take_idle(&mut pool, now).is_none());
+        assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Existing(42, 0, 0)));
+        assert!(pool.heaps[0].as_ref().unwrap().vacant_since.is_none());
+        assert!(take_idle(&mut pool, later).is_none());
+        let h = pool.heaps[0].as_mut().unwrap();
+        h.free_bytes = HEAP;
+        h.vacant_since = Some(now);
+        assert!(take_idle(&mut pool, later).is_none(), "free range incomplete");
+        pool.heaps[0].as_mut().unwrap().free = BTreeMap::from([(0, HEAP)]);
+        pool.creation = HeapCreation::Cooling(1, now);
+        assert!(take_idle(&mut pool, later).is_none(), "OOM fallback needs its spare");
+        pool.creation = HeapCreation::Ready(2);
+        assert_eq!(take_idle(&mut pool, later).unwrap().heap, 42);
+        assert!(take_idle(&mut pool, later).is_none());
+        assert!(pool.heaps[0].is_none());
+    }
+
     fn unexpected_clock() -> Instant {
         panic!("this heap state should not need a clock read")
     }
@@ -621,7 +698,7 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_retry_and_refusal() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: BTreeMap::new(), free_bytes: 0 })],
+            heaps: vec![Some(Heap { heap: 17u8, free: BTreeMap::new(), free_bytes: 0, vacant_since: None })],
             creation: HeapCreation::Ready(0),
         };
         let reuse = |pool: &mut Pool<u8>| {

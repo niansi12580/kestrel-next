@@ -38,7 +38,8 @@ struct ResolveSettings {
     has_hudless: u32,
     hud_in_picture: u32,
     zoom: f32,
-    pad: [u32; 2],
+    hold_rim: u32,
+    pad: u32,
 }
 const SETTINGS: u32 = (size_of::<ResolveSettings>() / 4) as u32;
 const _: () = assert!(size_of::<ResolveSettings>() == 80);
@@ -59,13 +60,17 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
-fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+fn shared(device: &ID3D12Device, inplace: bool) -> Result<&'static Shared, String> {
+    static COPIED: OnceLock<Result<Shared, String>> = OnceLock::new();
+    static IN_PLACE: OnceLock<Result<Shared, String>> = OnceLock::new();
+    let slot = if inplace { &IN_PLACE } else { &COPIED };
+    slot.get_or_init(|| Shared::new(device, inplace)).as_ref().map_err(Clone::clone)
 }
 
+const IN_PLACE_SOURCE: &str = concat!("#define KN_RESOLVE_IN_PLACE 1\n", include_str!("resolve.hlsl"));
+
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    fn new(device: &ID3D12Device, inplace: bool) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -129,7 +134,8 @@ impl Shared {
             })
         }
         .map_err(|e| format!("its heap ({e})"))?;
-        let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        let source = if inplace { IN_PLACE_SOURCE } else { SOURCE };
+        let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("resolve shader did not compile ({e})"))?;
         // SAFETY: live root signature and shader bytecode through the call.
         let pipeline = unsafe {
@@ -218,12 +224,13 @@ pub(crate) struct Frame<'a> {
     pub car_fix: bool,
     pub shadow_fix: bool,
     pub edge_fix: bool,
+    pub hold_rim: bool,
 }
 
 pub(crate) struct Resolve {
     size: [u32; 2],
     format: DXGI_FORMAT,
-    gen_copy: ID3D12Resource,
+    gen_copy: Option<ID3D12Resource>,
     prev_scene: ID3D12Resource,
     prev_valid: bool,
     fov_before: Option<f32>,
@@ -234,16 +241,34 @@ unsafe impl Send for Resolve {}
 
 impl Resolve {
     pub(crate) fn new(size: [u32; 2], format: DXGI_FORMAT) -> Result<Resolve, String> {
+        Self::make(size, format, false)
+    }
+
+    pub(crate) fn new_proxy(size: [u32; 2], format: DXGI_FORMAT) -> Result<Resolve, String> {
+        Self::make(size, format, true)
+    }
+
+    fn make(size: [u32; 2], format: DXGI_FORMAT, inplace: bool) -> Result<Resolve, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let view_format = non_srgb(format);
         if !usable(&host.device, view_format) {
             return Err(format!("format {} does not support shader sample + typed UAV store", view_format.0));
         }
-        shared(&host.device)?;
+        if inplace {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: view_format, ..Default::default() };
+            // SAFETY: feature query writes the given structure only.
+            let result = unsafe {
+                host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+            };
+            if result.is_err() || support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 == 0 {
+                return Err("proxy format does not support typed UAV load".into());
+            }
+        }
+        shared(&host.device, inplace)?;
         Ok(Resolve {
             size,
             format: view_format,
-            gen_copy: srv_texture(size, view_format, "generated frame copy")?,
+            gen_copy: if inplace { None } else { Some(srv_texture(size, view_format, "generated frame copy")?) },
             prev_scene: srv_texture(size, view_format, "previous scene copy")?,
             prev_valid: false,
             fov_before: None,
@@ -265,7 +290,7 @@ impl Resolve {
     pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Option<Table>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
-        let shared = shared(device)?;
+        let shared = shared(device, self.gen_copy.is_none())?;
         if f.display_size != self.size {
             return Err(format!("display size {:?} does not match resolve {:?}", f.display_size, self.size));
         }
@@ -318,7 +343,8 @@ impl Resolve {
                 has_hudless: u32::from(has_hudless),
                 hud_in_picture: u32::from(hud_in_picture),
                 zoom: frame_zoom,
-                pad: [0; 2],
+                hold_rim: u32::from(car_active && f.hold_rim && !hud_in_picture),
+                pad: 0,
             };
 
             let held = shared.tables.take().ok_or("every resolve descriptor table is still in flight")?;
@@ -346,7 +372,7 @@ impl Resolve {
                 // SAFETY: live resource and descriptor slot owned by `held`.
                 unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), cpu(at)) };
             };
-            srv(&self.gen_copy, self.format, 0);
+            srv(self.gen_copy.as_ref().unwrap_or(&self.prev_scene), self.format, 0);
             srv(&self.prev_scene, self.format, 1);
             srv(curr_scene, self.format, 2);
             srv(f.backbuffer, self.format, 3);
@@ -357,15 +383,20 @@ impl Resolve {
             let uav_barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
             // SAFETY: open command list; resources start and end in their documented states.
             unsafe {
-                list.ResourceBarrier(&[
-                    transition(f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(&self.gen_copy, REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(&self.gen_copy, f.output);
-                list.ResourceBarrier(&[
-                    transition(f.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&self.gen_copy, D3D12_RESOURCE_STATE_COPY_DEST, REST),
-                ]);
+                if let Some(copy) = self.gen_copy.as_ref() {
+                    list.ResourceBarrier(&[
+                        transition(f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(copy, REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(copy, f.output);
+                    list.ResourceBarrier(&[
+                        transition(f.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, REST),
+                    ]);
+                } else {
+                    // The SDK wrote this UAV immediately before this pass.
+                    list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                }
                 list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
                 list.SetComputeRootSignature(&shared.root);
                 list.SetPipelineState(&shared.pipeline);
@@ -404,6 +435,9 @@ mod tests {
     /// cleanly under `cs_5_1`.
     #[test]
     fn resolve_pass_compiles() {
+        let inplace = crate::host::compile(IN_PLACE_SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("in-place resolve shader did not compile: {e}"));
+        assert!(!inplace.is_empty());
         let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .unwrap_or_else(|e| panic!("resolve shader did not compile: {e}"));
         assert!(!code.is_empty(), "resolve shader compiled to nothing");

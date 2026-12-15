@@ -111,7 +111,7 @@ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_
 /// between the lists that use them: the two they are shown from, a copy
 /// where a picture has the window's size and nothing lies over it, a draw
 /// where not.
-const PICTURE_REST: D3D12_RESOURCE_STATES =
+pub(crate) const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 /// The state our copies of the planes over the picture are in between the
@@ -994,6 +994,25 @@ const STAMP_SHOW: usize = 1;
 /// the card (total, longest).
 static STAMPED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 
+mod proxy_ring;
+
+/// Record exactly the private slot that is passed to the proxy, returning
+/// each texture to its state of rest for the next use.
+fn copy_proxy_color(list: &ID3D12GraphicsCommandList, source: &ID3D12Resource, copy: &ID3D12Resource) {
+    // SAFETY: open prepare list, distinct matching textures from the current ring.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        list.CopyResource(copy, source);
+        list.ResourceBarrier(&[
+            transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        ]);
+    }
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
@@ -1001,7 +1020,7 @@ struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     /// The proxy reads this at Present, after the prepare list has run.
-    proxy_hudless: Option<ID3D12Resource>,
+    proxy_hudless: Option<proxy_ring::Ring>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
@@ -1371,7 +1390,7 @@ impl Presenting {
             p.made_for == key
                 && p.generated.len() == count
                 && p.over_for == over_for
-                && (proxy_hudless.is_none() || p.proxy_hudless.is_some())
+                && proxy_hudless.is_none_or(|src| p.proxy_hudless.as_ref().is_some_and(|ring| ring.matches(src)))
         }) {
             return Some(p.clone());
         }
@@ -1389,9 +1408,7 @@ impl Presenting {
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         let proxy_hudless = if let Some(source) = proxy_hudless {
-            // SAFETY: a live copy of the title's picture before the UI composite.
-            let desc = unsafe { source.GetDesc() };
-            Some(texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?)
+            Some(proxy_ring::Ring::make(source)?)
         } else {
             None
         };
@@ -1406,6 +1423,14 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
+        // The presenter's own fence covers our lists, not proxy reads.
+        // Drain only when changing size, format or the set of overlays.
+        if self.pictures.as_ref().is_some_and(|p| p.proxy_hudless.is_some())
+            && let Err(code) = crate::fsrfg::wait_for_presents()
+        {
+            tracing::warn!(code, "FSR proxy: keep previous HUD-less ring after drain failure");
+            return None;
+        }
         let made = Arc::new(Pictures { kept, generated, proxy_hudless, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
@@ -1878,6 +1903,18 @@ fn queue_shown(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
+    let proxy_copy = if amd_path && hudless.is_some() {
+        match pictures.proxy_hudless.as_ref().map(proxy_ring::Ring::next) {
+            Some(Ok(copy)) => Some(copy),
+            Some(Err(code)) => {
+                tracing::warn!(code, "FSR proxy: skipped HUD-less reuse after drain failure");
+                return aside(p, failed);
+            }
+            None => return aside(p, failed),
+        }
+    } else {
+        None
+    };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     if amd_path && feature.is_none() {
         p.pause_fsr_proxy();
@@ -1933,16 +1970,8 @@ fn queue_shown(
                 }
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
-                if let (Some(source), Some(copy)) = (&hudless, &pictures.proxy_hudless) {
-                    list.ResourceBarrier(&[
-                        transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                        transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                    ]);
-                    list.CopyResource(copy, source);
-                    list.ResourceBarrier(&[
-                        transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                        transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    ]);
+                if let (Some(source), Some(copy)) = (&hudless, proxy_copy) {
+                    copy_proxy_color(list, source, copy);
                 } else if !amd_path && let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
                         hudless,
@@ -1993,7 +2022,7 @@ fn queue_shown(
                             right,
                             forward,
                             hudless: if amd_path {
-                                hudless.as_ref().and(pictures.proxy_hudless.as_ref())
+                                proxy_copy
                             } else {
                                 hudless.as_ref()
                             },
@@ -2113,6 +2142,32 @@ fn queue_shown(
         }
         p.proxy_rect = Some(rect);
         drop(presenting);
+        // Keep SHOWING through the entire synchronous generation callback.
+        // No Present lock, raw pointer to a Rust frame or swap-chain buffer
+        // survives Present. Unsupported formats/layouts use the original path.
+        if let Some(feature) = &feature
+            && let Of::Fsr(context) = &feature.of
+            && let Some(driver) = &context.car
+        {
+            let inputs = crate::fsrfg::proxy_car::Inputs {
+                frame: context.prepared_id(),
+                depth: inputs.copies.depth.clone(),
+                vectors: inputs.copies.vectors.clone(),
+                back: pictures.kept.clone(),
+                hudless: proxy_copy.cloned(),
+                separate_ui: !over.is_empty(),
+                display: display_size,
+                rect,
+                render: inputs.render,
+                vectors_size: inputs.vectors_size,
+                vectors_scale: inputs.vectors_scale,
+                inverted: inputs.depth_inverted,
+                fov: inputs.fov,
+                reset,
+                exact_picture: size == display_size && proxy_viewport.is_none() && !crate::planes::exposure_active(),
+            };
+            return Some(driver.present(host, inputs, || present_on(&chain, None)));
+        }
         return Some(present_on(&chain, None));
     }
     // All of them for the pacer, the first due now and the others and the

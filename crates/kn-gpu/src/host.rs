@@ -2627,6 +2627,7 @@ fn create() -> windows::core::Result<Host> {
                 "host device: shaders translated for waves of this many lanes"
             );
             kn_shader::emit::set_host_max_wave(max);
+            crate::drive::configure(generation, dual_native);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -10423,6 +10424,14 @@ impl Host {
         Ok(())
     }
 
+    /// AMD's non-async interpolation list is submitted on the same direct
+    /// queue that wrapped the swap chain. Signal *after* its Present; the
+    /// earlier prepare/show fences cannot retire callback descriptors.
+    pub(crate) fn after_proxy(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: a live fence owned by the proxy car pass and a live queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) }
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -15196,6 +15205,7 @@ impl Meter {
             );
             let line_frames = window.frames as f64;
             submit_scratch::report(line_frames);
+            crate::idle_budget::report(memory, video.map(|[v, _]| (v[0], v[1])));
             crate::staging::report(memory.map(|(physical, _)| physical));
             crate::listfast::line(line_frames);
             crate::barriers::coalesce_line(line_frames);

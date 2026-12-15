@@ -81,6 +81,8 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+mod drive;
+mod idle_budget;
 mod threadcpu;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;

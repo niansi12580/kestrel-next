@@ -41,7 +41,8 @@ cbuffer ResolveSettings : register(b0)
     uint HasHudless;
     uint HudInPicture;
     float Zoom;
-    uint2 Pad;
+    uint HoldRim;
+    uint Pad;
 }
 
 static const int ZoomBits = 16;
@@ -209,12 +210,21 @@ void main(uint2 iPxPos : SV_DispatchThreadID)
     float fOnlyPrevious = 0.0f;
     float fOnlyCurrent = 0.0f;
     float fShadowZone = 0.0f;
+    float rim = 0.0f;
 
     if (CarFix != 0u)
     {
         const float2 fieldHere = LoadField(iRenderPx);
         const float carNowHere = Carness(fieldHere.x);
         const float carPrevHere = Carness(fieldHere.y);
+        // The low-resolution stencil and the full-resolution silhouette can
+        // disagree by a row. Both fields must mark this location, and the
+        // local vector must actually move: leave static interiors alone.
+        if (HoldRim != 0u && carNowHere > 0.0f && carPrevHere > 0.0f)
+        {
+            const float2 deltaPx = abs(halfMv * float2(RectSize));
+            rim = smoothstep(1.0f, 4.0f, max(deltaPx.x, deltaPx.y));
+        }
         onCarAtHalf = min(
             IsUvInside(fUv + halfMv) ? CarAt(fUv + halfMv, 1u) : 0.0f,
             IsUvInside(fUv - halfMv) ? CarAt(fUv - halfMv, 0u) : 0.0f);
@@ -309,13 +319,19 @@ void main(uint2 iPxPos : SV_DispatchThreadID)
     }
 
     // Leave interior non-car pixels bit-identical to stock FSR 3.1's output.
-    if (fOnlyPrevious <= 0.0f && fOnlyCurrent <= 0.0f && fShadowZone <= 0.0f
+    if (rim <= 0.0f && fOnlyPrevious <= 0.0f && fOnlyCurrent <= 0.0f && fShadowZone <= 0.0f
         && fEdgeToPrev <= 0.0f && fEdgeToCurr <= 0.0f && fEdgeFade <= 0.0f)
     {
         return;
     }
 
+#ifdef KN_RESOLVE_IN_PLACE
+    // Exactly this thread's pixel; every neighbour read uses a different,
+    // immutable input texture. Ordering against the SDK is a UAV barrier.
+    const float4 base4 = Output[iPxPos];
+#else
     const float4 base4 = GenCopy.Load(int3(iPxPos, 0));
+#endif
     const float3 baseColor = base4.rgb;
     float3 color = baseColor;
 
@@ -365,6 +381,27 @@ void main(uint2 iPxPos : SV_DispatchThreadID)
             + fCurrOnly * (fCurr * (1.0f - fPrev))
             + fAsIs * ((1.0f - fPrev) * (1.0f - fCurr));
         color = lerp(fShadowed, fAsIs, fEdgeFade);
+    }
+
+    // Chase-camera occlusion: a bumper row can be assigned the road's
+    // vector. Trust it at its actual display pixel only when BOTH real
+    // scenes agree, an opposing warp crosses a colour edge, and at least
+    // one warp confirms that colour. Do not freeze moving road detail.
+    if (rim > 0.0f && !bPosOutside && !bNegOutside)
+    {
+        const float3 a = PrevScene.Load(int3(iPxPos, 0)).rgb;
+        const float3 b = CurrScene.Load(int3(iPxPos, 0)).rgb;
+        const float3 diff = abs(a - b);
+        const float same = 1.0f - smoothstep(0.008f, 0.035f, max(diff.x, max(diff.y, diff.z)));
+        const float3 stable = 0.5f * (a + b);
+        const float3 p = abs(fPrevColor - stable);
+        const float3 c = abs(fCurrColor - stable);
+        const float oldError = max(p.x, max(p.y, p.z));
+        const float newError = max(c.x, max(c.y, c.z));
+        const float best = min(oldError, newError);
+        const float crossing = smoothstep(0.04f, 0.14f, max(oldError, newError) - best);
+        const float confirmed = 1.0f - smoothstep(0.04f, 0.12f, best);
+        color = lerp(color, stable, rim * same * crossing * confirmed);
     }
 
     // Protect composited HUD pixels where Backbuffer differs from HUDLess.
