@@ -132,6 +132,11 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 ## FAQ
 
+- **How do I enter Focus without moving? (0.20.4)**
+  - On foot, press `Shift + Ctrl` together. Previously, the sprint check suppressed the left stick click when standing still. Shift alone still waits for movement; Ctrl alone still works as before.
+  - With the default mouse and keyboard layout, press `T` as a one-key alternative while the game has captured the mouse. The prompt may still show Shift and Ctrl. The shortcut is inactive in vehicles and menus.
+  - If you already use a custom `bindings.ini`, its assignments take priority. Add `Focus = T` on a separate line with an unused key if you want the shortcut. Do not replace the rest of your bindings. Restart the game after editing.
+
 - **Why does the Chinese candidate list no longer pop up when I move? (0.20.3)**
   - On Windows, the game window now uses direct English keyboard input when it gets focus with a Chinese input method. It prefers an already loaded English layout; if only Chinese is loaded, it temporarily detaches composition from this window. The taskbar may still say Chinese. Alt+Tab away or close the game to release this behavior. This does not install a keyboard or change your interface language, bindings or saved settings.
   - Want the original IME behavior for text entry? Run `.\start-kestrel-next.cmd -KeepIme` for one launch (direct EXE: `KN_KEEP_IME=1`). Other keyboard languages and Wine keep their previous behavior.

@@ -280,6 +280,7 @@ LB = Tab
 RB = Q
 LS = Shift
 RS = Ctrl, Mouse3
+Focus = T
 Menu = Esc
 View = V
 DpadUp = Up
@@ -341,6 +342,7 @@ impl FlightBinds {
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
+    focus: Vec<u8>,
     horn: Vec<u8>,
     radio_wheel: Vec<u8>,
     headlights: Vec<u8>,
@@ -437,6 +439,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.axes[index].extend(keys);
         } else {
             match out.to_ascii_lowercase().as_str() {
+                "focus" => b.focus.extend(keys),
                 "phone" => b.buttons.extend(keys.into_iter().map(|k| (k, UP))),
                 "horn" => b.horn.extend(keys),
                 "radiowheel" | "radio_wheel" => b.radio_wheel.extend(keys),
@@ -1812,6 +1815,33 @@ fn mouse_pad_for_seat(b: &Bindings, driving: bool, flying: bool, mouse_stick: bo
     pad
 }
 
+/// A single input can press both stick buttons on the same poll. Keep
+/// this separate from normal LS/RS binds: no vehicle horn, menu actions
+/// or changes to the individual Shift and Ctrl prompts. A custom file
+/// without a Focus entry keeps its existing assignments.
+fn focus_shortcut(
+    b: &Bindings,
+    keys: &[KeyState],
+    mouse_mask: u32,
+    seat: VehicleSeat,
+    gameplay: bool,
+) -> u32 {
+    if gameplay
+        && seat == VehicleSeat::None
+        && b.focus.iter().any(|&vk| {
+            if matches!(vk, 1..=6) {
+                mouse_mask & (1 << vk) != 0
+            } else {
+                keys.iter().any(|k| same_key(vk, k.virtual_key))
+            }
+        })
+    {
+        LEFT_STICK | RIGHT_STICK
+    } else {
+        0
+    }
+}
+
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
@@ -1939,6 +1969,13 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let left_x = super::mouse::filter_vehicle_steering(k.left_x, steer_active);
 
     let mut buttons = k.buttons | m.buttons | wheel_btns;
+    buttons |= focus_shortcut(
+        &BINDINGS,
+        keys,
+        held_latched,
+        seat,
+        active_capture && !game_menu_open && !settings_open && !map_open && !wheel_open,
+    );
     let mut left_trigger = left_trigger;
     let mut right_trigger = right_trigger;
     if map_open {
@@ -2159,6 +2196,38 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad_with(&w, &defaults, false, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn focus_shortcut_emits_both_clicks_only_in_on_foot_gameplay() {
+        let b = parse(DEFAULT_BINDINGS).unwrap();
+        let click = LEFT_STICK | RIGHT_STICK;
+        assert_eq!(b.focus.as_slice(), b"T");
+        for seat in [VehicleSeat::Driver, VehicleSeat::Passenger, VehicleSeat::AircraftPilot] {
+            assert_eq!(focus_shortcut(&b, &held(b"T"), 0, seat, true), 0);
+        }
+        let foot = VehicleSeat::None;
+        assert_eq!(focus_shortcut(&b, &held(b"T"), 0, foot, false), 0);
+        for (keys, expected) in [(b"".as_slice(), 0), (b"T", click), (b"T", click), (b"", 0)] {
+            assert_eq!(focus_shortcut(&b, &held(keys), 0, foot, true), expected);
+        }
+        // Having the second mouse button held must not hide the shortcut.
+        assert_eq!(focus_shortcut(&b, &held(b"T"), 1 << 2, foot, true), click);
+        assert_eq!(focus_shortcut(&b, &held(b"W"), 1 << 2, foot, true), 0);
+    }
+
+    #[test]
+    fn focus_shortcut_does_not_claim_t_from_custom_bindings() {
+        let foot = VehicleSeat::None;
+        let custom = parse("Y = T\nLS = Shift\nRS = Ctrl\n").unwrap();
+        assert_eq!(focus_shortcut(&custom, &held(b"T"), 0, foot, true), 0);
+        assert_eq!(stand_in_pad_with(&held(b"T"), &custom, false, foot).buttons, Y);
+        let opt = parse("Focus = U, Mouse5\n").unwrap();
+        assert_eq!(focus_shortcut(&opt, &held(b"T"), 0, foot, true), 0);
+        assert_eq!(focus_shortcut(&opt, &held(b"U"), 0, foot, true), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(focus_shortcut(&opt, &[], 1 << 6, foot, true), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(focus_shortcut(&opt, &[], 1 << 2, foot, true), 0);
+        assert!(parse("Focus = None").unwrap().focus.is_empty());
     }
 
     #[test]
