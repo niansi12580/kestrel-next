@@ -71,7 +71,12 @@ param(
     [ValidateSet('auto', 'legacy')]
     [string]$NvidiaCache = 'auto',
     [switch]$MipAhead,
-    [switch]$NoMipAhead
+    [switch]$NoMipAhead,
+    [switch]$NoDriveFixes,
+    [switch]$NoDriveRays,
+    [switch]$NoProxyCar,
+    [switch]$NoIdleBudget,
+    [switch]$DriveGather
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,6 +88,9 @@ if (-not $PSBoundParameters.ContainsKey('Language')) {
     elseif ($env:LARP_LANGUAGE) { $Language = $env:LARP_LANGUAGE }
 }
 
+if ($DriveGather -and $NoDriveFixes) {
+    throw 'Choose either -DriveGather or -NoDriveFixes, not both.'
+}
 if ($MipAhead -and $NoMipAhead) {
     throw 'Choose either -MipAhead or -NoMipAhead, not both.'
 }
@@ -331,7 +339,7 @@ public static class KnNativeDisplay {
     }
 }
 
-Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:LARP_MIP_AHEAD, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
+Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:LARP_MIP_AHEAD, Env:LARP_DRIVE_RAYS, Env:LARP_DRIVE_GATHER, Env:LARP_PROXY_CAR, Env:LARP_FG_HUD_RING, Env:LARP_IDLE_BUDGET, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -notmatch '^KN_AMBIENT(?:_|$)' } | ForEach-Object {
         Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
     }
@@ -378,6 +386,13 @@ if ($DlssPreset)                         { $envVars['KN_DLSS_PRESET']       = $D
 if ($PacingTrace)                        { $envVars['KN_PACING_TRACE']      = '1' }
 # Native desktop runs enable mip preparation automatically. Do not
 # pin the setting in F10 or change the active GPU's cache policy.
+# These options affect this process only. Hardware eligibility belongs to
+# the actual D3D12 adapter; no new switch modifies stored F10 preferences.
+if ($NoDriveFixes -or $NoDriveRays)      { $envVars['KN_DRIVE_RAYS']       = '0' }
+if ($NoDriveFixes -or $NoProxyCar)       { $envVars['KN_PROXY_CAR']        = '0' }
+if ($NoDriveFixes)                       { $envVars['KN_FG_HUD_RING']      = '0' }
+if ($NoDriveFixes -or $NoIdleBudget)     { $envVars['KN_IDLE_BUDGET']      = '0' }
+if ($DriveGather)                        { $envVars['KN_DRIVE_GATHER']     = '1' }
 if ($NoMipAhead)                         { $envVars['KN_MIP_AHEAD']         = '0' }
 elseif ($MipAhead)                       { $envVars['KN_MIP_AHEAD']         = '1' }
 if ($UploadGrace)                        { $envVars['KN_UPLOAD_GRACE']      = '1' }

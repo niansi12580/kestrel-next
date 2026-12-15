@@ -812,6 +812,24 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
+            // A requested launch flag is not proof the installed pipeline
+            // uses it. Report the two actual post-cache bytecodes, including
+            // fallback to the original translation. No per-draw work.
+            let cs = stages[0].0;
+            if matches!(cs.hash.as_str(), "39f0e9aeb156a61c" | "915ed81ea580a276")
+                && crate::perf_flags::pacing_trace()
+            {
+                let code = dxil(0);
+                tracing::info!(
+                    hash = %cs.hash,
+                    bytes = code.len(),
+                    dxil = %&blake3::hash(code).to_hex()[..16],
+                    rules = %&blake3::Hash::from_bytes(kn_shader::emit::rules_for(&cs.container)).to_hex()[..16],
+                    replaced = cs.translated().is_some_and(|t| t.replaced),
+                    pipeline = %name,
+                    "drive focus: compute pipeline ready"
+                );
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,

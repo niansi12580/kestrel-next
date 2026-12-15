@@ -132,6 +132,12 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 ## FAQ
 
+- **What changed in 0.20.2?**
+  - On native Windows with an RX 7000 and the normal dual-wave mode, the translator can share repeated calculations in one driving compute shader. Its own cache key changes; keep your existing cache. This doesn't change the resolution, LOD, ray tracing or frame generation settings.
+  - When FSR 3.1.6 frame generation is already active on the supported RX 7000 path (3.1.7 proxy, three SDR buffers), a car and shadow correction runs on **generated frames only**. The proxy rotates HUD-free inputs according to available memory. Unsupported inputs, transitions and tight budgets fall back to ordinary interpolation. This targets trails at speed, not super resolution. Check for `FSR proxy car: progress` and an increasing `resolved` count in the play log.
+  - Under system memory pressure or when a local video budget of up to 9 GiB gets tight, the runtime can release idle resources. It does not evict live allocations or change texture settings. VR and Wine keep the previous automatic paths.
+  - For one launch, use `.\start-kestrel-next.cmd -NoDriveFixes` to compare against the previous behavior. Use `-NoDriveRays`, `-NoProxyCar` or `-NoIdleBudget` to isolate one change. `-DriveGather` separately enables an experimental fog/cloud shader (class 3 only, off by default); relaunch without it if you see a change in lighting. None of these options turns on frame generation.
+
 - **What changed in 0.20.1?**
   - On native Windows outside VR, one background worker prepares destination textures for streamed mip levels. Copy commands, barriers and frame presentation stay on their original paths. If memory is tight, a request is late or the queue fills, the existing on-demand path still handles the texture. No cache reset or settings change is required.
   - To compare with 0.20.0 for one launch, use `.\start-kestrel-next.cmd -NoMipAhead` (direct launch: `KN_MIP_AHEAD=0`). Start normally to restore automatic selection. Add `-PacingTrace` for the `mip ahead window` counters. VR and Wine keep on-demand creation.

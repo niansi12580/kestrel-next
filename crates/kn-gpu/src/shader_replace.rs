@@ -191,6 +191,9 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    if drive_gather() {
+        hash.update(b"drive-gather-3");
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -269,6 +272,27 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
         return file.wide.as_deref();
     }
     Some(file)
+}
+
+fn use_file(path: &Path, include_gather: bool) -> bool {
+    include_gather || path.file_stem().is_none_or(|name| name != "915ed81ea580a276.compute")
+}
+
+#[test]
+fn drive_gather_filters_only_the_profiled_class() {
+    for ext in ["dxil", "interface", "views"] {
+        let name = format!("915ed81ea580a276.compute.{ext}");
+        assert!(!use_file(Path::new(&name), false));
+        assert!(use_file(Path::new(&name), true));
+    }
+    for other in ["915ed81ea580a276.pixel.dxil", "8bbcbda6008eaa37.compute.dxil", "39f0e9aeb156a61c.compute.dxil"] {
+        assert!(use_file(Path::new(other), false));
+    }
+}
+
+fn drive_gather() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KN_DRIVE_GATHER").is_ok_and(|s| s.trim() == "1"))
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -459,6 +483,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    // Exclude the optional class before loading sidecars and wide-heap
+    // variants. Off means exactly the previous 87 usable replacements.
+    let include_gather = drive_gather();
+    paths.retain(|path| use_file(path, include_gather));
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);

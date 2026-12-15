@@ -306,6 +306,9 @@ impl Staging {
     pub(crate) fn default_keep_arenas() -> Retention {
         let compact = crate::host::compact_memory();
         let keep = keep_arenas(compact, crate::host::low_ram_host(), PRESSURE.load(Relaxed));
+        // An existing compact profile still wins. For other hosts release
+        // spare tails only; the current arena is not made eligible here.
+        let keep = if crate::idle_budget::ram_tight() { keep.min(2) } else { keep };
         Retention { keep, compact, grace: compact && keep == 2 && grace_enabled() }
     }
 

@@ -112,7 +112,25 @@ pub(crate) struct RecordInputs<'a> {
     pub reset: bool,
 }
 
+impl Flight {
+    pub(crate) fn marked(&self) -> bool { self._mask_table.is_some() }
+    pub(crate) fn resolved(&self) -> bool { self._resolve_table.is_some() }
+}
+
 impl State {
+    /// Committed resources and shared pipelines are prepared off the Present
+    /// thread. The generation callback will not compile shaders or resize.
+    pub(crate) fn for_proxy(render: [u32; 2], size: [u32; 2], format: DXGI_FORMAT) -> Result<Self, String> {
+        Ok(Self {
+            mask: Some(mask::Mask::new(render)?),
+            resolve: Some(resolve::Resolve::new_proxy(size, format)?),
+        })
+    }
+
+    pub(crate) fn has_stencil(format: DXGI_FORMAT) -> bool {
+        mask::plane_views(format).is_some()
+    }
+
     pub(crate) fn reset(&mut self) {
         if let Some(m) = &mut self.mask {
             m.reset();
@@ -126,8 +144,23 @@ impl State {
     /// (`resolve.hlsl`) passes onto `list` after stock FSR 3.1 `generate` has
     /// written `inputs.output`.
     pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, inputs: &RecordInputs) -> Flight {
+        self.record_wanted(list, inputs, wanted(), false)
+    }
+
+    /// The proxy already owns screen edges and its UI. Limit the experiment
+    /// to the masked car and its shadow, never apply the general edge fade.
+    pub(crate) fn record_proxy(&mut self, list: &ID3D12GraphicsCommandList, inputs: &RecordInputs) -> Flight {
+        self.record_wanted(list, inputs, Wanted { car: true, edge: false }, true)
+    }
+
+    fn record_wanted(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        inputs: &RecordInputs,
+        wanted: Wanted,
+        hold_rim: bool,
+    ) -> Flight {
         let mut flight = Flight::default();
-        let wanted = wanted();
         if !wanted.any() {
             return flight;
         }
@@ -195,6 +228,7 @@ impl State {
                 zoom: field_and_zoom.map(|(_, z)| z),
                 reset: inputs.reset,
                 car_fix: wanted.car && field_and_zoom.is_some(),
+                hold_rim,
                 shadow_fix: shadow,
                 edge_fix: wanted.edge,
             };

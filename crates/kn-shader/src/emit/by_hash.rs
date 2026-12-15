@@ -440,6 +440,20 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+// One immutable decision for the host device. The default is off in the
+// offline translator as well as on unrecognized devices. The code path
+// and the per-container cache rule below read the very same decision.
+static DRIVE_RAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Set at D3D12 device selection, before the cache can be used.
+pub fn set_host_drive_rays(enabled: bool) {
+    let _ = DRIVE_RAYS.set(enabled);
+}
+
+pub(super) fn drive_rays(hash: u64) -> bool {
+    hash == 0x39f0e9aeb156a61c && DRIVE_RAYS.get().copied().unwrap_or(false)
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -692,6 +706,12 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    if drive_rays(h) {
+        static SOURCE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        push_tag!(18);
+        f.bytes(scoped_digest(&SOURCE, crate::SCOPED_RAYS));
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -789,7 +809,7 @@ mod tests {
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
-        assert_eq!(scoped.len(), 8);
+        assert_eq!(scoped.len(), 9);
         assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");

@@ -1,7 +1,7 @@
 # The shader cache's translation manifest (kn-shader emit::key). Written by the check tool
 # (cargo test -p kn-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),
 # never by hand: an edit makes the cache key on the sources again.
-sources 3d13ac9d4715a3ff230212eab904c64d656c5d41ecd37c944c03c2f15cf4b424
+sources 6865cd042d7bcc2b9b4e71732418614af2a85517ec66087cfe42baac79ca833a
 cache_source 70d3517b2b7d67fe6cd64ac7270fa6cab9ef4834ab42e48dfaa543d2cb1ce930
 corpus 2f961dc8815e2b1a500e67753c81ad65 19075
 profile amd-wave64 signature 8770504c7316deb4fa5105de1cc09c3c1fe27e20c1522729630e254954fed79b revisions aa216af8b6426f4eb51ee973b516c75b3d209de8f87b7f9e5a8b9839f56b5d5b outputs 1d97671a791d729b4fdccc1ff9a5d64d55d229b180a748fac24348bea13c7d61

@@ -246,6 +246,24 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // These are process requests, not device selection. The actual
+            // shader fingerprints and resolved frame counts are logged by
+            // the GPU paths after successful creation or dispatch.
+            let off = |key| kn_core::env_var(key).is_ok_and(|v| v.trim() == "0");
+            let on = |key| kn_core::env_var(key).is_ok_and(|v| v.trim() == "1");
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                revision = env!("KN_COMMIT_BUILT"),
+                execute,
+                vr,
+                pacing_trace = on("KN_PACING_TRACE"),
+                rays_off = off("KN_DRIVE_RAYS"),
+                car_off = off("KN_PROXY_CAR"),
+                hud_ring_off = off("KN_FG_HUD_RING"),
+                idle_off = off("KN_IDLE_BUDGET"),
+                gather_requested = on("KN_DRIVE_GATHER"),
+                "Kestrel-Next drive requests"
+            );
             if vr {
                 // SAFETY: set on the main thread before any worker threads or GPU/HLE init run.
                 unsafe {
