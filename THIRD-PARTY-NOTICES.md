@@ -1,4 +1,4 @@
-# Kestrel-Next 0.20.2 — graphics integration notices
+# Kestrel-Next 0.20.3 — graphics integration notices
 
 ## Driving tests (2026-12-15)
 
@@ -22,7 +22,7 @@
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.2).
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.3).
 
 ## Background mip preparation
 

@@ -132,6 +132,10 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 ## FAQ
 
+- **Why does the Chinese candidate list no longer pop up when I move? (0.20.3)**
+  - On Windows, the game window now uses direct English keyboard input when it gets focus with a Chinese input method. It prefers an already loaded English layout; if only Chinese is loaded, it temporarily detaches composition from this window. The taskbar may still say Chinese. Alt+Tab away or close the game to release this behavior. This does not install a keyboard or change your interface language, bindings or saved settings.
+  - Want the original IME behavior for text entry? Run `.\start-kestrel-next.cmd -KeepIme` for one launch (direct EXE: `KN_KEEP_IME=1`). Other keyboard languages and Wine keep their previous behavior.
+
 - **What changed in 0.20.2?**
   - On native Windows with an RX 7000 and the normal dual-wave mode, the translator can share repeated calculations in one driving compute shader. Its own cache key changes; keep your existing cache. This doesn't change the resolution, LOD, ray tracing or frame generation settings.
   - When FSR 3.1.6 frame generation is already active on the supported RX 7000 path (3.1.7 proxy, three SDR buffers), a car and shadow correction runs on **generated frames only**. The proxy rotates HUD-free inputs according to available memory. Unsupported inputs, transitions and tight budgets fall back to ordinary interpolation. This targets trails at speed, not super resolution. Check for `FSR proxy car: progress` and an increasing `resolved` count in the play log.

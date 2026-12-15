@@ -14434,6 +14434,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 mod submit_scratch;
+mod english_input;
 mod swap_policy;
 mod window_stats;
 
@@ -16883,7 +16884,13 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
-            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            let previous = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel);
+            // The window may have gained focus before the swap chain
+            // existed. Only its own thread can update the input context.
+            if previous != hwnd.0 as usize {
+                english_input::post(previous);
+            }
+            english_input::post(hwnd.0 as usize);
             // Apply startup display mode (`KN_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -16992,12 +16999,16 @@ fn dispatch_close(
 }
 
 /// Both the title's window procedure and the GPU fallback use this route.
-/// Only intercept requests handled by the registered lifecycle callback.
+/// Only private posted messages and lifecycle-handled close requests
+/// are consumed. Focus and keyboard events keep their normal handling.
 pub fn presentation_window_message(hwnd: usize, message: u32, wparam: usize) -> bool {
-    route_close(hwnd, message, wparam, false)
+    route_window(hwnd, message, wparam, false)
 }
 
-fn route_close(hwnd: usize, message: u32, wparam: usize, fallback: bool) -> bool {
+fn route_window(hwnd: usize, message: u32, wparam: usize, fallback: bool) -> bool {
+    if english_input::handle(hwnd, message, wparam) {
+        return true;
+    }
     if !matches!(message, WM_CLOSE | WM_SYSCOMMAND | WM_NCDESTROY) {
         return false;
     }
@@ -17796,7 +17807,7 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if route_close(hwnd.0 as usize, message, wparam.0, true) {
+    if route_window(hwnd.0 as usize, message, wparam.0, true) {
         return LRESULT(0);
     }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
