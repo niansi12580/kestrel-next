@@ -113,6 +113,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | Context | Default Keys |
 | :--- | :--- |
 | **On Foot** | `W A S D` move · `Shift` sprint · `Space` jump · `Ctrl` crouch · `Q` cover · `E` interact · `F` enter/exit vehicle |
+| **Focus** | On foot, press `Shift + Ctrl` even at rest, or `T` with the mouse captured. If you use a custom `bindings.ini`, add `Focus = T` and restart to use the shortcut. |
 | **Combat & Scopes** | `Left Click` fire · `Right Click` aim · **`Scroll Wheel` while aiming zooms sniper scopes** · `R` reload · `Tab` weapon wheel |
 | **Driving** | `W / S` throttle & brake · `A / D` smooth steering · `Space` handbrake · `H` headlights · `Ctrl` put away phone |
 | **World Map** | **`Left / Middle Drag` pan map** · **`Scroll Wheel` zoom around cursor** · `Left Click` waypoint · `Right Click` back |
@@ -132,47 +133,42 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 ## FAQ
 
-- **How do I enter Focus without moving? (0.20.4)**
-  - On foot, press `Shift + Ctrl` together. Previously, the sprint check suppressed the left stick click when standing still. Shift alone still waits for movement; Ctrl alone still works as before.
-  - With the default mouse and keyboard layout, press `T` as a one-key alternative while the game has captured the mouse. The prompt may still show Shift and Ctrl. The shortcut is inactive in vehicles and menus.
-  - If you already use a custom `bindings.ini`, its assignments take priority. Add `Focus = T` on a separate line with an unused key if you want the shortcut. Do not replace the rest of your bindings. Restart the game after editing.
+<details>
+<summary><b>What if the game won’t start or crashes?</b></summary>
 
-- **Why does the Chinese candidate list no longer pop up when I move? (0.20.3)**
-  - On Windows, the game window now uses direct English keyboard input when it gets focus with a Chinese input method. It prefers an already loaded English layout; if only Chinese is loaded, it temporarily detaches composition from this window. The taskbar may still say Chinese. Alt+Tab away or close the game to release this behavior. This does not install a keyboard or change your interface language, bindings or saved settings.
-  - Want the original IME behavior for text entry? Run `.\start-kestrel-next.cmd -KeepIme` for one launch (direct EXE: `KN_KEEP_IME=1`). Other keyboard languages and Wine keep their previous behavior.
+Double-click `doctor-kestrel-next.cmd` and follow the report. If the problem persists, [open an issue](https://github.com/niansi12580/kestrel-next/issues/new) with your GPU model, driver version and steps to reproduce it.
 
-- **What changed in 0.20.2?**
-  - On native Windows with an RX 7000 and the normal dual-wave mode, the translator can share repeated calculations in one driving compute shader. Its own cache key changes; keep your existing cache. This doesn't change the resolution, LOD, ray tracing or frame generation settings.
-  - When FSR 3.1.6 frame generation is already active on the supported RX 7000 path (3.1.7 proxy, three SDR buffers), a car and shadow correction runs on **generated frames only**. The proxy rotates HUD-free inputs according to available memory. Unsupported inputs, transitions and tight budgets fall back to ordinary interpolation. This targets trails at speed, not super resolution. Check for `FSR proxy car: progress` and an increasing `resolved` count in the play log.
-  - Under system memory pressure or when a local video budget of up to 9 GiB gets tight, the runtime can release idle resources. It does not evict live allocations or change texture settings. VR and Wine keep the previous automatic paths.
-  - For one launch, use `.\start-kestrel-next.cmd -NoDriveFixes` to compare against the previous behavior. Use `-NoDriveRays`, `-NoProxyCar` or `-NoIdleBudget` to isolate one change. `-DriveGather` separately enables an experimental fog/cloud shader (class 3 only, off by default); relaunch without it if you see a change in lighting. None of these options turns on frame generation.
+</details>
 
-- **What changed in 0.20.1?**
-  - On native Windows outside VR, one background worker prepares destination textures for streamed mip levels. Copy commands, barriers and frame presentation stay on their original paths. If memory is tight, a request is late or the queue fills, the existing on-demand path still handles the texture. No cache reset or settings change is required.
-  - To compare with 0.20.0 for one launch, use `.\start-kestrel-next.cmd -NoMipAhead` (direct launch: `KN_MIP_AHEAD=0`). Start normally to restore automatic selection. Add `-PacingTrace` for the `mip ahead window` counters. VR and Wine keep on-demand creation.
+<details>
+<summary><b>Which files should I keep when updating?</b></summary>
 
-- **Does every launch compile pipelines again?**
-  - No. The startup panel counts **From cache** and **Compiled** separately. Hardware, driver or shader changes can require new work. Keep your `cache/` folder when updating.
-- **What changes on a 16 GB PC?**
-  - On PCs with up to 20 GiB of system RAM, compact mode reads the shader data needed for warm-up, limits concurrent cold compiles at startup and uses smaller upload arenas. It does not change resolution or ray tracing. To compare with the previous memory policy, run `.\start-kestrel-next.ps1 -CompactMemory 0`. In compact mode, `-UploadGrace` optionally keeps a repeatedly needed third upload arena for up to five seconds after use unless RAM is tight. This experiment is off by default.
-- **Where are my saves and settings stored?**
-  - Everything lives cleanly inside the portable `data/` (saves & `settings.ini`), `cache/`, and `logs/` folders next to the launcher. Your game folder is strictly read-only.
-- **How do I get the highest FPS in dense city areas or on an 8 GB GPU?**
-  - Press `F10`, open the **`[Engine]`** tab and pick the **`FPS Boost`** preset, or lower *Crowd Density* / *Traffic Density* on the **`[Picture]`** tab and enable *FSR 3.1* + *2× Frame Generation*.
-- **What if Adaptive CPU LOD is already at tier 6 downtown?**
-  - In `F10 → Picture`, choose a native FPS target, then enable **Adaptive LOD distance** (`[picture]` → `adaptive_lod_distance = on`). It's off by default. Sustained misses after grass and clutter reach tier 6 lower object distance to 80%, then 60% of your draw scale, subject to the minimum LOD scale of 0.15. It recovers with headroom. Trees can pop in; a manual `lod_scale` takes priority.
-- **How do I tell which GPU path is active in 0.20?**
-  - Start normally. New installs leave **Upscaler** and **Frame generator** at **Default** and frame generation **off**. The renderer checks the **selected D3D12 adapter**, not the GPU driving the desktop. Existing F10 choices are preserved. To switch a saved FSR setup to automatic on an RTX laptop, set those two choices to Default, select 2× and restart.
-  - **NVIDIA:** On supported native Windows systems, NVIDIA DLSS Frame Generation uses **Streamline 2.14.16 + NVIDIA Reflex**. The F9 label is `DLSS-G (SL)`; the multiplier is the requested mode after capability limits. FPS uses the SDK's reported output, not a fixed multiplier. Hardware-accelerated GPU scheduling (HAGS), a compatible driver and a supported GPU are needed. Reflex runs at least in On mode while DLSS-G is requested; an existing Boost choice is kept.
-  - Run `.\bin\kestrel-next.exe nvidia-check` in PowerShell to check files, render adapter and eligibility without loading a game. Missing or mismatched files, unsupported hardware or a failed proxy keep the built-in route. `.\start-kestrel-next.ps1 -NvidiaFG ngx` selects the previous NGX/NVAPI path. `-NvidiaFG streamline` retries detection, not unsupported hardware. Explicit FSR, XeSS FG, VR and Wine retain their own paths.
-  - **Low VRAM:** On native Windows NVIDIA adapters with a budget up to 9 GiB, memory pressure reduces the retention of **unused** mip textures. It does not lower render resolution or change ray tracing. Add `-NvidiaCache legacy` to compare the old cache policy. Omit both switches to return to automatic selection.
-- **FSR 2× feels choppy on a Radeon RX 7000 even though the FPS counter increases.**
-  - On native Windows, the standard three-buffer SDR path now uses AMD's frame pacing automatically when FSR upscaling and the FSR generator are selected on supported RDNA 3 cards with the tested FSR 3.1.6 and swap-chain 3.1.7 providers. You can switch frame generation on or off in F10. Anti-Lag 2 stays active if enabled. This does not turn on frame generation by itself.
-  - To compare the previous pacing path, restart with `.\start-kestrel-next.ps1 -FsrFgProxy 0`. Omit the switch for automatic selection. Use `-Fsr2x` to request the FSR generator and 2× for one launch only. F9 counts generated callbacks, not physical display refreshes.
-- **How can I compare frame-generation stalls?**
-  - Keep the default three buffers. Run `.\start-kestrel-next.ps1 -PacingTrace` twice on the same route, with frame generation on and off in F10. Compare `submission window` (roughly five seconds) and `present breakdown` (a one-second sample). For internally paced frame generation, `pacer deadlines` compares scheduled times to Present calls, not display scan-out. Add `-ProfileGpu` for GPU timestamps; these can affect performance.
-- **Something isn't working — how do I check what's wrong?**
-  - Double-click **`doctor-kestrel-next.cmd`**. It checks your Windows build, CPU, RAM/pagefile, GPU driver, Direct3D 12 features, NVIDIA shader heap, audio device, and game files in one second, and prints exact fix tips.
+Close the game. Back up and keep `data/` (saves and settings), `cache/`, `game_dir.txt` and any custom `controls.ini` or `bindings.ini`.
+
+</details>
+
+<details>
+<summary><b>Does every launch recompile all pipelines?</b></summary>
+
+No. **From cache** counts reused pipelines. Only **Compiled** counts new work. A GPU, driver or shader change may require a partial rebuild.
+
+</details>
+
+<details>
+<summary><b>How do I fix low FPS or stutter?</b></summary>
+
+For low FPS, try **F10 → Engine → FPS Boost**. If stutter only starts with frame generation, turn it off and compare the same route.
+
+</details>
+
+<details>
+<summary><b>How do I keep my Chinese input method active?</b></summary>
+
+In the extracted folder, open PowerShell and run `.\start-kestrel-next.cmd -KeepIme`. This applies to one launch only.
+
+</details>
+
+[Release notes](https://github.com/niansi12580/kestrel-next/releases)
 
 ---
 
