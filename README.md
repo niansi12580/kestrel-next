@@ -100,7 +100,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | Key | Action |
 | :--- | :--- |
 | **`F10`** | Open / close the **Live Settings Menu** (mouse click, scroll wheel, arrow keys, or `View + Menu` on controller) |
-| **`F9`** | Show / hide the **FPS, 1% Low, CPU/GPU & VRAM HUD** |
+| **`F9`** | Cycle **eagle + FPS → full performance HUD → hidden**. The counter uses output FPS while frame generation is active and native FPS otherwise. |
 | **`F7` / `V`** | Toggle first-person view (uses true driver cockpit camera inside vehicles) |
 | **`F8`** | Cycle vehicle camera auto-centering (*On / Auto Delay / Off*) |
 | **`F6`** | Release or recapture the mouse cursor |

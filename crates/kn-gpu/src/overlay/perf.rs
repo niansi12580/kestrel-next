@@ -1,45 +1,59 @@
-//! The performance HUD, in the output's top left corner
-//! ([`super::show_in_corner`]): native Hero FPS, active Frame Generation pill
-//! badge (`FSR` / `XeSS` / `DLSS`), frame time, smooth frame-time sparkline,
-//! 1% and 0.1% lows, CPU & GPU model names, GPU busy / copy bandwidth, RAM and
-//! VRAM (`used / budget`) with a stacked VRAM meter and up to the top three
-//! named GPU memory pools (`>= 128 MiB`), live upscaler / quality / render-to-output
-//! resolution, ray tracing and Anti-Lag 2 / XeLL low-latency status, host
-//! pipeline counts, and session duration. Toggled with F9 (`kn_hle`'s
-//! gameinput), or shown from startup with `KN_PERF_OVERLAY=1`.
-//!
-//! Hidden, a present reads one atomic here. Shown, each of the title's
-//! frames at the host's present notes its time ([`frame`]), and four times a
-//! second the panel is made anew from counts kept elsewhere: atomics, the
-//! frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! F9 cycles from hidden to a single FPS counter, then full telemetry,
+//! then hidden. Both views share the same history. No hardware queries,
+//! percentile sorting or graph construction are needed for the counter.
+//! Existing benchmark launchers that set KN_PERF_OVERLAY=1 start in Full.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
-const UNREAD: u32 = u32::MAX;
-
-/// [`TOGGLES`], read from the environment the first time.
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
-    if t != UNREAD {
-        return t;
-    }
-    let on = kn_core::env_var("KN_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+enum Mode {
+    Hidden,
+    Compact,
+    Full,
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+impl Mode {
+    fn initial(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" => Self::Hidden,
+            "fps" | "compact" => Self::Compact,
+            _ => Self::Full,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Hidden => Self::Compact,
+            Self::Compact => Self::Full,
+            Self::Full => Self::Hidden,
+        }
+    }
+}
+
+static MODE: LazyLock<AtomicU8> = LazyLock::new(|| {
+    let value = kn_core::env_var("KN_PERF_OVERLAY").unwrap_or_default();
+    AtomicU8::new(Mode::initial(&value) as u8)
+});
+
+fn mode() -> Mode {
+    match MODE.load(Ordering::Acquire) {
+        1 => Mode::Compact,
+        2 => Mode::Full,
+        _ => Mode::Hidden,
+    }
+}
+
+/// Called once per key-down edge, never on auto-repeat. Serialize with frame()
+/// so that an in-flight refresh cannot put back a just-hidden panel.
 pub fn toggle() {
-    toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    let mut sampler = sampler::lock();
+    let next = mode().next();
+    MODE.store(next as u8, Ordering::Release);
+    if next == Mode::Hidden {
         super::hide_corner();
+        *sampler = None;
     }
 }
 
@@ -73,7 +87,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Mode, Ordering, PRESENTS, mode};
 
     /// The panel's width in characters (roomy enough for 4K render-to-output
     /// resolution and hardware strings), and the history length of the
@@ -123,8 +137,9 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
-        toggles: u32,
+        shown: Mode,
+        last_compact: Option<u32>,
+        generating: bool,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
@@ -150,29 +165,28 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if mode() == Mode::Hidden {
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let view = mode();
+        if view == Mode::Hidden {
             return;
         }
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
-            *held = Some(Sampler {
-                toggles: t,
-                last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                rt: Seen::new(crate::rt::activity().0),
-                upscales: Seen::new(crate::dlss::last_upscale().0),
-            });
-        }
-        let s = held.as_mut().expect("made above");
+        let s = held.get_or_insert_with(|| Sampler {
+            shown: Mode::Hidden,
+            last_compact: None,
+            generating: false,
+            last: now,
+            times: VecDeque::with_capacity(GRAPH + 1),
+            minute: VecDeque::new(),
+            minute_ms: 0.0,
+            refreshed: None,
+            presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+            rt: Seen::new(crate::rt::activity().0),
+            upscales: Seen::new(crate::dlss::last_upscale().0),
+        });
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             // Multi-second gaps (>= 1000 ms) are save-load blackouts, scene transitions,
@@ -183,6 +197,7 @@ mod sampler {
                 s.times.clear();
                 s.minute.clear();
                 s.minute_ms = 0.0;
+                s.presents.clear();
             } else {
                 s.times.push_back(ms);
                 if s.times.len() > GRAPH {
@@ -196,16 +211,101 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        // Switching views is immediate, but must not make a tiny sampling
+        // interval (two quick F9 presses) look like a sudden FPS change.
+        let due = s.refreshed.is_none_or(|at| now.duration_since(at) >= REFRESH);
+        if !due && s.shown == view {
             return;
         }
-        s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
-            s.presents.pop_front();
+        let xess = crate::xefg::generated_presents();
+        let generating = crate::dlssfg::generated_each() > 0 || xess.is_some();
+        if s.generating != generating {
+            s.presents.clear();
+            s.generating = generating;
         }
-        let panel = s.panel(now);
+        if due || s.presents.is_empty() {
+            s.refreshed = Some(now);
+            // Real Presents, AMD callbacks and Streamline output are already
+            // counted. For XeSS add only the extra frames the SDK reported.
+            let count = PRESENTS.load(Ordering::Relaxed).wrapping_add(xess.unwrap_or(0));
+            s.presents.push_back((now, count));
+            if s.presents.len() > PRESENT_SAMPLES {
+                s.presents.pop_front();
+            }
+        }
+        let rates = Rates::sample(&s.times, &s.presents, generating);
+        let panel = if view == Mode::Compact {
+            if s.shown == view && s.last_compact == rates.primary() {
+                return; // Reuse the existing upload, even across a sampler refresh.
+            }
+            s.last_compact = rates.primary();
+            rates.compact()
+        } else {
+            s.panel(now, rates)
+        };
+        s.shown = view;
         super::super::show_in_corner(panel);
+    }
+
+    #[derive(Debug, Copy, Clone)]
+    pub(super) struct Rates {
+        pub(super) native: Option<u32>,
+        pub(super) output: Option<u32>,
+        ms: Option<f32>,
+    }
+
+    impl Rates {
+        pub(super) fn sample(
+            times: &VecDeque<f32>,
+            presents: &VecDeque<(Instant, u64)>,
+            generating: bool,
+        ) -> Self {
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let ms = (n > 0 && sum > 0.0 && sum.is_finite()).then(|| sum / n as f32);
+            let native = ms.map(|v| (1000.0 / v).round() as u32);
+            let output = match (presents.front(), presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1)))
+                    if generating && native.is_some() && c1 > c0 && t1 > t0 =>
+                {
+                    Some(((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64()).round() as u32)
+                }
+                _ => None,
+            };
+            Self { native, output, ms }
+        }
+
+        pub(super) fn primary(self) -> Option<u32> {
+            self.output.or(self.native)
+        }
+
+        pub(super) fn compact(self) -> Panel {
+            let text = self.primary().map_or_else(|| "—".to_owned(), |fps| fps.to_string());
+            Panel {
+                columns: 15,
+                rows: vec![Row { band: Band::Compact, spans: vec![span(0, text, Tone::Heading)] }],
+            }
+        }
+
+        fn heading(self) -> Row {
+            let mut spans = Vec::with_capacity(6);
+            if let Some(rate) = self.output {
+                spans.push(span(0, rate.to_string(), Tone::Heading));
+                spans.push(span(0, kn_core::i18n::text("perf.output_fps"), Tone::Dim));
+            }
+            let native = self.native.map_or_else(|| "—".to_owned(), |v| v.to_string());
+            spans.push(span(0, native, if self.output.is_some() { Tone::Value } else { Tone::Heading }));
+            spans.push(span(0, kn_core::i18n::text("perf.native_fps"), Tone::Dim));
+            let ms = self.ms.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
+            spans.push(span(0, ms, Tone::Text));
+            spans.push(span(0, kn_core::i18n::text("perf.frame_ms"), Tone::Dim));
+            Row { band: Band::Head, spans }
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -436,59 +536,14 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&mut self, now: Instant) -> Panel {
+        fn panel(&mut self, now: Instant, rates: Rates) -> Panel {
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status();
             let running_gen = crate::dlssfg::running();
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // AMD reports generated callbacks, Streamline reports
-                    // the actual number shown since the previous query.
-                    // Do not multiply base frames when generation steps aside.
-                    Some(match &xess {
-                        Some((_, shown_each)) => rate * f64::from(*shown_each),
-                        None => rate,
-                    })
-                }
-                _ => None,
-            };
-
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
-                if sum >= RATE_OVER_MS {
-                    break;
-                }
-                (n, sum) = (n + 1, sum + ms);
-            }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
-            let mut head = Vec::new();
-            if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let tag = if xess.is_some() {
-                        "XeSS"
-                    } else {
-                        match running_gen {
-                            Some(crate::dlssfg::Generator::Fsr) => "FSR",
-                            Some(crate::dlssfg::Generator::Dlss) => "DLSS",
-                            None => "FG",
-                        }
-                    };
-                    let badge = format!("{tag} {shown:.0}");
-                    let width = badge.chars().count() as u16;
-                    head.push(span(after, badge, Tone::BadgeNow));
-                    after += width + 2;
-                }
-                head.push(span(after, "FPS", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
-            } else {
-                head.push(span(0, "—", Tone::Dim));
-                head.push(span(3, "FPS", Tone::Dim));
-            }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let time = session().map(|s| right(s, Tone::Text));
+            let brand = Row { band: Band::Brand, spans: time.into_iter().collect() };
+            let mut rows = vec![brand, rates.heading()];
 
             // Frame-time sparkline: > 1.5x median highlighted in amber.
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
@@ -591,7 +646,7 @@ mod sampler {
                 rows.push(line(kn_core::i18n::text("perf.upscaler"), up_val, Tone::Now));
                 rows.push(line(
                     kn_core::i18n::text("perf.resolution"),
-                    format!("{rw}x{rh} -> {ow}x{oh}"),
+                    format!("{rw}×{rh} → {ow}×{oh}"),
                     Tone::Value,
                 ));
             } else {
@@ -675,9 +730,6 @@ mod sampler {
                     kn_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::BadgeLater,
                 ));
-            }
-            if let Some(dur) = session() {
-                rows.push(line(kn_core::i18n::text("perf.session"), dur, Tone::Value));
             }
 
             Panel { columns: COLUMNS, rows }
@@ -822,6 +874,43 @@ mod tests {
     use super::sampler::{
         COLUMNS, MAX_HW_COLS, clean_cpu_name, clean_gpu_name, fit, fmt_count, fsr, mode_key, rate_and_time,
     };
+
+    #[test]
+    fn f9_cycles_and_respects_explicit_benchmark_start() {
+        use super::Mode::*;
+        assert_eq!(Hidden.next(), Compact);
+        assert_eq!(Compact.next(), Full);
+        assert_eq!(Full.next(), Hidden);
+        for v in ["", " 0 ", "off"] {
+            assert_eq!(super::Mode::initial(v), Hidden);
+        }
+        for v in ["1", "full", "2"] {
+            assert_eq!(super::Mode::initial(v), Full);
+        }
+        assert_eq!(super::Mode::initial("FPS"), Compact);
+    }
+
+    #[test]
+    fn compact_prefers_counted_output_and_keeps_native_fallback() {
+        use super::sampler::Rates;
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let times = VecDeque::from([25.0; 40]);
+        // 73 output frames, not 40 multiplied by a nominal 2×.
+        let p = VecDeque::from([(t, 120), (t + Duration::from_secs(1), 193)]);
+        let rates = Rates::sample(&times, &p, true);
+        assert_eq!((rates.native, rates.output, rates.primary()), (Some(40), Some(73), Some(73)));
+        let compact = rates.compact();
+        assert_eq!(compact.rows.len(), 1);
+        assert_eq!(compact.rows[0].spans.len(), 1);
+        assert_eq!(compact.rows[0].spans[0].text, "73");
+        assert_eq!(Rates::sample(&times, &p, false).primary(), Some(40));
+        assert_eq!(Rates::sample(&times, &VecDeque::new(), true).primary(), Some(40));
+        let idle = VecDeque::from([(t, 120), (t + Duration::from_secs(1), 120)]);
+        assert_eq!(Rates::sample(&times, &idle, true).primary(), Some(40));
+        assert_eq!(Rates::sample(&VecDeque::new(), &p, true).primary(), None);
+    }
 
     #[test]
     fn formats_counts_and_frame_lows_cleanly() {
