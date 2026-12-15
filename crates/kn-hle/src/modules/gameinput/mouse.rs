@@ -1515,17 +1515,25 @@ fn eval_buttons(
     };
     let flight_claimed = |vk: u8| -> bool { flying && cfg.flight.claims(vk) };
 
+    let mut deferred_shift = false;
     let mut buttons = cfg
         .buttons
         .iter()
-        .filter(|&&(vk, bit)| {
+        .filter(|&&(vk, _)| {
             bound_vk_held(keys, mb, vk)
                 && !driving_claimed(vk)
                 && !flight_claimed(vk)
                 && !(lean_active && is_lean_key(vk))
-                && !(!driving_active && bit == LEFT_STICK && is_shift_vk(vk) && !moving)
         })
-        .fold(0u32, |all, &(_, bit)| all | bit);
+        .fold(0u32, |all, &(vk, bit)| {
+            if !driving_active && bit == LEFT_STICK && is_shift_vk(vk) && !moving {
+                deferred_shift = true;
+                all
+            } else {
+                all | bit
+            }
+        });
+    buttons = super::resolve_stick_chord(buttons, deferred_shift && !driving && !flying);
 
     if vehicle_extras_active {
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
@@ -2229,6 +2237,25 @@ mod tests {
         assert_eq!(key_x(&b), 0);
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
         assert_eq!(space(&b), A);
+    }
+
+    #[test]
+    fn focus_chord_respects_the_actual_crouch_binding_and_seat() {
+        let normal = build_bindings(&parse_ini_text("keyboard_driving=1\n"));
+        let custom = build_bindings(&parse_ini_text("crouch=C\nlook_behind=none\nb=Ctrl\n"));
+        let both = LEFT_STICK | RIGHT_STICK;
+        for shift in [ks(0xA0), ks(0xA1)] {
+            for ctrl in [ks(0xA2), ks(0xA3)] {
+                assert_eq!(move_and_buttons(&normal, &[shift, ctrl], 0), (both, 0.0, 0.0));
+                assert_eq!(move_and_buttons(&normal, &[ctrl, shift], 0).0, both);
+                assert_eq!(move_and_buttons(&normal, &[shift], 0).0, 0);
+                assert_eq!(move_and_buttons(&normal, &[ctrl], 0).0, RIGHT_STICK);
+                assert_eq!(move_and_buttons(&custom, &[shift, ctrl], 0).0, B);
+                assert_eq!(move_and_buttons(&custom, &[shift, ks(b'C')], 0).0, both);
+                assert_eq!(eval_buttons(&normal, &[shift, ctrl], 0, true, false, false, false) & both, 0);
+                assert_eq!(eval_buttons(&normal, &[shift, ctrl], 0, false, false, true, false) & both, RIGHT_STICK);
+            }
+        }
     }
 
     #[test]

@@ -280,6 +280,7 @@ LB = Tab
 RB = Q
 LS = Shift
 RS = Ctrl, Mouse3
+Focus = T
 Menu = Esc
 View = V
 DpadUp = Up
@@ -341,6 +342,7 @@ impl FlightBinds {
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
+    focus: Vec<u8>,
     horn: Vec<u8>,
     radio_wheel: Vec<u8>,
     headlights: Vec<u8>,
@@ -437,6 +439,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.axes[index].extend(keys);
         } else {
             match out.to_ascii_lowercase().as_str() {
+                "focus" => b.focus.extend(keys),
                 "phone" => b.buttons.extend(keys.into_iter().map(|k| (k, UP))),
                 "horn" => b.horn.extend(keys),
                 "radiowheel" | "radio_wheel" => b.radio_wheel.extend(keys),
@@ -634,7 +637,8 @@ fn is_shift_vk(vk: u8) -> bool {
 /// - Outside the driver's seat (`!driving`), gate `Shift` -> `LEFT_STICK` (`L3`
 ///   Sprint) on `moving` (`left_x != 0.0 || left_y != 0.0`), so holding `Shift`
 ///   before pressing `WASD` (or across `WASD` stops and restarts) preserves a
-///   fresh `0 -> 1` `L3` rising edge when movement starts.
+///   fresh `0 -> 1` `L3` rising edge when movement starts. Defer the
+///   Shift click until all keyboard bindings for this poll have been read.
 fn map_button_for_seat(
     vk: u8,
     bit: u32,
@@ -642,10 +646,12 @@ fn map_button_for_seat(
     cinematic: bool,
     lb_held: bool,
     moving: bool,
+    deferred_shift: &mut bool,
 ) -> Option<u32> {
     if driving {
         driver_remap_button(vk, bit, cinematic, lb_held)
     } else if bit == LEFT_STICK && is_shift_vk(vk) && !moving {
+        *deferred_shift = true;
         None
     } else {
         Some(bit)
@@ -813,6 +819,7 @@ fn bound_only_pad(
         (lt, rt, nx, ny)
     };
     let moving = left_x != 0.0 || left_y != 0.0;
+    let mut deferred_shift = false;
     let lb_held = b
         .buttons
         .iter()
@@ -828,11 +835,14 @@ fn bound_only_pad(
         if !held(vk) || driving_override_claims(vk) || (flying && b.flight.claims(vk)) {
             return all;
         }
-        match map_button_for_seat(vk, bit, effective_driving, cinematic, lb_held, moving) {
+        match map_button_for_seat(
+            vk, bit, effective_driving, cinematic, lb_held, moving, &mut deferred_shift,
+        ) {
             Some(mapped_bit) => all | mapped_bit,
             None => all,
         }
     });
+    buttons = super::resolve_stick_chord(buttons, deferred_shift && !driving && !flying);
     if vehicle_extras_active {
         if b.horn.iter().any(|&vk| held(vk)) {
             buttons |= LEFT_STICK;
@@ -1016,18 +1026,23 @@ fn stand_in_pad_for_seat(
         (on(KEY_LT), on(KEY_RT), nx, ny)
     };
     let moving = left_x != 0.0 || left_y != 0.0;
+    let mut deferred_shift = false;
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| !rebound(vk) && on_key(vk) != 0.0)
         .fold(0, |all, &(vk, bit)| {
-            match map_button_for_seat(vk, bit, effective_driving, cinematic, lb_held, moving) {
+            match map_button_for_seat(
+                vk, bit, effective_driving, cinematic, lb_held, moving, &mut deferred_shift,
+            ) {
                 Some(mapped_bit) => all | mapped_bit,
                 None => all,
             }
         });
     let mut buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
         if !driving_override_claims(vk) && !(flying && b.flight.claims(vk)) && held(vk) {
-            match map_button_for_seat(vk, bit, effective_driving, cinematic, lb_held, moving) {
+            match map_button_for_seat(
+                vk, bit, effective_driving, cinematic, lb_held, moving, &mut deferred_shift,
+            ) {
                 Some(mapped_bit) => all | mapped_bit,
                 None => all,
             }
@@ -1035,6 +1050,7 @@ fn stand_in_pad_for_seat(
             all
         }
     });
+    buttons = super::resolve_stick_chord(buttons, deferred_shift && !driving && !flying);
     if vehicle_extras_active {
         if b.horn.iter().any(|&vk| held(vk)) {
             buttons |= LEFT_STICK;
@@ -1799,6 +1815,33 @@ fn mouse_pad_for_seat(b: &Bindings, driving: bool, flying: bool, mouse_stick: bo
     pad
 }
 
+/// A single input can press both stick buttons on the same poll. Keep
+/// this separate from normal LS/RS binds: no vehicle horn, menu actions
+/// or changes to the individual Shift and Ctrl prompts. A custom file
+/// without a Focus entry keeps its existing assignments.
+fn focus_shortcut(
+    b: &Bindings,
+    keys: &[KeyState],
+    mouse_mask: u32,
+    seat: VehicleSeat,
+    gameplay: bool,
+) -> u32 {
+    if gameplay
+        && seat == VehicleSeat::None
+        && b.focus.iter().any(|&vk| {
+            if matches!(vk, 1..=6) {
+                mouse_mask & (1 << vk) != 0
+            } else {
+                keys.iter().any(|k| same_key(vk, k.virtual_key))
+            }
+        })
+    {
+        LEFT_STICK | RIGHT_STICK
+    } else {
+        0
+    }
+}
+
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
@@ -1926,6 +1969,13 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let left_x = super::mouse::filter_vehicle_steering(k.left_x, steer_active);
 
     let mut buttons = k.buttons | m.buttons | wheel_btns;
+    buttons |= focus_shortcut(
+        &BINDINGS,
+        keys,
+        held_latched,
+        seat,
+        active_capture && !game_menu_open && !settings_open && !map_open && !wheel_open,
+    );
     let mut left_trigger = left_trigger;
     let mut right_trigger = right_trigger;
     if map_open {
@@ -2146,6 +2196,72 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad_with(&w, &defaults, false, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn focus_shortcut_emits_both_clicks_only_in_on_foot_gameplay() {
+        let b = parse(DEFAULT_BINDINGS).unwrap();
+        let click = LEFT_STICK | RIGHT_STICK;
+        assert_eq!(b.focus.as_slice(), b"T");
+        for seat in [VehicleSeat::Driver, VehicleSeat::Passenger, VehicleSeat::AircraftPilot] {
+            assert_eq!(focus_shortcut(&b, &held(b"T"), 0, seat, true), 0);
+        }
+        let foot = VehicleSeat::None;
+        assert_eq!(focus_shortcut(&b, &held(b"T"), 0, foot, false), 0);
+        for (keys, expected) in [(b"".as_slice(), 0), (b"T", click), (b"T", click), (b"", 0)] {
+            assert_eq!(focus_shortcut(&b, &held(keys), 0, foot, true), expected);
+        }
+        // Having the second mouse button held must not hide the shortcut.
+        assert_eq!(focus_shortcut(&b, &held(b"T"), 1 << 2, foot, true), click);
+        assert_eq!(focus_shortcut(&b, &held(b"W"), 1 << 2, foot, true), 0);
+    }
+
+    #[test]
+    fn focus_shortcut_does_not_claim_t_from_custom_bindings() {
+        let foot = VehicleSeat::None;
+        let custom = parse("Y = T\nLS = Shift\nRS = Ctrl\n").unwrap();
+        assert_eq!(focus_shortcut(&custom, &held(b"T"), 0, foot, true), 0);
+        assert_eq!(stand_in_pad_with(&held(b"T"), &custom, false, foot).buttons, Y);
+        let opt = parse("Focus = U, Mouse5\n").unwrap();
+        assert_eq!(focus_shortcut(&opt, &held(b"T"), 0, foot, true), 0);
+        assert_eq!(focus_shortcut(&opt, &held(b"U"), 0, foot, true), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(focus_shortcut(&opt, &[], 1 << 6, foot, true), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(focus_shortcut(&opt, &[], 1 << 2, foot, true), 0);
+        assert!(parse("Focus = None").unwrap().focus.is_empty());
+    }
+
+    #[test]
+    fn focus_chord_includes_stationary_shift_only_when_r3_is_mapped() {
+        let default = parse(DEFAULT_BINDINGS).unwrap();
+        let reverse = parse("RS = Ctrl\nLS = Shift\n").unwrap();
+        let classic = parse("LS = Shift\nB = Ctrl\nRS = C\n").unwrap();
+        let remapped = parse("LS = G\nRS = Ctrl\nX = Shift\n").unwrap();
+        let both = LEFT_STICK | RIGHT_STICK;
+        for only in [false, true] {
+            let eval = |b: &Bindings, vks: &[u8], seat| stand_in_pad_with(&held(vks), b, only, seat);
+            for shift in [0xA0, 0xA1] {
+                for ctrl in [0xA2, 0xA3] {
+                    for b in [&default, &reverse] {
+                        for keys in [[shift, ctrl], [ctrl, shift]] {
+                            let p = eval(b, &keys, VehicleSeat::None);
+                            assert_eq!(p, PadState { buttons: both, ..Default::default() });
+                            assert_eq!(eval(b, &keys, VehicleSeat::Driver).buttons & both, 0);
+                            assert_eq!(eval(b, &keys, VehicleSeat::AircraftPilot).buttons & both, RIGHT_STICK);
+                        }
+                    }
+                    assert_eq!(eval(&default, &[shift], VehicleSeat::None).buttons, 0);
+                    assert_eq!(eval(&default, &[ctrl], VehicleSeat::None).buttons, RIGHT_STICK);
+                    assert_eq!(eval(&default, &[shift, b'W'], VehicleSeat::None).buttons, LEFT_STICK);
+                    assert_eq!(eval(&default, &[shift, ctrl, b'W'], VehicleSeat::None).buttons, both);
+                    assert_eq!(eval(&classic, &[shift, ctrl], VehicleSeat::None).buttons, B);
+                    assert_eq!(eval(&classic, &[shift, b'C'], VehicleSeat::None).buttons, both);
+                    assert_eq!(eval(&remapped, &[shift, ctrl], VehicleSeat::None).buttons, X | RIGHT_STICK);
+                }
+            }
+        }
+        let empty = Bindings::default();
+        assert_eq!(stand_in_pad_with(&held(&[0xA0, 0xA2]), &empty, false, VehicleSeat::None).buttons, both);
+        assert_eq!(stand_in_pad_with(&held(&[0xA0, 0xA2]), &empty, true, VehicleSeat::None).buttons, 0);
     }
 
     #[test]

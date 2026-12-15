@@ -95,6 +95,18 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
+/// Only Shift as a *standalone* sprint waits for movement. If the
+/// same poll also produced a right-stick click, the title needs both
+/// clicks for Focus. Use mapped buttons rather than raw modifiers so
+/// custom bindings and either key order work without a latch or timer.
+fn resolve_stick_chord(buttons: u32, deferred_shift: bool) -> u32 {
+    if deferred_shift && buttons & RIGHT_STICK != 0 {
+        buttons | LEFT_STICK
+    } else {
+        buttons
+    }
+}
+
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
