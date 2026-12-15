@@ -262,6 +262,7 @@ fn main() -> Result<()> {
                 hud_ring_off = off("KN_FG_HUD_RING"),
                 idle_off = off("KN_IDLE_BUDGET"),
                 gather_requested = on("KN_DRIVE_GATHER"),
+                keep_ime = on("KN_KEEP_IME"),
                 "Kestrel-Next drive requests"
             );
             if vr {

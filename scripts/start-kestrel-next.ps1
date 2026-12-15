@@ -76,7 +76,8 @@ param(
     [switch]$NoDriveRays,
     [switch]$NoProxyCar,
     [switch]$NoIdleBudget,
-    [switch]$DriveGather
+    [switch]$DriveGather,
+    [switch]$KeepIme
 )
 
 $ErrorActionPreference = 'Stop'
@@ -339,7 +340,7 @@ public static class KnNativeDisplay {
     }
 }
 
-Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:LARP_MIP_AHEAD, Env:LARP_DRIVE_RAYS, Env:LARP_DRIVE_GATHER, Env:LARP_PROXY_CAR, Env:LARP_FG_HUD_RING, Env:LARP_IDLE_BUDGET, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
+Get-ChildItem Env:KN_*, Env:LARP_LANGUAGE, Env:LARP_NVIDIA_FG, Env:LARP_NVIDIA_CACHE, Env:LARP_MIP_AHEAD, Env:LARP_DRIVE_RAYS, Env:LARP_DRIVE_GATHER, Env:LARP_PROXY_CAR, Env:LARP_FG_HUD_RING, Env:LARP_IDLE_BUDGET, Env:LARP_KEEP_IME, Env:DARNER_*, Env:VICTORY_*, Env:KESTREL_* -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -notmatch '^KN_AMBIENT(?:_|$)' } | ForEach-Object {
         Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
     }
@@ -393,6 +394,7 @@ if ($NoDriveFixes -or $NoProxyCar)       { $envVars['KN_PROXY_CAR']        = '0'
 if ($NoDriveFixes)                       { $envVars['KN_FG_HUD_RING']      = '0' }
 if ($NoDriveFixes -or $NoIdleBudget)     { $envVars['KN_IDLE_BUDGET']      = '0' }
 if ($DriveGather)                        { $envVars['KN_DRIVE_GATHER']     = '1' }
+if ($KeepIme)                            { $envVars['KN_KEEP_IME']          = '1' }
 if ($NoMipAhead)                         { $envVars['KN_MIP_AHEAD']         = '0' }
 elseif ($MipAhead)                       { $envVars['KN_MIP_AHEAD']         = '1' }
 if ($UploadGrace)                        { $envVars['KN_UPLOAD_GRACE']      = '1' }
