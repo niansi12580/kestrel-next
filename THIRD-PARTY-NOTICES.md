@@ -1,4 +1,14 @@
-# Kestrel-Next 0.20.5 — graphics integration notices
+# Kestrel-Next 0.20.6 — third-party notices
+
+## Contextual mouse wheel
+
+The input descriptions in [Ravana](https://github.com/iamsandakelum/ravana/blob/4077fd01aa99e94dc8f322eb97b4cae47d8ff9e5/crates/ravana-input/src/game/stick.rs)
+and its [versioned layout](https://github.com/iamsandakelum/ravana/blob/4077fd01aa99e94dc8f322eb97b4cae47d8ff9e5/crates/ravana-title/src/sites.rs),
+along with the [VODKA mouse action list](https://github.com/skuza-oss/vodka/blob/93250bda7cb24c42db170708170802056d179bc5/apps/larp/src/native_mouse_axes.tsv)
+and the work of nicolasferreiraxn in [LarpCity #2092](https://github.com/larpcity/larp/pull/2092),
+informed the choice of actions for reading and fishing. Kestrel-Next
+implements the wheel timing, reel speed, fallback controls and contextual
+keyboard prompts in its own input and UI modules.
 
 ## Driving tests (2026-12-15)
 
@@ -22,7 +32,7 @@
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.5).
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.6).
 
 ## Background mip preparation
 
