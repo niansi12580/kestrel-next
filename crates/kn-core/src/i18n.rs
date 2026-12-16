@@ -231,13 +231,17 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.mouse_sensitivity.about" => {
                 Some("全局鼠标视角转向速度倍率，修改后立即生效并保存至 controls.ini。")
             }
+            "setting.aim_sensitivity.label" => Some("右键瞄准灵敏度"),
+            "setting.aim_sensitivity.about" => {
+                Some("步行时按住右键的视角速度。默认 0.60 倍，调到 1.00 恢复原速。松开右键立即恢复；开镜单独设置。")
+            }
             "setting.invert_y.label" => Some("反转鼠标 Y 轴"),
             "setting.invert_y.about" => {
                 Some("反转鼠标垂直视角方向（上移低头，下移抬头）。")
             }
             "setting.wheel_invert.label" => Some("反转鼠标滚轮"),
             "setting.wheel_invert.about" => {
-                Some("反转滚轮切换武器、电台及步枪瞄具变倍的滚动方向。")
+                Some("只反转切换和缩放。阅读时上下滚动，未识别可按住 F5 滚动。钓鱼 A/D 控竿，下滚收线，上滚急停；备用 Alt 下滚。")
             }
             "setting.scroll_scope_zoom.label" => Some("滚轮缩放狙击瞄具"),
             "setting.scroll_scope_zoom.about" => {
@@ -601,13 +605,17 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.mouse_sensitivity.about" => {
                 Some("全域滑鼠視角轉向速度倍率，修改後立即生效並儲存至 controls.ini。")
             }
+            "setting.aim_sensitivity.label" => Some("右鍵瞄準靈敏度"),
+            "setting.aim_sensitivity.about" => {
+                Some("步行時按住右鍵的視角速度。預設 0.60 倍，調至 1.00 恢復原速。放開右鍵立即恢復；開鏡另行設定。")
+            }
             "setting.invert_y.label" => Some("反轉滑鼠 Y 軸"),
             "setting.invert_y.about" => {
                 Some("反轉滑鼠垂直視角方向（上移低頭，下移抬頭）。")
             }
             "setting.wheel_invert.label" => Some("反轉滑鼠滾輪"),
             "setting.wheel_invert.about" => {
-                Some("反轉滾輪切換武器、電台及步槍瞄具變倍的捲動方向。")
+                Some("只反轉切換和縮放。閱讀時上下捲動，未辨識可按住 F5 捲動。釣魚 A/D 控竿，下捲收線，上捲急停；備用 Alt 下捲。")
             }
             "setting.scroll_scope_zoom.label" => Some("滾輪縮放狙擊瞄具"),
             "setting.scroll_scope_zoom.about" => {
@@ -800,13 +808,17 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             "setting.mouse_sensitivity.about" => {
                 Some("Overall mouse look speed multiplier, saved to controls.ini and applied immediately.")
             }
+            "setting.aim_sensitivity.label" => Some("Right-click aim sensitivity"),
+            "setting.aim_sensitivity.about" => {
+                Some("On foot, hold the right mouse button for slower look. Default 0.60x; 1.00x restores normal speed. Zoom uses its own setting.")
+            }
             "setting.invert_y.label" => Some("Invert mouse Y"),
             "setting.invert_y.about" => {
                 Some("Inverts vertical mouse look (up pitches down, down pitches up).")
             }
             "setting.wheel_invert.label" => Some("Invert scroll wheel"),
             "setting.wheel_invert.about" => {
-                Some("Reverses scroll wheel direction for weapon cycling, radio selection, and rifle scope zoom.")
+                Some("Reverses cycling and zoom only. Scroll text with the wheel (hold F5 if needed). Fishing: A/D steer, down to reel, up to stop. Alt assist.")
             }
             "setting.scroll_scope_zoom.label" => Some("Mouse wheel zooms scopes"),
             "setting.scroll_scope_zoom.about" => {
@@ -907,6 +919,10 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             _ => None,
         },
         "de" => match key {
+            "setting.aim_sensitivity.label" => Some("Zielen mit rechter Maustaste"),
+            "setting.aim_sensitivity.about" => Some("Zu Fuß: Blicktempo bei gehaltener rechter Maustaste. Standard: 0,60x. Mit 1,00x bleibt das Tempo gleich. Zoom ist separat."),
+            "setting.wheel_invert.label" => Some("Mausrad umkehren"),
+            "setting.wheel_invert.about" => Some("Kehrt nur Auswahl und Zoom um. Texte mit dem Rad scrollen (ggf. F5 halten). Angeln: A/D lenkt, abwärts einholen, aufwärts Stopp. Alt hilft."),
             "menu.choice.custom" => Some("benutzerdefiniert"),
             "menu.choice.special" => Some("spezial"),
             "setting.taa.about" => {
@@ -915,6 +931,10 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             _ => None,
         },
         "fr" => match key {
+            "setting.aim_sensitivity.label" => Some("Visée au clic droit"),
+            "setting.aim_sensitivity.about" => Some("À pied, maintenez le clic droit pour ralentir la vue. Par défaut : 0,60x. Vitesse normale : 1,00x. Zoom indépendant."),
+            "setting.wheel_invert.label" => Some("Inverser la molette"),
+            "setting.wheel_invert.about" => Some("Inverse choix et zoom. Molette pour le texte (maintenir F5 au besoin). Pêche : A/D, bas pour mouliner, haut pour arrêter. Aide : Alt."),
             "menu.choice.custom" => Some("personnalisé"),
             "menu.choice.special" => Some("spécial"),
             "setting.taa.about" => {
@@ -923,6 +943,10 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             _ => None,
         },
         "pl" => match key {
+            "setting.aim_sensitivity.label" => Some("Czułość celowania PPM"),
+            "setting.aim_sensitivity.about" => Some("Pieszo: szybkość widoku po przytrzymaniu PPM. Domyślnie 0,60x. Ustaw 1,00x, aby przywrócić zwykłą szybkość. Zoom oddzielnie."),
+            "setting.wheel_invert.label" => Some("Odwróć kółko myszy"),
+            "setting.wheel_invert.about" => Some("Odwraca wybór i zoom. Tekst przewijaj kółkiem (w razie potrzeby F5). Wędka: A/D, w dół zwijanie, w górę stop. Pomoc: Alt."),
             "menu.choice.custom" => Some("niestandardowa"),
             "menu.choice.special" => Some("specjalna"),
             "setting.taa.about" => {
@@ -931,6 +955,10 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             _ => None,
         },
         "tr" => match key {
+            "setting.aim_sensitivity.label" => Some("Sağ tık nişan hassasiyeti"),
+            "setting.aim_sensitivity.about" => Some("Yayayı kontrol ederken sağ tuşu basılı tutunca bakış hızı değişir. Varsayılan 0,60x; normal hız 1,00x. Yakınlaştırma ayrıdır."),
+            "setting.wheel_invert.label" => Some("Tekerleği ters çevir"),
+            "setting.wheel_invert.about" => Some("Seçim ve yakınlaştırmayı ters çevirir. Metni tekerlekle kaydır (gerekirse F5). Balıkta A/D yön, aşağı sar, yukarı dur. Yardım: Alt."),
             "menu.choice.custom" => Some("özel"),
             "menu.choice.special" => Some("ekstra"),
             "setting.taa.about" => {
@@ -1172,6 +1200,8 @@ mod tests {
             "status.population.unavailable",
             "setting.mouse_sensitivity.label",
             "setting.mouse_sensitivity.about",
+            "setting.aim_sensitivity.label",
+            "setting.aim_sensitivity.about",
             "setting.invert_y.label",
             "setting.invert_y.about",
             "setting.wheel_invert.label",

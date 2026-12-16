@@ -241,6 +241,9 @@ pub fn run(
     // Mouse and keyboard (`KN_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { kn_hle::mousehook::install(image.base()) };
+    if let Some(tables) = build.and_then(|b| b.wheel_tables) {
+        kn_hle::modules::gameinput::mnk::configure_wheel(image.base(), tables);
+    }
     fn apply_adaptive_lod(scale: f32) {
         kn_hle::settings::set_adaptive_lod_dist_scale(scale);
         kn_recomp::lod::set_adaptive_dist_scale(scale);

@@ -59,6 +59,7 @@ static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_AIM_SENS.to_bits());
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING_WANTED: AtomicBool = AtomicBool::new(true);
@@ -83,6 +84,17 @@ fn mono_now_us() -> u64 {
 pub const DEFAULT_AUTO_CENTER_DELAY: f32 = 1.5;
 pub const MIN_AUTO_CENTER_DELAY: f32 = 0.5;
 pub const MAX_AUTO_CENTER_DELAY: f32 = 2.5;
+
+pub const DEFAULT_AIM_SENS: f32 = 0.60;
+const MIN_AIM_SENS: f32 = 0.10;
+const MAX_AIM_SENS: f32 = 1.00;
+
+fn aim_gain(value: Option<f32>) -> f32 {
+    value
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_AIM_SENS)
+        .clamp(MIN_AIM_SENS, MAX_AIM_SENS)
+}
 
 pub const DEFAULT_SCOPE_SENS: f32 = 1.0;
 pub const MIN_SCOPE_SENS: f32 = 0.1;
@@ -411,7 +423,14 @@ pub fn save_control_setting(key: &str, value: &str) {
     let Some(path) = resolve_controls_ini_write_path() else {
         return;
     };
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), key, error = %e, "controls.ini unreadable, not overwriting");
+            return;
+        }
+    };
     let updated = update_ini_key_in_text(&existing, key, value);
     if let Err(e) = std::fs::write(&path, updated) {
         tracing::warn!(path = %path.display(), key, error = %e, "failed to save controls.ini setting");
@@ -506,6 +525,7 @@ fn load_config() -> &'static Bindings {
                 sens = v;
             }
         }
+        let aim_sens = aim_gain(custom.get("aim_sensitivity").and_then(|s| s.parse().ok()));
         if let Some(v) = custom.get("invert_y") {
             invert_y = parse_bool_flag(v, invert_y);
         }
@@ -553,6 +573,7 @@ fn load_config() -> &'static Bindings {
         let bindings = build_bindings(&custom);
 
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+        AIM_SENS_BITS.store(aim_sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
         KEYBOARD_DRIVING_WANTED.store(bindings.keyboard_driving, Ordering::Relaxed);
@@ -565,6 +586,7 @@ fn load_config() -> &'static Bindings {
 
         tracing::info!(
             sensitivity = sens,
+            aim_sensitivity = aim_sens,
             invert_y,
             wheel_invert = wheel_inv,
             vehicle_auto_center = auto_center.as_str(),
@@ -811,6 +833,21 @@ pub fn set_sensitivity(v: f32) {
     let clamped = v.clamp(0.05, 5.0);
     SENS_BITS.store(clamped.to_bits(), Ordering::Release);
     save_control_setting("sensitivity", &format!("{clamped:.2}"));
+}
+
+/// Relative to ordinary mouse look. This is never baked into the global
+/// sensitivity, even if a button-up is lost when leaving the window.
+pub fn aim_sensitivity() -> f32 {
+    let _ = load_config();
+    f32::from_bits(AIM_SENS_BITS.load(Ordering::Acquire))
+}
+
+pub fn set_aim_sensitivity(value: f32) {
+    let _ = load_config();
+    let gain = aim_gain(Some(value));
+    AIM_SENS_BITS.store(gain.to_bits(), Ordering::Release);
+    save_control_setting("aim_sensitivity", &format!("{gain:.2}"));
+    tracing::info!(aim_sensitivity = gain, "mouse: on-foot right-click sensitivity changed");
 }
 
 pub fn invert_y() -> bool {
@@ -1725,13 +1762,18 @@ pub(crate) fn scoped_zoom_scale(title: f32) -> f32 {
     }
 }
 
-/// Multiplies `base_sens` by `scope_sensitivity` while aiming through a scoped rifle.
-pub(crate) fn apply_scope_sensitivity(base_sens: f32) -> f32 {
-    if currently_through_scope() {
-        base_sens * scope_sensitivity()
+fn select_look_gains(zoomed: bool, zoom: f32, aim: f32) -> (f32, f32) {
+    if zoomed {
+        (zoom, 1.0)
     } else {
-        base_sens
+        (1.0, aim)
     }
+}
+
+/// (whole-camera gain, extra gain on right-button samples). Magnification
+/// has its own control and must not be slowed twice.
+pub(crate) fn look_gains() -> (f32, f32) {
+    select_look_gains(currently_through_scope(), scope_sensitivity(), aim_sensitivity())
 }
 
 /// Converts mouse wheel detents into D-pad buttons: `UP`/`DOWN` via [`ScopeZoom`]
@@ -2127,7 +2169,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::note_mouse_motion();
     }
     let base_sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
-    let sens = apply_scope_sensitivity(base_sens) * scoped_zoom_scale(1.0);
+    let (zoom_gain, aim_gain) = look_gains();
+    let right_look = seat == VehicleSeat::None
+        && !map_open && !wheel_open && !settings_open && !alt_held && !crate::vr::enabled()
+        && mb & MB_RIGHT != 0 && left_trigger > 0.5
+        && (!is_mouse_vk(cfg.left_trigger_vk) || cfg.left_trigger_vk == 0x02);
+    let sens = base_sens * zoom_gain * scoped_zoom_scale(1.0)
+        * if right_look { aim_gain } else { 1.0 };
     let (mut rx, mut ry) =
         smooth_mouse_stick(raw_dx as f32, raw_dy as f32, sens, INVERT_Y.load(Ordering::Relaxed));
 
@@ -2182,6 +2230,33 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn right_click_gain_is_separate_and_invalid_settings_fall_back() {
+        for v in [None, Some(f32::NAN), Some(f32::INFINITY), Some(-1.), Some(0.)] {
+            assert_eq!(aim_gain(v), 0.60);
+        }
+        assert_eq!(aim_gain(Some(0.02)), 0.10);
+        assert_eq!(aim_gain(Some(1.2)), 1.0);
+        assert_eq!(aim_gain(Some(0.57)), 0.57);
+        assert_eq!(select_look_gains(false, 0.75, 0.60), (1.0, 0.60));
+        assert_eq!(select_look_gains(true, 0.75, 0.60), (0.75, 1.0));
+        assert_eq!(select_look_gains(false, 0.75, 1.0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn right_click_ini_round_trip_preserves_other_mouse_settings() {
+        let src = "\u{FEFF}sensitivity = 1.25\r\nscope_sensitivity = 0.75\r\nwheel_invert = 1\r\n";
+        let first = update_ini_key_in_text(src, "aim_sensitivity", "0.55");
+        let second = update_ini_key_in_text(&first, "aim_sensitivity", "0.65");
+        assert!(second.starts_with(src));
+        assert_eq!(second.matches("aim_sensitivity = ").count(), 1);
+        let got = parse_ini_text(&second);
+        assert_eq!(got["sensitivity"], "1.25");
+        assert_eq!(got["scope_sensitivity"], "0.75");
+        assert_eq!(got["wheel_invert"], "1");
+        assert_eq!(got["aim_sensitivity"], "0.65");
     }
 
     #[test]

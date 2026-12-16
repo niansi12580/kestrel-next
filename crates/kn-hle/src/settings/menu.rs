@@ -99,6 +99,7 @@ const PAGE_COUNT: usize = TABS.len();
 enum ControlItem {
     DarnerMouse,
     MouseSensitivity,
+    AimSensitivity,
     InvertY,
     WheelInvert,
     ScrollScopeZoom,
@@ -109,9 +110,10 @@ enum ControlItem {
     VehicleAutoCenterDelay,
 }
 
-const CONTROL_ITEMS: [ControlItem; 10] = [
+const CONTROL_ITEMS: [ControlItem; 11] = [
     ControlItem::DarnerMouse,
     ControlItem::MouseSensitivity,
+    ControlItem::AimSensitivity,
     ControlItem::InvertY,
     ControlItem::WheelInvert,
     ControlItem::ScrollScopeZoom,
@@ -123,6 +125,10 @@ const CONTROL_ITEMS: [ControlItem; 10] = [
 ];
 
 const MOUSE_SENS_CHOICES: [f32; 9] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00];
+const AIM_SENS_CHOICES: [f32; 19] = [
+    0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55,
+    0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00,
+];
 const SCOPE_SENS_CHOICES: [f32; 8] = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00];
 const AUTO_CENTER_DELAY_CHOICES: [f32; 5] = [0.5, 1.0, 1.5, 2.0, 2.5];
 
@@ -228,6 +234,7 @@ impl ControlItem {
         match self {
             Self::DarnerMouse => "darner_mouse",
             Self::MouseSensitivity => "mouse_sensitivity",
+            Self::AimSensitivity => "aim_sensitivity",
             Self::InvertY => "invert_y",
             Self::WheelInvert => "wheel_invert",
             Self::ScrollScopeZoom => "scroll_scope_zoom",
@@ -243,6 +250,7 @@ impl ControlItem {
         match self {
             Self::DarnerMouse => "Mouse and keyboard (1:1 camera)",
             Self::MouseSensitivity => "Mouse sensitivity",
+            Self::AimSensitivity => "Right-click aim sensitivity",
             Self::InvertY => "Invert mouse Y",
             Self::WheelInvert => "Invert scroll wheel",
             Self::ScrollScopeZoom => "Mouse wheel zooms scopes",
@@ -262,11 +270,14 @@ impl ControlItem {
             Self::MouseSensitivity => {
                 "Overall mouse look speed multiplier, saved to controls.ini and applied immediately."
             }
+            Self::AimSensitivity => {
+                "On foot, hold the right mouse button for slower look. Default 0.60x; 1.00x restores normal speed. Zoom uses its own setting."
+            }
             Self::InvertY => {
                 "Inverts vertical mouse look (up pitches down, down pitches up)."
             }
             Self::WheelInvert => {
-                "Reverses scroll wheel direction for weapon cycling, radio selection, and rifle scope zoom."
+                "Reverses cycling and zoom only. Scroll text with the wheel (hold F5 if needed). Fishing: A/D steer, down to reel, up to stop. Alt assist."
             }
             Self::ScrollScopeZoom => {
                 "While aiming through a sniper or marksman rifle scope, scrolling the mouse wheel steps magnification in and out instead of cycling weapons. Game build 1.0.2.1 only."
@@ -326,6 +337,7 @@ impl ControlItem {
                 .find(|o| o.def.target == Target::DarnerMouse)
                 .map_or(2, |o| o.def.choices.len() + 1),
             Self::MouseSensitivity => MOUSE_SENS_CHOICES.len(),
+            Self::AimSensitivity => AIM_SENS_CHOICES.len(),
             Self::InvertY
             | Self::WheelInvert
             | Self::ScrollScopeZoom
@@ -349,6 +361,7 @@ impl ControlItem {
             Self::MouseSensitivity => {
                 nearest_f32_index(&MOUSE_SENS_CHOICES, mouse::sensitivity())
             }
+            Self::AimSensitivity => nearest_f32_index(&AIM_SENS_CHOICES, mouse::aim_sensitivity()),
             Self::InvertY => usize::from(mouse::invert_y()),
             Self::WheelInvert => usize::from(mouse::wheel_invert()),
             Self::ScrollScopeZoom => usize::from(mouse::scroll_scope_zoom()),
@@ -391,6 +404,10 @@ impl ControlItem {
                     .get(idx)
                     .copied()
                     .unwrap_or(1.0);
+                format!("{v:.2}x")
+            }
+            Self::AimSensitivity => {
+                let v = AIM_SENS_CHOICES.get(idx).copied().unwrap_or(mouse::DEFAULT_AIM_SENS);
                 format!("{v:.2}x")
             }
             Self::InvertY
@@ -437,6 +454,11 @@ impl ControlItem {
             Self::MouseSensitivity => {
                 if let Some(&v) = MOUSE_SENS_CHOICES.get(idx) {
                     mouse::set_sensitivity(v);
+                }
+            }
+            Self::AimSensitivity => {
+                if let Some(&v) = AIM_SENS_CHOICES.get(idx) {
+                    mouse::set_aim_sensitivity(v);
                 }
             }
             Self::InvertY => mouse::set_invert_y(idx != 0),
@@ -1589,7 +1611,14 @@ fn build_panel(s: &State) -> Panel {
                     }
                     (None, None) => {
                         let cur = ctrl.current_index(s);
-                        let val = fit_cols(&ctrl.display_choice_at(s, cur), value_max);
+                        // Keep a hand-written intermediate value (e.g. 0.62)
+                        // visible until the user actually picks a preset.
+                        let current = if ctrl == ControlItem::AimSensitivity {
+                            format!("{:.2}x", mouse::aim_sensitivity())
+                        } else {
+                            ctrl.display_choice_at(s, cur)
+                        };
+                        let val = fit_cols(&current, value_max);
                         let tone = if ctrl == ControlItem::DarnerMouse {
                             s.opts.iter().find(|o| o.def.target == Target::DarnerMouse)
                                 .map_or(Tone::Switch(cur != 0), option_tone)
@@ -1911,7 +1940,7 @@ mod swallow_tests {
         assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.75, title_y));
         assert_eq!(s.menu.page, 1);
 
-        // Scrolling down on the 10-row Controls tab moves cursor down and clamps at index 9.
+        // Scrolling down on the Controls tab clamps at its last row.
         assert!(apply_mouse_wheel_steps(&mut s, -3));
         assert_eq!(s.menu.cursor[1], 3);
         assert!(apply_mouse_wheel_steps(&mut s, -5));
@@ -1947,6 +1976,35 @@ mod swallow_tests {
             live: true,
             applied: false,
         }
+    }
+
+    #[test]
+    fn aim_row_is_an_independent_live_value_with_fine_steps() {
+        let mut s = full_test_state(std::path::PathBuf::new());
+        let page = MenuTab::Controls as usize;
+        s.menu.page = page;
+        let item = ControlItem::AimSensitivity;
+        assert_eq!(CONTROL_ITEMS[1], ControlItem::MouseSensitivity);
+        assert_eq!(CONTROL_ITEMS[2], item);
+        assert_eq!(item.key(), "aim_sensitivity");
+        assert!(item.env_lock(&s).is_none());
+        assert_eq!(item.choice_count(&s), 19);
+        assert_eq!(item.display_choice_at(&s, 0), "0.10x");
+        assert_eq!(item.display_choice_at(&s, 10), "0.60x");
+        assert_eq!(item.display_choice_at(&s, 18), "1.00x");
+        assert_eq!(AIM_SENS_CHOICES[10], mouse::DEFAULT_AIM_SENS);
+        assert!(AIM_SENS_CHOICES.windows(2).all(|v| (v[1] - v[0] - 0.05).abs() < 0.0001));
+        s.menu.cursor[page] = 2;
+        s.menu.edit = Some(10);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(9));
+        let panel = build_panel(&s);
+        let row = &panel.rows[FIRST_ITEM_ROW + 2];
+        assert!(row.spans.iter().any(|v| v.tone == Tone::ValueEdit && v.text.contains("0.55x")));
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(10));
+        act_on(&mut s, BACK);
+        assert_eq!(s.menu.edit, None);
     }
 
     #[test]

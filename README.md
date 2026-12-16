@@ -114,6 +114,9 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | :--- | :--- |
 | **On Foot** | `W A S D` move · `Shift` sprint · `Space` jump · `Ctrl` crouch · `Q` cover · `E` interact · `F` enter/exit vehicle |
 | **Focus** | On foot, press `Shift + Ctrl` even at rest, or `T` with the mouse captured. If you use a custom `bindings.ini`, add `Focus = T` and restart to use the shortcut. |
+| **Right-click aim** | On foot, hold the right mouse button for **0.60×** camera speed. Release for normal look. Tune it under `F10 → Controls → Right-click aim sensitivity` or set `aim_sensitivity` in `controls.ini`. Use `1.00` for the previous speed. Vehicle and zoom settings are separate. |
+| **Fishing** | After casting, steer with `A / D` and **scroll down to reel in**. Scroll faster to reel faster. Stop scrolling to let go, or scroll up to brake immediately. If the prompt still shows `I J K L`, hold `Alt` and scroll down. The original controls still work. |
+| **Reading** | **Scroll up or down** through a poster or document. The wheel icon replaces `I / K` while reading. Left-click to zoom, `F` to hide text. If the prompt still shows `I / K`, hold `F5` while scrolling. The original keys still work. |
 | **Combat & Scopes** | `Left Click` fire · `Right Click` aim · **`Scroll Wheel` while aiming zooms sniper scopes** · `R` reload · `Tab` weapon wheel |
 | **Driving** | `W / S` throttle & brake · `A / D` smooth steering · `Space` handbrake · `H` headlights · `Ctrl` put away phone |
 | **World Map** | **`Left / Middle Drag` pan map** · **`Scroll Wheel` zoom around cursor** · `Left Click` waypoint · `Right Click` back |

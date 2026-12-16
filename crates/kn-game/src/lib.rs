@@ -18,6 +18,8 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
+    /// Read-only input values and source groups for contextual wheel actions.
+    pub wheel_tables: Option<(usize, usize)>,
 }
 
 /// Builds we support.
@@ -28,6 +30,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
     },
+    wheel_tables: Some((0xAB7_7BD8, 0xAB7_7E80)),
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

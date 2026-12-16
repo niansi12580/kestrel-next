@@ -63,7 +63,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once its bytes are known to be build 1.0.2.1 (for the read-only checks).
 static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
-static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
+static LAST_SEAT: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Cached radial-wheel flag refreshed on the input poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
@@ -258,16 +258,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     {
         return;
     }
-    let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
-    if dx == 0 && dy == 0 {
+    let motion = mnk::take_mouse_delta_for_block(block as usize);
+    if motion.empty() {
         return;
     }
-    crate::vehicle::note_mouse_motion();
     let _ = std::panic::catch_unwind(|| {
-        let aim_scale = if mnk::driver_aim_held() { 0.60 } else { 1.0 };
-        let sens = crate::modules::gameinput::mouse::apply_scope_sensitivity(
-            mnk::mouse_sensitivity() * aim_scale,
-        );
+        let (zoom_gain, rmb_gain) = crate::modules::gameinput::mouse::look_gains();
+        let driver = mnk::driver_aim_held();
+        let (dx, dy) = motion.counts(if driver { 1.0 } else { rmb_gain });
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        static REPORTED_RMB: AtomicBool = AtomicBool::new(false);
+        if !driver && motion.has_held_motion() && rmb_gain != 1.0
+            && !REPORTED_RMB.swap(true, Ordering::Relaxed)
+        {
+            tracing::info!(rmb_gain, "mouse: on-foot right-click gain applied");
+        }
+        crate::vehicle::note_mouse_motion();
+        let driver_gain = if driver { 0.60 } else { 1.0 };
+        let sens = mnk::mouse_sensitivity() * driver_gain * zoom_gain;
         let invert_y = mnk::mouse_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -296,8 +306,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             );
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -dx * sens * sx;
+            let dp = if invert_y { dy } else { -dy } * sens * sy;
             add_look(block, dh, dp, true);
         }
     });
@@ -706,6 +716,11 @@ unsafe fn vehicle_seat_for_player(base: usize, local_player: u64) -> (VehicleSea
     }
 }
 
+/// The input poll already knows this. Do not query the title per raw packet.
+pub(crate) fn cached_on_foot() -> bool {
+    LAST_SEAT.load(Ordering::Relaxed) == 0
+}
+
 /// The local player's vehicle seat (read-only, for the 8 ms input poll).
 pub fn vehicle_seat() -> VehicleSeat {
     let base = READ_BASE.load(Ordering::Acquire);
@@ -724,7 +739,7 @@ pub fn vehicle_seat() -> VehicleSeat {
         VehicleSeat::Passenger => 2,
         VehicleSeat::AircraftPilot => 3,
     };
-    if LAST_LOGGED_SEAT.swap(code, Ordering::Relaxed) != code {
+    if LAST_SEAT.swap(code, Ordering::Relaxed) != code {
         tracing::info!(?seat, "mouse and keyboard: vehicle seat changed");
     }
     seat
