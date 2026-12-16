@@ -27,6 +27,8 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+#[cfg(any(windows, test))]
+mod reel;
 
 /// What the icon movie's button pictures become.
 #[repr(u8)]
@@ -72,6 +74,32 @@ impl Style {
 
 static ACTIVE_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
 static DYNAMIC: AtomicBool = AtomicBool::new(false);
+/// A single wheel owner at a time. A reader changes only the vertical
+/// right-stick pair; reeling changes only the full four-way caps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WheelHint {
+    #[default]
+    Normal,
+    Reel,
+    Read,
+}
+
+static WHEEL_HINT: AtomicU8 = AtomicU8::new(WheelHint::Normal as u8);
+
+pub fn set_wheel_hint(hint: WheelHint) {
+    if WHEEL_HINT.load(Ordering::Relaxed) != hint as u8 {
+        WHEEL_HINT.store(hint as u8, Ordering::Release);
+    }
+}
+
+pub fn wheel_hint() -> WheelHint {
+    match WHEEL_HINT.load(Ordering::Acquire) {
+        1 => WheelHint::Reel,
+        2 => WheelHint::Read,
+        _ => WheelHint::Normal,
+    }
+}
 
 /// Configures the initial prompt [`Style`] and whether [`set_active_style`] may switch it live.
 pub fn configure_style(initial: Style, dynamic: bool) {

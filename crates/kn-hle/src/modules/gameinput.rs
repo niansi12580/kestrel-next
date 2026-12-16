@@ -1074,7 +1074,9 @@ impl State {
         // With mouse and keyboard on (`mnk`) the keys and the mouse always
         // press the pad, a host pad or not.
         let typed = if mnk::enabled() {
-            mnk::pad(&keys)
+            let pad_stick = pads.iter().flatten()
+                .any(|p| p.right_x.abs().max(p.right_y.abs()) > 0.25);
+            mnk::pad(&keys, pad_stick)
         } else if HOST_PAD_USED.load(Ordering::Relaxed) {
             PadState::default()
         } else {

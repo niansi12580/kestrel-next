@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use kn_loader::LoadedImage;
 
-use super::super::{HookOffsets, Style, active_style};
+use super::super::{HookOffsets, Style, WheelHint, active_style, wheel_hint};
 use super::Refused;
 
 const SUPPORTED_BUILDER: u32 = 0x62f_3388;
@@ -33,7 +33,12 @@ struct RawShapeTag {
     body: Vec<u8>,
 }
 
-type DiffShapeMap = HashMap<u16, [Option<RawShapeTag>; 3]>;
+// Sparse overrides of KeyCaps, not additional controller styles.
+const REEL: usize = 3;
+const READ: usize = 4;
+const SLOTS: usize = READ + 1;
+type Variants = [Option<RawShapeTag>; SLOTS];
+type DiffShapeMap = HashMap<u16, Variants>;
 type DefineShapeFn = unsafe extern "system" fn(*mut c_void, *const i32) -> i64;
 type HalBeginFn = unsafe extern "system" fn(*mut c_void) -> u8;
 type DtorFn = unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void;
@@ -67,8 +72,8 @@ impl LiveTitle {
 
 struct TrackedIcon {
     provider: usize,
-    shapes: [usize; 3],
-    applied: Style,
+    shapes: [usize; SLOTS],
+    applied: usize,
 }
 
 static LIVE: OnceLock<LiveTitle> = OnceLock::new();
@@ -118,28 +123,15 @@ pub(super) fn index_shapes(
     key_caps: Option<&[u8]>,
     playstation: Option<&[u8]>,
 ) {
-    let (Some(_), Some(xb_map)) = (LIVE.get(), shape_tags(original)) else {
-        return;
-    };
-    let (kc_map, ps_map) = (
-        key_caps.and_then(shape_tags),
-        playstation.and_then(shape_tags),
-    );
-    let diff: DiffShapeMap = xb_map
-        .into_iter()
-        .filter_map(|(id, xb)| {
-            let (kc, ps) = (
-                kc_map.as_ref().and_then(|m| m.get(&id).cloned()),
-                ps_map.as_ref().and_then(|m| m.get(&id).cloned()),
-            );
-            (kc.as_ref().is_some_and(|t| t != &xb) || ps.as_ref().is_some_and(|t| t != &xb))
-                .then_some((id, [Some(xb), kc, ps]))
-        })
-        .collect();
-    if diff.is_empty() {
+    if LIVE.get().is_none() {
         return;
     }
-    tracing::info!(shapes = diff.len(), "prompts: indexed live-swappable icon shapes");
+    let Some(diff) = shape_variants(original, key_caps, playstation).filter(|d| !d.is_empty()) else {
+        return;
+    };
+    let reel_shapes = diff.values().filter(|shapes| shapes[REEL].is_some()).count();
+    let read_shapes = diff.values().filter(|shapes| shapes[READ].is_some()).count();
+    tracing::info!(shapes = diff.len(), reel_shapes, read_shapes, "prompts: indexed live-swappable icon shapes");
     let mut indexed = INDEXED.lock().unwrap_or_else(PoisonError::into_inner);
     if indexed.len() >= 8 {
         indexed.remove(0);
@@ -149,7 +141,35 @@ pub(super) fn index_shapes(
     APPLIED_STYLE.store(u8::MAX, Ordering::Release);
 }
 
-fn match_shape(id: u16, remaining: usize, peek: &[u8]) -> Option<(Style, [Option<RawShapeTag>; 3])> {
+fn shape_variants(original: &[u8], key_caps: Option<&[u8]>, playstation: Option<&[u8]>) -> Option<DiffShapeMap> {
+    let xb_map = shape_tags(original)?;
+    let (kc_map, ps_map) = (
+        key_caps.and_then(shape_tags),
+        playstation.and_then(shape_tags),
+    );
+    let variant = |hint| key_caps.and_then(|keys| super::super::reel::caps(keys, hint))
+        .and_then(|movie| shape_tags(&movie));
+    let reel_map = variant(WheelHint::Reel);
+    let read_map = variant(WheelHint::Read);
+    let diff: DiffShapeMap = xb_map
+        .into_iter()
+        .filter_map(|(id, xb)| {
+            let (kc, ps) = (
+                kc_map.as_ref().and_then(|m| m.get(&id).cloned()),
+                ps_map.as_ref().and_then(|m| m.get(&id).cloned()),
+            );
+            let ink = |map: &Option<HashMap<u16, RawShapeTag>>| map.as_ref().and_then(|m| m.get(&id))
+                .filter(|&tag| kc.as_ref().is_some_and(|k| k != &xb && k != tag))
+                .cloned();
+            let (reel, read) = (ink(&reel_map), ink(&read_map));
+            (kc.as_ref().is_some_and(|t| t != &xb) || ps.as_ref().is_some_and(|t| t != &xb))
+                .then_some((id, [Some(xb), kc, ps, reel, read]))
+        })
+        .collect();
+    Some(diff)
+}
+
+fn match_shape(id: u16, remaining: usize, peek: &[u8]) -> Option<(Style, Variants)> {
     for map in INDEXED.lock().unwrap_or_else(PoisonError::into_inner).iter().rev() {
         let Some(variants) = map.get(&id) else {
             continue;
@@ -376,7 +396,7 @@ extern "system" fn define_shape_loader_hook(load_process: *mut c_void, tag_info:
             return 0;
         }
 
-        let mut cs_ptrs = [0usize; 3];
+        let mut cs_ptrs = [0usize; SLOTS];
         cs_ptrs[loaded_style as usize] = loaded_cs.addr();
         let (log, parse_ctrl) = (
             *load_process.byte_add(88).cast::<*mut c_void>(),
@@ -424,7 +444,7 @@ extern "system" fn define_shape_loader_hook(load_process: *mut c_void, tag_info:
             icons.push(TrackedIcon {
                 provider: provider.addr(),
                 shapes: cs_ptrs,
-                applied: loaded_style,
+                applied: loaded_style as usize,
             });
             (icons.len(), old)
         };
@@ -580,6 +600,22 @@ unsafe fn detach_swapped_nodes(
     }
 }
 
+fn target_slot(style: Style, hint: WheelHint) -> usize {
+    match (style, hint) {
+        (Style::KeyCaps, WheelHint::Reel) => REEL,
+        (Style::KeyCaps, WheelHint::Read) => READ,
+        _ => style as usize,
+    }
+}
+
+fn available_slot(requested: usize, shapes: &[usize; SLOTS]) -> usize {
+    if matches!(requested, REEL | READ) && shapes[requested] == 0 {
+        Style::KeyCaps as usize
+    } else {
+        requested
+    }
+}
+
 extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
     let Some(t) = LIVE.get() else {
         return 0;
@@ -587,7 +623,8 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
     // SAFETY: forwarding original `HAL::BeginFrame` call.
     let ok = unsafe { (t.orig_hal_begin)(hal) };
     let want = active_style();
-    if ok == 0 || hal.is_null() || APPLIED_STYLE.load(Ordering::Acquire) == want as u8 {
+    let requested = target_slot(want, wheel_hint());
+    if ok == 0 || hal.is_null() || APPLIED_STYLE.load(Ordering::Acquire) == requested as u8 {
         return ok;
     }
     let epoch = ICONS_GEN.load(Ordering::Acquire);
@@ -604,10 +641,11 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
                 return ok;
             }
             for icon in icons.iter_mut() {
-                if icon.applied == want {
+                let slot = available_slot(requested, &icon.shapes);
+                if icon.applied == slot {
                     continue;
                 }
-                let new_cs = icon.shapes[want as usize];
+                let new_cs = icon.shapes[slot];
                 if new_cs == 0 {
                     continue;
                 }
@@ -621,7 +659,7 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
                     continue;
                 }
                 add_ref(new_cs as *mut c_void);
-                icon.applied = want;
+                icon.applied = slot;
                 to_swap.push((icon.provider, new_cs));
             }
         }
@@ -695,6 +733,8 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
         if !swapped.is_empty() {
             tracing::info!(
                 ?want,
+                reel = requested == REEL,
+                reading = requested == READ,
                 icons = swapped.len(),
                 rebuilt_roots = dirty_roots.len(),
                 "prompts: live-switched icon shapes"
@@ -705,7 +745,7 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
         }
         APPLIED_STYLE.store(
             if ICONS_GEN.load(Ordering::Acquire) == epoch {
-                want as u8
+                requested as u8
             } else {
                 u8::MAX
             },
@@ -713,4 +753,61 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
         );
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompts::{font::Fonts, fixtures::{icon_movie, known_icons}, key_caps};
+
+    #[test]
+    fn only_the_three_full_right_stick_legends_get_a_reel_variant() {
+        let original = icon_movie(&known_icons());
+        let fonts = Fonts::open();
+        let keys = key_caps(&original, &|c| fonts.glyph(c)).unwrap();
+        let diff = shape_variants(&original, Some(&keys), None).unwrap();
+        let mut changed: Vec<u16> = diff.iter()
+            .filter_map(|(&id, v)| v[REEL].as_ref().map(|_| id)).collect();
+        changed.sort_unstable();
+        assert_eq!(changed, [2601, 2901, 5901]);
+        assert!(diff[&1901][REEL].is_none()); // A/D
+        assert!(diff[&2501][REEL].is_none()); // stick click
+        assert!(diff[&2601][REEL] != diff[&2601][Style::KeyCaps as usize]);
+        assert!(diff[&2601][REEL] == diff[&5901][REEL]);
+        assert!(shape_variants(&original, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reading_replaces_only_the_ik_ink_and_never_lmb_f_or_reel() {
+        let original = icon_movie(&known_icons());
+        let fonts = Fonts::open();
+        let keys = key_caps(&original, &|c| fonts.glyph(c)).unwrap();
+        let diff = shape_variants(&original, Some(&keys), None).unwrap();
+        let changes: Vec<_> = diff.iter()
+            .filter_map(|(&id, v)| v[READ].as_ref().map(|_| id)).collect();
+        assert_eq!(changes, [2701]);
+        let ik = &diff[&2701];
+        assert!(ik[READ] != ik[Style::KeyCaps as usize]);
+        assert!(ik[READ] != diff[&2601][REEL]);
+        for id in [2700, 2601, 2801, 3301, 3701] {
+            assert!(diff[&id][READ].is_none());
+        }
+        assert_eq!(available_slot(READ, &[1, 2, 3, 4, 0]), Style::KeyCaps as usize);
+    }
+
+    #[test]
+    fn defaults_return_on_exit_and_gamepad_styles_always_win() {
+        for style in [Style::Xbox, Style::PlayStation, Style::KeyCaps] {
+            let base = style as usize;
+            let slots = [1, 2, 3, 4, 5];
+            let normal = target_slot(style, WheelHint::Normal);
+            let fishing = target_slot(style, WheelHint::Reel);
+            let reading = target_slot(style, WheelHint::Read);
+            assert_eq!(available_slot(normal, &slots), base);
+            assert_eq!(available_slot(fishing, &[1, 2, 3, 0, 5]), base);
+            assert_eq!(available_slot(reading, &[1, 2, 3, 4, 0]), base);
+            assert_eq!(available_slot(reading, &slots), if style == Style::KeyCaps { READ } else { base });
+            assert_eq!(available_slot(fishing, &slots), if style == Style::KeyCaps { REEL } else { base });
+        }
+    }
 }

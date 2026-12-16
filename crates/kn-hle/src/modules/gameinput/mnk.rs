@@ -2,11 +2,12 @@
 //!
 //! - 1:1 raw-input camera look (`crate::mousehook`), scaled by `sensitivity` (`controls.ini` /
 //!   `KN_MOUSE_SENS`), `[` and `]` live 15% steps, `invert_y` / `KN_MOUSE_INVERT_Y=1`,
-//!   scope magnification scaling, and `scope_sensitivity`;
+//!   independent `aim_sensitivity` for RMB and `scope_sensitivity` for zoom;
 //! - automatic cursor capture during gameplay and modal title menus (Pause, Frontend, Shop),
 //!   releasing cleanly on the world map, the `F10` settings overlay, focus loss, or `F6`;
 //! - mouse wheel weapon/radio cycling, scoped rifle zoom (`scroll_scope_zoom`), and
 //!   Pause / Frontend / Shop menu scrolling & sweep navigation;
+//! - contextual reading (wheel up/down) and fishing (down winds the reel);
 //! - seat-aware driving (`W`/`S` throttle/brake, optional `smooth_steering`) and pilot-seat
 //!   aircraft controls (`flight_*` / `flight_preset = classic`).
 
@@ -25,6 +26,13 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 use crate::mousehook::{self, VehicleSeat};
+
+mod reel;
+
+/// Only the recognized build supplies the two read-only input tables.
+pub fn configure_wheel(base: usize, tables: (usize, usize)) {
+    reel::configure(base, tables);
+}
 
 const DEFAULT_MOUSE_SENS: f32 = 0.0015;
 const MIN_MOUSE_SENS: f32 = 0.00005;
@@ -372,6 +380,7 @@ fn key(name: &str) -> Option<u8> {
         "BACKSPACE" => 8,
         "TAB" => 9,
         "ENTER" => 13,
+        "F5" => 0x74,
         "SHIFT" => 16,
         "LSHIFT" => 0xA0,
         "RSHIFT" => 0xA1,
@@ -671,6 +680,20 @@ fn any_ctrl_held(keys: &[KeyState]) -> bool {
 fn any_alt_held(keys: &[KeyState]) -> bool {
     keys.iter()
         .any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5))
+}
+
+/// F5 is momentary, never a toggle. A player's explicit binding wins.
+fn reading_fallback(keys: &[KeyState], b: &Bindings) -> bool {
+    const F5: u8 = 0x74;
+    keys.iter().any(|k| k.virtual_key == F5)
+        && !any_alt_held(keys)
+        && !b.focus.contains(&F5)
+        && !b.buttons.iter().any(|&(vk, _)| vk == F5)
+        && !b.axes.iter().any(|axis| axis.contains(&F5))
+        && !b.horn.contains(&F5)
+        && !b.radio_wheel.contains(&F5)
+        && !b.headlights.contains(&F5)
+        && !b.flight.claims(F5)
 }
 
 /// Clamps a 2D thumbstick vector onto the physical Xbox circular gate (`r <= 1.0`),
@@ -1151,11 +1174,39 @@ fn mnk_up_and_phone_input(
 const LIVE_US: u64 = 100_000;
 const BLEND_US: u64 = 1_500;
 
+/// Tag the motion at arrival, not when the next render frame drains it.
+/// A quick press and release can both happen between two camera samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CameraDelta {
+    free: (i32, i32),
+    held: (i32, i32),
+}
+
+impl CameraDelta {
+    pub(crate) fn empty(self) -> bool {
+        self == Self::default()
+    }
+
+    pub(crate) fn counts(self, rmb_gain: f32) -> (f32, f32) {
+        // Never round single-count mouse movements to integral counts.
+        let axis = |a: i32, b: i32| a as f32 + b as f32 * rmb_gain;
+        (axis(self.free.0, self.held.0), axis(self.free.1, self.held.1))
+    }
+
+    pub(crate) fn has_held_motion(self) -> bool {
+        self.held != (0, 0)
+    }
+}
+
+fn right_look(latched: u32, swallowed: u32, on_foot: bool, fishing: bool) -> bool {
+    on_foot && !fishing && latched & !swallowed & (1 << 2) != 0
+}
+
 #[derive(Default)]
 struct CameraMotion {
-    pending: VecDeque<(u64, i32, i32)>,
+    pending: VecDeque<(u64, i32, i32, bool)>,
     /// `(block, when, delta)` of the last hand-out, for the second camera.
-    blend: Option<(usize, u64, (i32, i32))>,
+    blend: Option<(usize, u64, CameraDelta)>,
 }
 
 impl CameraMotion {
@@ -1163,13 +1214,13 @@ impl CameraMotion {
         while self
             .pending
             .front()
-            .is_some_and(|&(at, _, _)| now.saturating_sub(at) >= LIVE_US)
+            .is_some_and(|&(at, ..)| now.saturating_sub(at) >= LIVE_US)
         {
             self.pending.pop_front();
         }
     }
 
-    fn take(&mut self, block: usize, now: u64, had_look: bool) -> (i32, i32) {
+    fn take(&mut self, block: usize, now: u64, had_look: bool) -> CameraDelta {
         if let Some((previous, at, delta)) = self.blend
             && block != 0
             && previous != 0
@@ -1182,12 +1233,12 @@ impl CameraMotion {
             self.pending.clear();
         }
         self.discard_stale(now);
-        let delta = self
-            .pending
-            .drain(..)
-            .fold((0i32, 0i32), |(dx, dy), (_, x, y)| {
-                (dx.wrapping_add(x), dy.wrapping_add(y))
-            });
+        let mut delta = CameraDelta::default();
+        for (_, x, y, aimed) in self.pending.drain(..) {
+            let pair = if aimed { &mut delta.held } else { &mut delta.free };
+            pair.0 = pair.0.wrapping_add(x);
+            pair.1 = pair.1.wrapping_add(y);
+        }
         self.blend = Some((block, now, delta));
         delta
     }
@@ -1230,7 +1281,10 @@ static STICK_DX: AtomicI32 = AtomicI32::new(0);
 static STICK_DY: AtomicI32 = AtomicI32::new(0);
 static MENU_DX: AtomicI32 = AtomicI32::new(0);
 static MENU_DY: AtomicI32 = AtomicI32::new(0);
-static MNK_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+// Low word: normal net scroll. High word: signed run in the latest
+// direction, so an up-tick brakes even inside a coalesced down burst.
+static MNK_WHEEL_ACCUM: AtomicU64 = AtomicU64::new(0);
+static PROMPT_WHEEL: AtomicBool = AtomicBool::new(false);
 static PROMPT_DX: AtomicI32 = AtomicI32::new(0);
 static PROMPT_DY: AtomicI32 = AtomicI32::new(0);
 static PROMPT_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
@@ -1263,16 +1317,17 @@ pub fn mouse_captured() -> bool {
 pub(super) fn take_prompt_mouse() -> (bool, i32, i32) {
     let cur = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
     let prev = PROMPT_PREV_BUTTONS.swap(cur, Ordering::Relaxed);
-    let clicked = (cur & !prev) != 0;
+    let scrolled = PROMPT_WHEEL.swap(false, Ordering::Relaxed);
+    let clicked = (cur & !prev) != 0 || scrolled;
     let dx = PROMPT_DX.swap(0, Ordering::Relaxed);
     let dy = PROMPT_DY.swap(0, Ordering::Relaxed);
     (clicked, dx, dy)
 }
 
-/// Whether `Alt` is held to steer the virtual Right Stick with the mouse
+/// Whether `Alt` or active wheel reeling is steering the virtual Right Stick
 /// (pausing `look_returned` camera look while active).
 pub fn mouse_right_stick_override_active() -> bool {
-    ALT_STICK_OVERRIDE.load(Ordering::Relaxed)
+    ALT_STICK_OVERRIDE.load(Ordering::Relaxed) || reel::moving()
 }
 
 fn look_camera_paused_for_minigame(now: u64) -> bool {
@@ -1301,10 +1356,10 @@ pub(crate) fn clear_camera_motion() {
 /// Keep individual raw-mouse packets recent across a camera hitch (`LIVE_US`),
 /// and replay the same motion to the title's second look camera during a blend
 /// (`BLEND_US`).
-pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
+pub(crate) fn take_mouse_delta_for_block(block: usize) -> CameraDelta {
     if !mouse_captured() {
         clear_camera_motion();
-        return (0, 0);
+        return CameraDelta::default();
     }
     let mut motion = lock(&MOTION);
     let now = now_us();
@@ -1405,12 +1460,10 @@ extern "system" fn mnk_window_proc(
             }
             if mouse_captured() {
                 let delta = ((wparam >> 16) as u16) as i16;
-                let signed = if super::mouse::wheel_invert() {
-                    -i32::from(delta)
-                } else {
-                    i32::from(delta)
-                };
-                MNK_WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                // Keep physical direction until we know which control owns it.
+                let _ = MNK_WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                    |prev| Some(reel::wheel_packet(prev, delta)));
+                PROMPT_WHEEL.store(true, Ordering::Relaxed);
                 return 0;
             }
         }
@@ -1506,6 +1559,13 @@ pub(crate) fn on_raw_input(lparam: isize) {
             && !mousehook::is_map_active()
             && !radial_wheel
             && mousehook::is_game_menu_active();
+        if !radial_wheel && !game_menu_open && (reel::moving()
+            || (reel::reading() && !ALT_STICK_OVERRIDE.load(Ordering::Relaxed)))
+        {
+            // A reader also pauses the camera. Ordinary mouse movement must
+            // not stick on the document axis or replay after closing the page.
+            return;
+        }
         if radial_wheel {
             WHEEL_DX.fetch_add(dx, Ordering::Relaxed);
             WHEEL_DY.fetch_add(dy, Ordering::Relaxed);
@@ -1519,10 +1579,16 @@ pub(crate) fn on_raw_input(lparam: isize) {
             STICK_DX.fetch_add(dx, Ordering::Relaxed);
             STICK_DY.fetch_add(dy, Ordering::Relaxed);
         } else if !mousehook::active() || mousehook::gameplay_live() {
+            let aimed = right_look(
+                LATCHED.load(Ordering::Relaxed),
+                SWALLOWED.load(Ordering::Relaxed),
+                mousehook::cached_on_foot() && !crate::vr::enabled(),
+                reel::active(),
+            );
             let mut motion = lock(&MOTION);
             let now = now_us();
             motion.discard_stale(now);
-            motion.pending.push_back((now, dx, dy));
+            motion.pending.push_back((now, dx, dy, aimed));
         }
     }
 }
@@ -1602,6 +1668,8 @@ fn apply_capture(capture: bool) {
     MENU_DX.store(0, Ordering::Relaxed);
     MENU_DY.store(0, Ordering::Relaxed);
     MNK_WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    PROMPT_WHEEL.store(false, Ordering::Relaxed);
+    reel::suspend();
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
         // Buttons already down (the click that took it) stay the player's own.
@@ -1731,7 +1799,7 @@ fn mouse_pad_for_seat(b: &Bindings, driving: bool, flying: bool, mouse_stick: bo
                 motion
                     .pending
                     .drain(..)
-                    .fold((0i32, 0i32), |(ax, ay), (_, x, y)| {
+                    .fold((0i32, 0i32), |(ax, ay), (_, x, y, _)| {
                         (ax.wrapping_add(x), ay.wrapping_add(y))
                     })
             };
@@ -1844,7 +1912,7 @@ fn focus_shortcut(
 
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
-pub(super) fn pad(keys: &[KeyState]) -> PadState {
+pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
     let settings_open = crate::settings::is_open();
     let map_open = mousehook::is_map_active();
     let wheel_open = mousehook::cached_radial_wheel_active();
@@ -1865,7 +1933,13 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
 
     let mdx = MENU_DX.swap(0, Ordering::Relaxed);
     let mdy = MENU_DY.swap(0, Ordering::Relaxed);
-    let wheel = MNK_WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let packet = MNK_WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let physical = (packet >> 32) as i32;
+    let wheel = if packet != 0 && super::mouse::wheel_invert() {
+        (packet as i32).saturating_neg()
+    } else {
+        packet as i32
+    };
     let held_latched = if active_capture {
         LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed)
     } else {
@@ -1876,13 +1950,18 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         | (if held_latched & (1 << 5) != 0 { 1 << 3 } else { 0 })
         | (if held_latched & (1 << 6) != 0 { 1 << 4 } else { 0 });
 
+    let read_held = active_capture && reading_fallback(keys, &BINDINGS) && reel::can_read();
+    // A reader may be hosted in a title menu. F5 redirects only the
+    // wheel; keep all menu clicks and keyboard navigation as they were.
+    let read_in_menu = game_menu_open && read_held && mouse_captured()
+        && mousehook::vehicle_seat() == VehicleSeat::None && !kn_gpu::pipeline::holding_input();
     let (game_menu_btns, menu_swallow_mb) = super::mouse::poll_game_menu_mouse(
         game_menu_open,
         mdx,
         mdy,
-        wheel,
+        if read_in_menu { 0 } else { wheel },
         mouse_mb,
-        alt_held,
+        alt_held || read_in_menu,
         now,
     );
     if menu_swallow_mb != 0 {
@@ -1908,7 +1987,7 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         } else {
             PadState::default()
         };
-        return PadState {
+        let menu_pad = PadState {
             buttons: k.buttons | menu_btns,
             left_trigger: 0.0,
             right_trigger: 0.0,
@@ -1917,6 +1996,19 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
             right_x: further(k.right_x, m_stick.right_x),
             right_y: further(k.right_y, m_stick.right_y),
         };
+        if read_in_menu {
+            return reel::poll(now, physical, reel::Context {
+                captured_play: true,
+                menu: true,
+                seat: VehicleSeat::None,
+                zoom: false,
+                alt: false,
+                read_held: true,
+                direct_stick: pad_stick || k.right_x != 0.0 || k.right_y != 0.0,
+            }).apply(menu_pad);
+        }
+        reel::suspend();
+        return menu_pad;
     }
 
     let last_rs_key = LAST_RIGHT_STICK_KEY_US.load(Ordering::Relaxed);
@@ -1953,7 +2045,7 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         }
     }
 
-    let m = mouse_pad_with(seat, alt_held || look_paused);
+    let mut m = mouse_pad_with(seat, (alt_held || (look_paused && !reel::reading())) && !reel::moving());
     let left_trigger = further(k.left_trigger, m.left_trigger);
     let right_trigger = further(k.right_trigger, m.right_trigger);
     let zooming_scope = super::mouse::scroll_scope_zoom()
@@ -1961,7 +2053,22 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         && !is_flying_seat(seat)
         && left_trigger > 0.5
         && super::mouse::currently_through_scope();
-    let wheel_btns = super::mouse::wheel_buttons(wheel, now, zooming_scope);
+    let contextual = reel::poll(now, physical, reel::Context {
+        captured_play: active_capture && mouse_captured() && !wheel_open && !map_open
+            && !settings_open && !kn_gpu::pipeline::holding_input(),
+        menu: false,
+        seat,
+        zoom: zooming_scope,
+        alt: alt_held,
+        read_held,
+        direct_stick: pad_stick || k.right_x != 0.0 || k.right_y != 0.0,
+    });
+    if reel::reading() && !alt_held {
+        // mouse_pad_with ran before this poll discovered the first reader
+        // frame. Discard only its stale vertical motion, never I/K or a pad.
+        m.right_y = 0.0;
+    }
+    let wheel_btns = super::mouse::wheel_buttons(contextual.remaining_wheel(wheel), now, zooming_scope);
     let steer_active = seat == VehicleSeat::Driver
         && mode != DriverStickMode::DualStick
         && !wheel_open
@@ -2003,7 +2110,7 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         }
     }
 
-    PadState {
+    contextual.apply(PadState {
         buttons,
         left_trigger,
         right_trigger,
@@ -2011,7 +2118,7 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         left_y: k.left_y,
         right_x: further(k.right_x, m.right_x),
         right_y: further(k.right_y, m.right_y),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -2344,18 +2451,82 @@ mod tests {
     }
 
     #[test]
+    fn reading_assist_releases_immediately_and_respects_custom_f5() {
+        let defaults = parse(DEFAULT_BINDINGS).unwrap();
+        let f5 = held(&[0x74]);
+        assert!(reading_fallback(&f5, &defaults));
+        assert!(!reading_fallback(&[], &defaults));
+        assert!(!reading_fallback(&held(&[0x74, 0xa4]), &defaults));
+        for bound in ["A", "LookDown", "Focus", "Horn", "RadioWheel", "Headlights", "FlightFire"] {
+            let b = parse(&format!("{bound} = F5")).unwrap();
+            assert!(!reading_fallback(&f5, &b));
+        }
+        assert!(!reading_fallback(&f5, &parse("Y = 0x74").unwrap()));
+    }
+
+    #[test]
+    fn right_mouse_look_does_not_claim_capture_clicks_or_other_contexts() {
+        let right = 1 << 2;
+        assert!(right_look(right, 0, true, false));
+        assert!(right_look(right | (1 << 1), 1 << 1, true, false));
+        assert!(!right_look(right, right, true, false));
+        assert!(!right_look(right, 0, false, false));
+        assert!(!right_look(right, 0, true, true));
+        assert!(!right_look(1 << 1, 0, true, false));
+        assert!(!right_look(0, 0, true, false));
+    }
+
+    #[test]
+    fn right_click_edges_in_one_frame_only_scale_the_held_packets() {
+        let mut m = CameraMotion::default();
+        m.pending.extend([
+            (1_000, 6, -4, false),
+            (1_100, -10, 10, true),
+            (1_200, 4, -6, false),
+        ]);
+        let delta = m.take(1, 1_300, true);
+        assert_eq!(delta.counts(1.0), (0., 0.));
+        assert_eq!(delta.counts(0.60), (4., -4.));
+        assert_eq!(m.take(2, 1_600, true), delta); // camera blend
+        assert!(m.take(1, 3_000, true).empty());
+        m.pending.push_back((3_100, 1, -1, true));
+        assert_eq!(m.take(1, 3_200, true).counts(0.6), (0.6, -0.6));
+        m.pending.push_back((3_300, 1, -1, false));
+        assert_eq!(m.take(1, 3_400, true).counts(0.6), (1., -1.));
+        assert!(m.take(1, 3_500, true).empty());
+    }
+
+    #[test]
+    fn right_click_counts_are_independent_of_packet_and_frame_rate() {
+        for chunk in [1, 2, 3, 5, 10, 20, 60] {
+            let mut m = CameraMotion::default();
+            let mut sum = (0_f32, 0_f32);
+            for i in 1..=120 {
+                let t = i * 1_000;
+                m.pending.push_back((t, 1, -2, (31..=90).contains(&i)));
+                if i % chunk == 0 {
+                    let (x, y) = m.take(1, t, true).counts(0.6);
+                    sum.0 += x;
+                    sum.1 += y;
+                }
+            }
+            assert!((sum.0 - 96.).abs() < 0.001 && (sum.1 + 192.).abs() < 0.001);
+        }
+    }
+
+    #[test]
     fn camera_hitch_drops_stale_packets_and_keeps_fresh_aim_for_both_cameras() {
         let mut motion = CameraMotion::default();
-        assert_eq!(motion.take(1, 1, false), (0, 0));
+        assert!(motion.take(1, 1, false).empty());
         motion.pending.extend([
-            (2, 500, 500),
-            (50_000, 100, 100),
-            (50_001, 3, -2),
-            (149_999, -1, 4),
+            (2, 500, 500, true),
+            (50_000, 100, 100, false),
+            (50_001, 3, -2, false),
+            (149_999, -1, 4, false),
         ]);
-        assert_eq!(motion.take(1, 150_000, true), (2, 2));
-        assert_eq!(motion.take(2, 150_500, true), (2, 2));
-        assert_eq!(motion.take(1, 151_000, true), (0, 0));
+        assert_eq!(motion.take(1, 150_000, true).counts(0.6), (2.0, 2.0));
+        assert_eq!(motion.take(2, 150_500, true).counts(0.6), (2.0, 2.0));
+        assert!(motion.take(1, 151_000, true).empty());
     }
 
     #[test]
