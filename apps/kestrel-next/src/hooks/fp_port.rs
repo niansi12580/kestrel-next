@@ -312,11 +312,8 @@ unsafe extern "system" fn fp_enforce_restrictions(mgr: *mut u8) {
     unsafe {
         let enforce: EnforceFn = std::mem::transmute(enforce_addr);
         if !enabled {
-            if mgr.add(0x98).cast::<i32>().read() == 2 && set_mode_addr != 0 {
-                let set_mode: SetModeFn = std::mem::transmute(set_mode_addr);
-                set_mode(mgr, 0);
-                mgr.add(0xd8).write(1);
-            }
+            // The toggle above exits manual first person once. The title
+            // still owns temporary first-person views, e.g. using the phone.
             enforce(mgr);
         } else {
             let meta_expr = mgr.add(0x30).cast::<usize>().read();
@@ -641,5 +638,92 @@ mod veh_attach_tests {
         assert!(!should_redirect_veh_to_head(1, true, true, false, true, true, true));
         assert!(!should_redirect_veh_to_head(2, true, false, true, true, true, true));
         assert!(should_redirect_veh_to_head(1, true, true, true, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod native_view_tests {
+    use super::*;
+
+    // The leading storage covers the manager fields accessed by the hook.
+    // Keep the counters in the same allocation, not in the live camera state.
+    #[repr(C, align(16))]
+    #[derive(Default)]
+    struct Camera {
+        words: [u64; 32],
+        writes: usize,
+        native_calls: usize,
+        native_saw: i32,
+    }
+
+    unsafe extern "system" fn set_mode(mgr: *mut u8, mode: i32) {
+        // SAFETY: the test only supplies a pointer to its aligned Camera.
+        unsafe {
+            (*mgr.cast::<Camera>()).writes += 1;
+            mgr.add(0x98).cast::<i32>().write(mode);
+        }
+    }
+
+    unsafe extern "system" fn enforce(mgr: *mut u8) {
+        // SAFETY: same local Camera; record the mode before native processing.
+        unsafe {
+            (*mgr.cast::<Camera>()).native_calls += 1;
+            (*mgr.cast::<Camera>()).native_saw = mgr.add(0x98).cast::<i32>().read();
+        }
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ADDR_ENFORCE_FP.store(0, Ordering::Release);
+            ADDR_SET_VIEW_MODE.store(0, Ordering::Release);
+            LAST_VIEW_MODE_MGR.store(0, Ordering::Release);
+            LAST_TOGGLE_STATE.store(false, Ordering::Release);
+            FP_WAS_ACTIVE.store(false, Ordering::Release);
+            FP_LAST_DIAG.store(0, Ordering::Release);
+            kn_hle::firstperson::set(false);
+            kn_hle::firstperson::reset_view_tracking();
+        }
+    }
+
+    #[test]
+    fn disabling_manual_first_person_does_not_cancel_native_views() {
+        let mut cam = Camera::default();
+        let mgr = std::ptr::from_mut(&mut cam).cast::<u8>();
+        // This binary's only test that drives the camera hook. Never install
+        // real hooks, and remove the local callbacks even on assertion failure.
+        let _reset = Reset;
+        ADDR_ENFORCE_FP.store(enforce as *const () as usize, Ordering::Release);
+        ADDR_SET_VIEW_MODE.store(set_mode as *const () as usize, Ordering::Release);
+        kn_hle::firstperson::set(false);
+
+        // SAFETY: the manager and both callbacks are owned by this test.
+        unsafe {
+            let mode = mgr.add(0x98).cast::<i32>();
+            let flag = mgr.add(0xd8);
+            for previous_writes in [0, 2] {
+                // A phone interaction enters first person and stays there.
+                mode.write(2);
+                flag.write(0);
+                for _ in 0..4 {
+                    fp_enforce_restrictions(mgr);
+                    assert_eq!(cam.native_saw, 2, "native first person was overridden");
+                    assert_eq!((mode.read(), flag.read(), cam.writes), (2, 0, previous_writes));
+                }
+                // The title, not the option, ends the interaction.
+                mode.write(0);
+                fp_enforce_restrictions(mgr);
+                assert_eq!((cam.native_saw, cam.writes), (0, previous_writes));
+                if previous_writes == 0 {
+                    kn_hle::firstperson::set(true);
+                    fp_enforce_restrictions(mgr);
+                    assert_eq!((mode.read(), cam.writes), (2, 1));
+                    kn_hle::firstperson::set(false);
+                    fp_enforce_restrictions(mgr);
+                    assert_eq!((mode.read(), flag.read(), cam.writes), (0, 1, 2));
+                }
+            }
+        }
+        assert_eq!(cam.native_calls, 12);
     }
 }

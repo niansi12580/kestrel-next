@@ -1,4 +1,4 @@
-# Kestrel-Next 0.20.6 — third-party notices
+# Kestrel-Next 0.20.7 — third-party notices
 
 ## Contextual mouse wheel
 
@@ -32,7 +32,7 @@ keyboard prompts in its own input and UI modules.
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.6).
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.7).
 
 ## Background mip preparation
 
