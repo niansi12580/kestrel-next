@@ -117,10 +117,12 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | **Right-click aim** | On foot, hold the right mouse button for **0.60×** camera speed. Release for normal look. Tune it under `F10 → Controls → Right-click aim sensitivity` or set `aim_sensitivity` in `controls.ini`. Use `1.00` for the previous speed. Vehicle and zoom settings are separate. |
 | **Fishing** | After casting, steer with `A / D` and **scroll down to reel in**. Scroll faster to reel faster. Stop scrolling to let go, or scroll up to brake immediately. If the prompt still shows `I J K L`, hold `Alt` and scroll down. The original controls still work. |
 | **Reading** | **Scroll up or down** through a poster or document. The wheel icon replaces `I / K` while reading. Left-click to zoom, `F` to hide text. If the prompt still shows `I / K`, hold `F5` while scrolling. The original keys still work. |
-| **Combat & Scopes** | `Left Click` fire · `Right Click` aim · **`Scroll Wheel` while aiming zooms sniper scopes** · `R` reload · `Tab` weapon wheel |
+| **Combat & Scopes** | `Left Click` fire · `Right Click` aim · **`Scroll Wheel` while aiming zooms sniper scopes** · **`R`** / `Mouse4` reload · `Tab` weapon wheel |
 | **Driving** | `W / S` throttle & brake · `A / D` smooth steering · `Space` handbrake · `H` headlights · `Ctrl` put away phone |
 | **World Map** | **`Left / Middle Drag` pan map** · **`Scroll Wheel` zoom around cursor** · `Left Click` waypoint · `Right Click` back |
 | **Aircraft & Minigames** | `W / S` throttle · `I J K L` (or Numpad / `Alt + Mouse`) pitch, roll & dual-stick minigames |
+
+**Reload bindings:** Keyboard `R` sends pad X. Keyboard `X` now sends pad B; `Backspace` still goes back. Existing custom bindings take priority. To adopt the new layout in `bindings.ini`, replace the two button lines with `X = R, Mouse4` and `B = X, Backspace`, then restart.
 
 ---
 

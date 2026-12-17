@@ -161,7 +161,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (VK_TAB, VIEW),
     (VK_RETURN, A),
     (VK_BACK, B),
-    (b'X', X),
+    (b'R', X), // reload
     (b'Y', Y),
     (VK_UP, UP),
     (VK_DOWN, DOWN),
@@ -172,7 +172,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
     (0x20, A),           // Space
-    (b'R', B),           // reload / back
+    (b'X', B),           // alternate action / back
     (0xA0, LEFT_STICK),  // LShift
     (0xA1, LEFT_STICK),  // RShift
     (0xA2, RIGHT_STICK), // LCtrl
@@ -267,7 +267,7 @@ const AXES: [&str; 10] = [
 /// Default PC bindings when `KN_MNK_BINDINGS` names none: in this title
 /// `A` is Jump on foot and Handbrake in vehicles (`Space`), `LS` (`L3`) is
 /// Sprint / Fast Run on foot (`Shift`), `RS` (`R3`) is Crouch / Stealth on
-/// foot (`Ctrl`, `Mouse3`), and `X` is Action / Melee (`X`, `Mouse4`).
+/// foot (`Ctrl`, `Mouse3`), and pad `X` reloads (`R`, `Mouse4`).
 const DEFAULT_BINDINGS: &str = "\
 Sensitivity = 0.135
 MoveUp = W
@@ -281,8 +281,8 @@ LookRight = L
 RT = Mouse1
 LT = Mouse2
 A = Space, Enter
-B = R, Backspace
-X = X, Mouse4
+B = X, Backspace
+X = R, Mouse4
 Y = F
 LB = Tab
 RB = Q
@@ -539,12 +539,35 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
     parsed
 });
 
-/// The keys bound to each gamepad control, first choice first, for the keyboard
-/// prompts (`kn_game::prompts::use_bound_keys`); `None` while mouse and keyboard
-/// is off. The right stick is the mouse, so a look way without a key has none.
-/// Ported from Darner (`mnk::prompt_keys`).
+/// Use the same route as the keyboard poller. The pad-only stand-in keeps its
+/// original labels; both mouse routes must show the key that actually reloads.
 pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
-    enabled().then(|| bound_controls(&BINDINGS))
+    if enabled() {
+        Some(bound_controls(&BINDINGS))
+    } else if super::mouse::mnk_enabled() {
+        Some(legacy_prompt_keys(super::mouse::configured_buttons()))
+    } else {
+        None
+    }
+}
+
+/// The controls.ini path used stand-in labels for every button. Only override
+/// the two swapped controls, including any explicit assignments from the file.
+fn legacy_prompt_keys(buttons: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
+    PadControl::ALL
+        .iter()
+        .map(|&control| {
+            let bit = match control {
+                PadControl::X => X,
+                PadControl::B => B,
+                _ => return (control, vec![kn_core::pad::fallback_key(control)]),
+            };
+            let keys = buttons
+                .iter()
+                .filter_map(|&(key, b)| (b == bit).then_some(key));
+            (control, keys.collect())
+        })
+        .collect()
 }
 
 /// [`prompt_keys`] for one set of bindings.
@@ -2175,8 +2198,9 @@ mod tests {
         assert!(b.buttons.contains(&(0x10, LEFT_STICK)), "Shift -> LEFT_STICK (Sprint)");
         assert!(b.buttons.contains(&(0x11, RIGHT_STICK)), "Ctrl -> RIGHT_STICK (Crouch)");
         assert!(b.buttons.contains(&(0x04, RIGHT_STICK)), "Mouse3 -> RIGHT_STICK");
-        assert!(b.buttons.contains(&(b'X', X)), "X -> X (Action / Melee)");
-        assert!(b.buttons.contains(&(0x05, X)), "Mouse4 -> X (Action / Melee)");
+        assert!(b.buttons.contains(&(b'R', X)), "R -> pad X (reload)");
+        assert!(b.buttons.contains(&(0x05, X)), "Mouse4 -> pad X");
+        assert!(b.buttons.contains(&(b'X', B)), "X -> pad B");
         assert_eq!(b.axes[5], vec![b'W']);
 
         let controls = bound_controls(&b);
@@ -2190,11 +2214,54 @@ mod tests {
         assert_eq!(keys_for(PadControl::A), vec![0x20, 0x0D]);
         assert_eq!(keys_for(PadControl::LeftStick), vec![0x10]);
         assert_eq!(keys_for(PadControl::RightStick), vec![0x11, 0x04]);
-        assert_eq!(keys_for(PadControl::X), vec![b'X', 0x05]);
+        assert_eq!(keys_for(PadControl::X), vec![b'R', 0x05]);
+        assert_eq!(keys_for(PadControl::B), vec![b'X', VK_BACK]);
         assert_eq!(keys_for(PadControl::RightStickUp), vec![b'I']);
         assert_eq!(keys_for(PadControl::RightStickDown), vec![b'K']);
         assert_eq!(keys_for(PadControl::RightStickLeft), vec![b'J']);
         assert_eq!(keys_for(PadControl::RightStickRight), vec![b'L']);
+    }
+
+    #[test]
+    fn reload_has_one_button_and_custom_bindings_take_precedence() {
+        let default = parse(DEFAULT_BINDINGS).unwrap();
+        let old = parse("X = X, Mouse4\nB = R, Backspace\n").unwrap();
+        for seat in [
+            VehicleSeat::None,
+            VehicleSeat::Passenger,
+            VehicleSeat::Driver,
+        ] {
+            for only in [false, true] {
+                for (layout, reload, back) in [(&default, b'R', b'X'), (&old, b'X', b'R')] {
+                    let eval = |keys: &[u8]| stand_in_pad_with(&held(keys), layout, only, seat);
+                    assert_eq!(eval(&[reload]).buttons, X);
+                    assert_eq!(eval(&[reload, b'W']).buttons, X);
+                    assert_eq!(eval(&[back]).buttons, B);
+                    assert_eq!(eval(&[VK_BACK]).buttons, B);
+                    assert_eq!(eval(&[]).buttons, 0);
+                }
+            }
+        }
+        let partial = parse("Focus = T\n").unwrap();
+        let eval = |key| stand_in_pad_with(&held(&[key]), &partial, false, VehicleSeat::None);
+        assert_eq!(eval(b'R').buttons, X);
+        assert_eq!(eval(b'X').buttons, B);
+    }
+
+    #[test]
+    fn legacy_reload_labels_use_the_actual_bindings_and_keep_other_prompts() {
+        let controls = legacy_prompt_keys(&[(b'P', X), (5, X), (b'K', B), (VK_BACK, B)]);
+        let keys = |c| {
+            &controls
+                .iter()
+                .find(|(control, _)| *control == c)
+                .unwrap()
+                .1
+        };
+        assert_eq!(keys(PadControl::X), &[b'P', 5]);
+        assert_eq!(keys(PadControl::B), &[b'K', VK_BACK]);
+        assert_eq!(keys(PadControl::A), &[VK_RETURN]);
+        assert_eq!(controls.len(), PadControl::ALL.len());
     }
 
     #[test]
@@ -2381,8 +2448,8 @@ mod tests {
         assert_eq!(eval(&[0x20], VehicleSeat::Passenger).buttons, A);
         assert_eq!(eval(&[0x20], VehicleSeat::Driver).buttons, A);
 
-        // X key: Action / Melee (X) on foot.
-        assert_eq!(eval(&[b'X'], VehicleSeat::None).buttons, X);
+        assert_eq!(eval(b"R", VehicleSeat::None).buttons, X);
+        assert_eq!(eval(b"X", VehicleSeat::None).buttons, B);
 
         // Shift while driving: suppresses A | X | LEFT_STICK and drives RT throttle + forward pitch (+1.0).
         let drv_shift = eval(&[0xA0], VehicleSeat::Driver);

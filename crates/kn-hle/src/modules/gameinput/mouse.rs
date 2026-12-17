@@ -2,7 +2,7 @@
 //!
 //! - Raw Input (`WM_INPUT`) mouse look mapped smoothly to the right analog stick
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
-//!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
+//!   MMB = Right Stick Click, Mouse4 = reload in the shipped preset, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`KN_WHEEL_SENS`, `KN_WHEEL_SCROLL_INVERT`)
 //! - Natural PC action keybinds + customizable `controls.ini` beside `kestrel-next`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
@@ -628,6 +628,23 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Space, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
+    // Preserve old controls.ini aliases ("action" was pad X, "reload" was B).
+    // New presets use the actual pad names. A missing partner picks the first
+    // free key; an explicit "none" is an empty list and must stay unbound.
+    let legacy = custom.contains_key("action") || custom.contains_key("reload");
+    let (reload, back) = if legacy { (b'X', b'R') } else { (b'R', b'X') };
+    let x = key_for(&["x", "action"], 0);
+    let b = key_for(&["b", "reload"], 0);
+    for (keys, other, defaults, bit) in [(&x, &b, [reload, back], X), (&b, &x, [back, reload], B)] {
+        if keys.as_slice() == [0] {
+            if let Some(key) = defaults.into_iter().find(|k| !other.contains(k)) {
+                buttons.push((key, bit));
+            }
+        } else {
+            buttons.extend(keys.iter().map(|&key| (key, bit)));
+        }
+    }
+
     let mut push_bind = |names: &[&str], default: u8, bit: u32| {
         for vk in key_for(names, default) {
             buttons.push((vk, bit));
@@ -639,8 +656,6 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "jump"], 0x20, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "action"], b'X', X);
-    push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
     push_bind(&["interact"], b'E', RIGHT);
@@ -811,6 +826,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             gear: flight_field(&["flight_gear", "flightgear"], preset_flight.gear),
         },
     }
+}
+
+pub(super) fn configured_buttons() -> &'static [(u8, u32)] {
+    &load_config().buttons
 }
 
 pub(super) fn configured_vehicle_and_flight_binds() -> (Vec<u8>, Vec<u8>, Vec<u8>, FlightBinds) {
@@ -1411,7 +1430,7 @@ pub(super) fn lean_side(vk: u8) -> u8 {
 /// put-away) while the phone is open at the wheel (#4559):
 /// - Any lean side explicitly bound to `B` (Classic PC: `Ctrl -> B`) acts as `B`.
 /// - When neither lean key is explicitly bound to `B` (default `Ctrl -> RS`,
-///   `B -> R, Backspace`) and `Ctrl` is not bound to another non-stick button,
+///   `B -> X, Backspace`) and `Ctrl` is not bound to another non-stick button,
 ///   `Ctrl` also acts as `B` while the phone is open so pressing `Ctrl` puts the
 ///   phone away at the wheel out of the box.
 pub(super) fn wheel_phone_lean_b_sides(buttons_list: &[(u8, u32)]) -> (bool, bool) {
@@ -2292,19 +2311,49 @@ mod tests {
     }
 
     #[test]
+    fn reload_defaults_do_not_override_explicit_or_partial_controls() {
+        for (text, reload, back) in [
+            ("", b'R', b'X'),
+            ("x = R, Mouse4\nb = X", b'R', b'X'),
+            ("action = X\nreload = R", b'X', b'R'),
+            ("x = X", b'X', b'R'),
+            ("b = R", b'X', b'R'),
+            ("x = U\nb = O", b'U', b'O'),
+        ] {
+            let cfg = build_bindings(&parse_ini_text(text));
+            let press = |vk| move_and_buttons(&cfg, &[ks(vk)], 0).0;
+            assert_eq!(press(reload), X, "{text}");
+            assert_eq!(press(back), B, "{text}");
+            assert_eq!(press(0x08), B, "{text}");
+            if text.contains("Mouse4") {
+                assert_eq!(move_and_buttons(&cfg, &[], MB_X1).0, X);
+            }
+        }
+        for (text, expected) in [("x = R, X", X), ("b = R, X", B), ("x = none\nb = none", 0)] {
+            let cfg = build_bindings(&parse_ini_text(text));
+            for &key in b"RX" {
+                assert_eq!(move_and_buttons(&cfg, &[ks(key)], 0).0, expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn melee_adds_a_key_for_x_beside_action_and_jump_maps_to_a() {
         let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false, false);
         let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false, false);
         let key_x = |b: &Bindings| eval_buttons(b, &[ks(b'X')], 0, false, false, false, false);
-        // `jump = SPACE` maps to A, while `action = X` and `melee = Mouse4` map to X.
-        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        // Preserve explicit pre-0.20.7 assignments in custom files.
+        let b = build_bindings(&parse_ini_text(
+            "jump = SPACE\naction = X\nmelee = Mouse4\n",
+        ));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
         assert_eq!(key_x(&b), X, "X presses action (X)");
         assert_eq!(space(&b), A, "Space jumps (A)");
         // Melee alone keeps jump's and action's default keys.
         let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
         assert_eq!(space(&b), A, "Space still jumps (A)");
-        assert_eq!(key_x(&b), X, "X still presses X");
+        assert_eq!(key_x(&b), B);
+        assert_eq!(move_and_buttons(&b, &[ks(b'R')], 0).0, X);
         // Each is cleared on its own.
         let b = build_bindings(&parse_ini_text("jump = none\naction = none\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X);
@@ -2349,11 +2398,12 @@ mod tests {
         assert_eq!(move_and_buttons(&b, &[ks(0xA0)], 0), (0, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(0xA0), ks(b'D')], 0), (LEFT_STICK, 1.0, 0.0));
 
-        // Ctrl crouches (RIGHT_STICK), Space/Enter confirms/jumps (A), X performs action (X).
+        // Ctrl crouches (RIGHT_STICK), Space/Enter confirms/jumps (A), R reloads (X).
         assert_eq!(move_and_buttons(&b, &[ks(0xA2)], 0), (RIGHT_STICK, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(0x20)], 0), (A, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(0x0D)], 0), (A, 0.0, 0.0));
-        assert_eq!(move_and_buttons(&b, &[ks(b'X')], 0), (X, 0.0, 0.0));
+        assert_eq!(move_and_buttons(&b, &[ks(b'R')], 0), (X, 0.0, 0.0));
+        assert_eq!(move_and_buttons(&b, &[ks(b'X')], 0), (B, 0.0, 0.0));
     }
 
     #[test]
@@ -2426,7 +2476,7 @@ mod tests {
 
     #[test]
     fn wheel_phone_ctrl_presses_b_while_the_phone_is_open_and_closes_when_idle_or_off_wheel() {
-        // Both Classic PC (`b = CTRL`) and Kestrel-Next default bindings (`Ctrl = RS`, `B = R, Backspace`)
+        // Both Classic PC (`b = CTRL`) and Kestrel-Next default bindings (`Ctrl = RS`, `B = X, Backspace`)
         // let Ctrl put the phone away at the wheel when `phone_open` is true.
         for b in [
             build_bindings(&parse_ini_text("b = CTRL\ncrouch = C\n")),
