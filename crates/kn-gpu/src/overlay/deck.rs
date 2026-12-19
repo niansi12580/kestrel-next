@@ -109,7 +109,7 @@ impl Canvas {
         self.fill(one, y1.saturating_sub(one), end, y1, BAND_HAIRLINE);
     }
 
-    /// Three glyphs in a 20×20 design grid: display, controls, sliders.
+    /// 20×20 glyphs: display, controls, sliders, story reticle.
     pub(super) fn tab_icon(&mut self, look: Look, tab: usize, x: u32, center: u32, ink: Rgb) {
         let s = look.scale;
         let p = |u: f32, v: f32| [x as f32 + u * s, center as f32 + (v - 10.) * s];
@@ -141,6 +141,14 @@ impl Canvas {
                 path(&[(6.5, 7.), (6.5, 10.)]);
                 path(&[(12., 9.), (12.2, 9.)]);
                 path(&[(14.5, 7.5), (14.7, 7.5)]);
+            }
+            3 => {
+                for (x, y) in [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)] {
+                    path(&[(10. + 3. * x, 10. + 7. * y), (10. + 7. * x, 10. + 7. * y),
+                        (10. + 7. * x, 10. + 3. * y)]);
+                }
+                path(&[(7., 10.), (13., 10.)]);
+                path(&[(10., 7.), (10., 13.)]);
             }
             _ => {
                 for (u, v) in [(7., 4.), (13., 10.), (7., 16.)] {

@@ -36,7 +36,8 @@ struct RawShapeTag {
 // Sparse overrides of KeyCaps, not additional controller styles.
 const REEL: usize = 3;
 const READ: usize = 4;
-const SLOTS: usize = READ + 1;
+const DRIVER: usize = 5;
+const SLOTS: usize = DRIVER + 1;
 type Variants = [Option<RawShapeTag>; SLOTS];
 type DiffShapeMap = HashMap<u16, Variants>;
 type DefineShapeFn = unsafe extern "system" fn(*mut c_void, *const i32) -> i64;
@@ -131,7 +132,8 @@ pub(super) fn index_shapes(
     };
     let reel_shapes = diff.values().filter(|shapes| shapes[REEL].is_some()).count();
     let read_shapes = diff.values().filter(|shapes| shapes[READ].is_some()).count();
-    tracing::info!(shapes = diff.len(), reel_shapes, read_shapes, "prompts: indexed live-swappable icon shapes");
+    let driver_shapes = diff.values().filter(|shapes| shapes[DRIVER].is_some()).count();
+    tracing::info!(shapes = diff.len(), reel_shapes, read_shapes, driver_shapes, "prompts: indexed live-swappable icon shapes");
     let mut indexed = INDEXED.lock().unwrap_or_else(PoisonError::into_inner);
     if indexed.len() >= 8 {
         indexed.remove(0);
@@ -151,6 +153,7 @@ fn shape_variants(original: &[u8], key_caps: Option<&[u8]>, playstation: Option<
         .and_then(|movie| shape_tags(&movie));
     let reel_map = variant(WheelHint::Reel);
     let read_map = variant(WheelHint::Read);
+    let driver_map = key_caps.and_then(super::super::driver_caps).and_then(|movie| shape_tags(&movie));
     let diff: DiffShapeMap = xb_map
         .into_iter()
         .filter_map(|(id, xb)| {
@@ -161,9 +164,9 @@ fn shape_variants(original: &[u8], key_caps: Option<&[u8]>, playstation: Option<
             let ink = |map: &Option<HashMap<u16, RawShapeTag>>| map.as_ref().and_then(|m| m.get(&id))
                 .filter(|&tag| kc.as_ref().is_some_and(|k| k != &xb && k != tag))
                 .cloned();
-            let (reel, read) = (ink(&reel_map), ink(&read_map));
+            let (reel, read, driver) = (ink(&reel_map), ink(&read_map), ink(&driver_map));
             (kc.as_ref().is_some_and(|t| t != &xb) || ps.as_ref().is_some_and(|t| t != &xb))
-                .then_some((id, [Some(xb), kc, ps, reel, read]))
+                .then_some((id, [Some(xb), kc, ps, reel, read, driver]))
         })
         .collect();
     Some(diff)
@@ -600,16 +603,17 @@ unsafe fn detach_swapped_nodes(
     }
 }
 
-fn target_slot(style: Style, hint: WheelHint) -> usize {
+fn target_slot(style: Style, hint: WheelHint, driving: bool) -> usize {
     match (style, hint) {
         (Style::KeyCaps, WheelHint::Reel) => REEL,
         (Style::KeyCaps, WheelHint::Read) => READ,
+        (Style::KeyCaps, WheelHint::Normal) if driving => DRIVER,
         _ => style as usize,
     }
 }
 
 fn available_slot(requested: usize, shapes: &[usize; SLOTS]) -> usize {
-    if matches!(requested, REEL | READ) && shapes[requested] == 0 {
+    if matches!(requested, REEL | READ | DRIVER) && shapes[requested] == 0 {
         Style::KeyCaps as usize
     } else {
         requested
@@ -623,7 +627,9 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
     // SAFETY: forwarding original `HAL::BeginFrame` call.
     let ok = unsafe { (t.orig_hal_begin)(hal) };
     let want = active_style();
-    let requested = target_slot(want, wheel_hint());
+    let requested = target_slot(
+        want, wheel_hint(), super::super::DRIVER_AXES.load(Ordering::Acquire),
+    );
     if ok == 0 || hal.is_null() || APPLIED_STYLE.load(Ordering::Acquire) == requested as u8 {
         return ok;
     }
@@ -735,6 +741,7 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
                 ?want,
                 reel = requested == REEL,
                 reading = requested == READ,
+                driver_axes = requested == DRIVER,
                 icons = swapped.len(),
                 rebuilt_roots = dirty_roots.len(),
                 "prompts: live-switched icon shapes"
@@ -792,20 +799,54 @@ mod tests {
         for id in [2700, 2601, 2801, 3301, 3701] {
             assert!(diff[&id][READ].is_none());
         }
-        assert_eq!(available_slot(READ, &[1, 2, 3, 4, 0]), Style::KeyCaps as usize);
+        assert_eq!(available_slot(READ, &[1, 2, 3, 4, 0, 6]), Style::KeyCaps as usize);
+    }
+
+    #[test]
+    fn excavator_changes_only_vertical_left_stick_and_travel_legends() {
+        use crate::prompts::{BLACK, label};
+        let original = icon_movie(&known_icons());
+        let fonts = Fonts::open();
+        let keys = key_caps(&original, &|c| fonts.glyph(c)).unwrap();
+        let diff = shape_variants(&original, Some(&keys), None).unwrap();
+        let mut changed: Vec<_> = diff.iter()
+            .filter_map(|(&id, v)| v[DRIVER].as_ref().map(|_| id)).collect();
+        changed.sort_unstable();
+        assert_eq!(changed, [1201, 1301, 1801, 3501, 3701]);
+        let letters = "ShiftCtrlWS".chars().map(|c| (c, fonts.glyph(c).unwrap())).collect();
+        for (id, names) in [
+            (1201, &["Shift"][..]),
+            (1301, &["Ctrl"][..]),
+            (1801, &["Shift", "Ctrl"][..]),
+            (3501, &["S"][..]),
+            (3701, &["W"][..]),
+        ] {
+            let ink = label(names, &letters).unwrap();
+            let shape = kn_formats::gfx::shape(id, BLACK, &ink).unwrap();
+            let expected = kn_formats::gfx::Movie::parse(&keys).unwrap().replace_shapes(&[shape]).unwrap();
+            assert!(diff[&id][DRIVER].as_ref() == shape_tags(&expected).unwrap().get(&id));
+        }
+        for id in [1701, 1800, 1901, 2001, 2701, 3601] {
+            assert!(diff[&id][DRIVER].is_none());
+        }
     }
 
     #[test]
     fn defaults_return_on_exit_and_gamepad_styles_always_win() {
         for style in [Style::Xbox, Style::PlayStation, Style::KeyCaps] {
             let base = style as usize;
-            let slots = [1, 2, 3, 4, 5];
-            let normal = target_slot(style, WheelHint::Normal);
-            let fishing = target_slot(style, WheelHint::Reel);
-            let reading = target_slot(style, WheelHint::Read);
+            let slots = [1, 2, 3, 4, 5, 6];
+            let normal = target_slot(style, WheelHint::Normal, false);
+            let fishing = target_slot(style, WheelHint::Reel, false);
+            let reading = target_slot(style, WheelHint::Read, false);
+            let driving = target_slot(style, WheelHint::Normal, true);
+            assert_eq!(driving, if style == Style::KeyCaps { DRIVER } else { base });
+            assert_eq!(available_slot(driving, &[1, 2, 3, 4, 5, 0]), base);
+            assert_eq!(target_slot(style, WheelHint::Reel, true), fishing);
+            assert_eq!(target_slot(style, WheelHint::Read, true), reading);
             assert_eq!(available_slot(normal, &slots), base);
-            assert_eq!(available_slot(fishing, &[1, 2, 3, 0, 5]), base);
-            assert_eq!(available_slot(reading, &[1, 2, 3, 4, 0]), base);
+            assert_eq!(available_slot(fishing, &[1, 2, 3, 0, 5, 6]), base);
+            assert_eq!(available_slot(reading, &[1, 2, 3, 4, 0, 6]), base);
             assert_eq!(available_slot(reading, &slots), if style == Style::KeyCaps { READ } else { base });
             assert_eq!(available_slot(fishing, &slots), if style == Style::KeyCaps { REEL } else { base });
         }

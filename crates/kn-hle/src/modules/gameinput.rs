@@ -1082,6 +1082,15 @@ impl State {
         } else {
             fallback(&keys)
         };
+        if crate::story::aim_enabled() {
+            let lt = pads.iter().flatten().any(|p| p.left_trigger >= 0.35);
+            let manual = pads.iter().flatten().any(|p| p.right_x.abs().max(p.right_y.abs()) > 0.70);
+            crate::story::poll_aim(
+                mnk::story_aim_held(),
+                lt,
+                !manual && host::focused() && !kn_gpu::pipeline::holding_input(),
+            );
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

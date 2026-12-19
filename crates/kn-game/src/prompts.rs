@@ -74,6 +74,17 @@ impl Style {
 
 static ACTIVE_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
 static DYNAMIC: AtomicBool = AtomicBool::new(false);
+
+/// The driver's vertical stick is Shift/Ctrl, not W/S. Keep this separate
+/// from wheel ownership so switching a legend cannot consume mouse input.
+static DRIVER_AXES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_driver_axes(enabled: bool) {
+    if DRIVER_AXES.load(Ordering::Relaxed) != enabled {
+        DRIVER_AXES.store(enabled, Ordering::Release);
+    }
+}
+
 /// A single wheel owner at a time. A reader changes only the vertical
 /// right-stick pair; reeling changes only the full four-way caps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -353,7 +364,10 @@ fn cap() -> Contour {
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
 /// in two rows of two keys for four. `None` when a character has no glyph.
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
-    let rows: Vec<String> = if keys.len() == 4 {
+    let rows: Vec<String> = if keys == ["Shift", "Ctrl"] {
+        // Stacking them gives each key a full line in the small two-way cap.
+        vec!["Shift".into(), "Ctrl".into()]
+    } else if keys.len() == 4 {
         keys.chunks(2).map(<[&str]>::concat).collect()
     } else {
         vec![keys.concat()]
@@ -648,6 +662,42 @@ pub(crate) fn key_caps(
         return Err(Refusal::NothingDrawn);
     }
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
+/// Sparse driver-only ink. Keep the caps, A/D, Q, four-way hotwire dial
+/// and both controller styles untouched. Never edit the cached base movie.
+#[cfg(windows)]
+fn driver_caps(keycaps: &[u8]) -> Option<Vec<u8>> {
+    let Icons { movie, icons } = read_icons(keycaps).ok()?;
+    let fonts = font::Fonts::open();
+    let mut glyphs = HashMap::new();
+    let mut changes = Vec::new();
+    for (number, shapes) in icons {
+        let [_, front, ..] = shapes.as_slice() else { continue };
+        let keys = match number {
+            12 => vec!["Shift"],
+            13 => vec!["Ctrl"],
+            18 => vec!["Shift", "Ctrl"],
+            35 => input_labels(&[PadControl::LeftStickDown]).unwrap_or_default(),
+            37 => input_labels(&[PadControl::LeftStickUp]).unwrap_or_default(),
+            _ => continue,
+        };
+        if keys.is_empty() { continue; }
+        for c in keys.iter().flat_map(|s| s.chars()) {
+            if let std::collections::hash_map::Entry::Vacant(e) = glyphs.entry(c)
+                && let Some(g) = fonts.glyph(c)
+            {
+                e.insert(g);
+            }
+        }
+        if let Some(ink) = label(&keys, &glyphs)
+            && let Some(shape) = gfx::shape(*front, BLACK, &ink)
+        {
+            changes.push(shape);
+        }
+    }
+    if changes.is_empty() { return None; }
+    movie.replace_shapes(&changes)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].

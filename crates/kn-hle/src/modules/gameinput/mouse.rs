@@ -486,17 +486,21 @@ fn load_config() -> &'static Bindings {
                 candidates.push(PathBuf::from(trimmed));
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("controls.ini"));
-                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+        // A private profile must never fall back to a writable normal
+        // controls.ini, even if its own file became unreadable.
+        if !crate::story::requested() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(root) = exe.parent().and_then(|p| p.parent()) {
+                    candidates.push(root.join("controls.ini"));
+                    candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+                }
+                if let Some(bin) = exe.parent() {
+                    candidates.push(bin.join("controls.ini"));
+                }
             }
-            if let Some(bin) = exe.parent() {
-                candidates.push(bin.join("controls.ini"));
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("controls.ini"));
             }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("controls.ini"));
         }
         let default_write_path = candidates.first().cloned();
         let mut loaded_path: Option<PathBuf> = None;
@@ -1552,7 +1556,9 @@ fn eval_buttons(
     flying: bool,
     moving: bool,
 ) -> u32 {
-    let driving_active = driving && cfg.keyboard_driving;
+    // The caller already used the current F10 switch. The parsed INI is
+    // only its initial value; checking it here would undo a live toggle.
+    let driving_active = driving;
     // Horn / radio / headlights keys act only at the wheel; while the weapon / item
     // wheel key (LB, Tab) is held they keep their on-foot action so Tab + Q (RB)
     // switches item-wheel panels on a bike or in a car as it does on foot.
@@ -1716,6 +1722,15 @@ fn move_and_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f3
     move_and_buttons_for_seat(cfg, keys, mb, false, false, false)
 }
 
+fn apply_drive_triggers(cfg: &Bindings, keys: &[KeyState], brake: &mut f32, gas: &mut f32) {
+    if cfg.move_up != 0 && key_held(keys, cfg.move_up) {
+        *gas = 1.0;
+    }
+    if cfg.move_down != 0 && key_held(keys, cfg.move_down) {
+        *brake = 1.0;
+    }
+}
+
 fn move_and_buttons_for_seat(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -1732,11 +1747,12 @@ fn move_and_buttons_for_seat(
         }
     };
     let left_x = on(cfg.move_right) - on(cfg.move_left);
-    let lean_active = driving && cfg.keyboard_driving && !cinematic;
-    let left_y = if lean_active {
-        on(0x10) - on(0x11)
-    } else {
+    let left_y = if !driving {
         on(cfg.move_up) - on(cfg.move_down)
+    } else if cinematic {
+        0.0
+    } else {
+        on(0x10) - on(0x11)
     };
     let moving = left_x != 0.0 || left_y != 0.0;
     let buttons = eval_buttons(cfg, keys, mb, driving, cinematic, flying, moving);
@@ -2103,6 +2119,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         move_and_buttons_for_seat(cfg, keys, mb, driving, cinematic, flying);
 
     if let Some(menu_btns) = game_menu_btns {
+        kn_game::prompts::set_driver_axes(false);
         buttons |= menu_btns;
         left_x = filter_vehicle_steering(left_x, false);
         let (mut rx, mut ry) = if alt_held {
@@ -2143,13 +2160,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         scroll_scope_zoom() && !driving && !flying && left_trigger > 0.5 && currently_through_scope();
     buttons |= wheel_buttons(wheel, now_us, zooming_scope);
 
+    let mut driver_axes = false;
     if driving {
-        if cfg.move_up != 0 && key_held(keys, cfg.move_up) {
-            right_trigger = 1.0;
-        }
-        if cfg.move_down != 0 && key_held(keys, cfg.move_down) {
-            left_trigger = 1.0;
-        }
+        apply_drive_triggers(cfg, keys, &mut left_trigger, &mut right_trigger);
         let up_held = cfg
             .buttons
             .iter()
@@ -2166,6 +2179,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
                     phone_input_held(cfg, keys, mb),
                 );
         apply_wheel_phone_back(cfg, keys, phone_open, &mut buttons, &mut left_y);
+        driver_axes = !cinematic && !phone_open && !settings_open && !wheel_open && !map_open;
     } else if flying {
         apply_flight_overrides(
             cfg,
@@ -2179,6 +2193,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
+    kn_game::prompts::set_driver_axes(driver_axes);
     left_x = filter_vehicle_steering(
         left_x,
         seat == VehicleSeat::Driver && !wheel_open && !map_open && !alt_held,
@@ -2443,6 +2458,26 @@ mod tests {
             eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false, false),
             LEFT_SHOULDER
         );
+    }
+
+    #[test]
+    fn excavator_legacy_controls_obey_the_live_keyboard_driving_switch() {
+        for ini in ["keyboard_driving = 0", "keyboard_driving = 1"] {
+            let cfg = build_bindings(&parse_ini_text(ini));
+            for mask in 0u8..128 {
+                let keys: Vec<_> = [b'W', b'S', b'A', b'D', 0xA0, 0xA2, b'Q'].into_iter()
+                    .enumerate().filter_map(|(i, vk)| (mask & (1 << i) != 0).then_some(ks(vk))).collect();
+                let on = |i: u8| f32::from((mask >> i) & 1);
+                let (buttons, x, y) = move_and_buttons_for_seat(&cfg, &keys, 0, true, false, false);
+                let (mut brake, mut gas) = (0., 0.);
+                apply_drive_triggers(&cfg, &keys, &mut brake, &mut gas);
+                assert_eq!((brake, gas, x, y), (on(1), on(0), on(3)-on(2), on(4)-on(5)));
+                assert_eq!(buttons, if mask & 64 != 0 { RIGHT_SHOULDER } else { 0 });
+            }
+            let w = [ks(b'W')];
+            assert_eq!(move_and_buttons_for_seat(&cfg, &w, 0, false, false, false).2, 1.0);
+            assert_eq!(move_and_buttons_for_seat(&cfg, &w, 0, true, true, false).2, 0.0);
+        }
     }
 
     #[test]

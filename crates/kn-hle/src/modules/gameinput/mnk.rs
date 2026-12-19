@@ -481,6 +481,9 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())
             }
         },
+        // Never pick up a new binding file from the normal profile after
+        // the private copy has been made without a custom mapping.
+        None if crate::story::requested() => ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned()),
         // Unset: `bindings.ini` in the package's folder (beside `series-x.cmd`), then in
         // `bin\`, if there is one; else the built-in defaults.
         None => std::env::current_exe()
@@ -551,8 +554,8 @@ pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
     }
 }
 
-/// The controls.ini path used stand-in labels for every button. Only override
-/// the two swapped controls, including any explicit assignments from the file.
+/// The legacy controls.ini route has its own reload, back, wheel and
+/// cover/claw bindings. Do not label its RB as the fallback E (interact).
 fn legacy_prompt_keys(buttons: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
     PadControl::ALL
         .iter()
@@ -560,6 +563,8 @@ fn legacy_prompt_keys(buttons: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
             let bit = match control {
                 PadControl::X => X,
                 PadControl::B => B,
+                PadControl::LeftShoulder => LEFT_SHOULDER,
+                PadControl::RightShoulder => RIGHT_SHOULDER,
                 _ => return (control, vec![kn_core::pad::fallback_key(control)]),
             };
             let keys = buttons
@@ -732,21 +737,44 @@ fn normalize_stick(x: f32, y: f32) -> (f32, f32) {
     }
 }
 
-/// Driving axis modes for `VehicleSeat::Driver`:
-/// - `Moving`: normal driving (`W/S` = `RT/LT` only, full `±1.0` `left_x` steering,
-///   `Shift/Ctrl` manual pitch/lean).
-/// - `Stationary`: parked or unstarted/hotwired vehicle (`< 1.0 m/s`): `W/S` press
-///   `RT/LT` (so a running car drives off immediately) AND deflect `left_y` on the
-///   unit circle (so the left `[WA / SD]` hotwire dial moves in all 8 directions
-///   from the very first `W`/`S` press).
-/// - `DualStick`: dual-stick minigame active (`I/J/K/L` used recently, `Alt` held,
-///   or free-look camera paused): `WASD` acts as a pure unit-circle 2D Left Stick
-///   without pressing `RT/LT`.
+/// Speed does not distinguish a parked vehicle from a hotwire dial. In
+/// keyboard driving the triggers own travel; left-stick Y is an independent
+/// boom/lean control. Only a dual-stick interaction puts WASD back on LS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DriverStickMode {
-    Moving,
-    Stationary,
+    Driving,
     DualStick,
+}
+
+fn driver_mode(keyboard: bool, alt: bool, camera_paused: bool, recent_stick: bool) -> DriverStickMode {
+    // A stalled camera alone (e.g. a shader hitch) must never move a boom.
+    // Keep the IJKL latch between strokes only in a locked-camera minigame.
+    if !keyboard || alt || (camera_paused && recent_stick) {
+        DriverStickMode::DualStick
+    } else {
+        DriverStickMode::Driving
+    }
+}
+
+/// Both bindings.ini and the physical-key fallback must agree on this split.
+/// Keep the full steering range even when travelling or operating the boom.
+fn driver_axes(
+    triggers: (f32, f32),
+    movement: (f32, f32, f32),
+    keys: &[KeyState],
+    lean_active: bool,
+    phone_uses: (bool, bool),
+) -> (f32, f32, f32, f32) {
+    let (lt, rt) = triggers;
+    let (x, up, down) = movement;
+    let pitch = if lean_active {
+        let shift = any_shift_held(keys) && !phone_uses.0;
+        let ctrl = any_ctrl_held(keys) && !phone_uses.1;
+        f32::from(u8::from(shift)) - f32::from(u8::from(ctrl))
+    } else {
+        0.0
+    };
+    (lt.max(down), rt.max(up), x, pitch)
 }
 
 fn is_flying_seat(seat: VehicleSeat) -> bool {
@@ -801,8 +829,8 @@ fn apply_flight_keys(
 }
 
 /// The pad from `bindings.ini` alone (`KN_BINDINGS_ONLY=1`). Driving, MoveUp
-/// and MoveDown also press the right and left triggers, Space pulls the
-/// handbrake (`A`), and Shift accelerates + pitches forward instead of braking.
+/// and MoveDown press only the right and left triggers, Space pulls the
+/// handbrake (`A`), and Shift/Ctrl move only the boom or lean axis.
 fn bound_only_pad(
     keys: &[KeyState],
     b: &Bindings,
@@ -831,35 +859,13 @@ fn bound_only_pad(
     let (shift_b, ctrl_b) = super::mouse::wheel_phone_lean_b_sides(&b.buttons);
     let (lt, rt, raw_lx, up, down) = (axis(0), axis(1), axis(3) - axis(2), axis(5), axis(4));
     let (mut left_trigger, mut right_trigger, mut left_x, mut left_y) = if effective_driving {
-        let brake = lt.max(down);
-        if lean_active {
-            let shift = if any_shift_held(keys) && !(phone_open && shift_b) {
-                1.0
-            } else {
-                0.0
-            };
-            let ctrl = if any_ctrl_held(keys) && !(phone_open && ctrl_b) {
-                1.0
-            } else {
-                0.0
-            };
-            let throttle = rt.max(up).max(if brake == 0.0 { shift } else { 0.0 });
-            if mode == DriverStickMode::Stationary {
-                let raw_ly = if shift != 0.0 || ctrl != 0.0 {
-                    shift - ctrl
-                } else {
-                    up - down
-                };
-                let (nx, ny) = normalize_stick(raw_lx, raw_ly);
-                (brake, throttle, nx, ny)
-            } else {
-                (brake, throttle, raw_lx, shift - ctrl)
-            }
-        } else {
-            let throttle = rt.max(up);
-            let (nx, ny) = normalize_stick(raw_lx, up - down);
-            (brake, throttle, nx, ny)
-        }
+        driver_axes(
+            (lt, rt),
+            (raw_lx, up, down),
+            keys,
+            lean_active,
+            (phone_open && shift_b, phone_open && ctrl_b),
+        )
     } else {
         let (nx, ny) = normalize_stick(raw_lx, up - down);
         (lt, rt, nx, ny)
@@ -932,7 +938,7 @@ fn bound_only_pad(
 }
 
 /// The keys' pad: the table, and the file's buttons, a key the file binds
-/// driving only that. Driving: W/Shift and S are throttle and brake, Space is
+/// driving only that. Driving: W and S are throttle and brake, Space is
 /// handbrake (`A`), Shift and Ctrl pitch forward/back (without handbrake/horn),
 /// E honks the horn (`LS`), and H toggles headlights (`X`).
 fn stand_in_pad_with_state(
@@ -961,7 +967,7 @@ fn stand_in_pad_with(
     bindings_only: bool,
     seat: VehicleSeat,
 ) -> PadState {
-    stand_in_pad_with_mode(keys, b, bindings_only, seat, DriverStickMode::Moving)
+    stand_in_pad_with_mode(keys, b, bindings_only, seat, DriverStickMode::Driving)
 }
 
 #[cfg(test)]
@@ -1036,37 +1042,13 @@ fn stand_in_pad_for_seat(
     let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
     let raw_lx = on(KEY_MOVE_RIGHT) - on(KEY_MOVE_LEFT);
     let (mut left_trigger, mut right_trigger, mut left_x, mut left_y) = if effective_driving {
-        let brake = on(KEY_LT).max(on(KEY_MOVE_DOWN));
-        if lean_active {
-            let shift = if any_shift_held(keys) && !(phone_open && shift_b) {
-                1.0
-            } else {
-                0.0
-            };
-            let ctrl = if any_ctrl_held(keys) && !(phone_open && ctrl_b) {
-                1.0
-            } else {
-                0.0
-            };
-            let throttle = on(KEY_RT)
-                .max(on(KEY_MOVE_UP))
-                .max(if brake == 0.0 { shift } else { 0.0 });
-            if mode == DriverStickMode::Stationary {
-                let raw_ly = if shift != 0.0 || ctrl != 0.0 {
-                    shift - ctrl
-                } else {
-                    on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN)
-                };
-                let (nx, ny) = normalize_stick(raw_lx, raw_ly);
-                (brake, throttle, nx, ny)
-            } else {
-                (brake, throttle, raw_lx, shift - ctrl)
-            }
-        } else {
-            let throttle = on(KEY_RT).max(on(KEY_MOVE_UP));
-            let (nx, ny) = normalize_stick(raw_lx, on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN));
-            (brake, throttle, nx, ny)
-        }
+        driver_axes(
+            (on(KEY_LT), on(KEY_RT)),
+            (raw_lx, on(KEY_MOVE_UP), on(KEY_MOVE_DOWN)),
+            keys,
+            lean_active,
+            (phone_open && shift_b, phone_open && ctrl_b),
+        )
     } else {
         let (nx, ny) = normalize_stick(raw_lx, on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN));
         (on(KEY_LT), on(KEY_RT), nx, ny)
@@ -1363,6 +1345,17 @@ fn look_camera_paused_for_minigame(now: u64) -> bool {
     }
     let last_look = LAST_LOOK_US.load(Ordering::Relaxed);
     last_look != 0 && now.saturating_sub(last_look) >= LOOK_CAMERA_PAUSED_US
+}
+
+/// A real, captured right-button hold. Swallow the menu's clicks and
+/// never interpret a fishing or driver control as on-foot aim.
+pub(crate) fn story_aim_held() -> bool {
+    native_mouse_enabled() && mouse_captured() && !driver_aim_held() && right_look(
+        LATCHED.load(Ordering::Relaxed),
+        SWALLOWED.load(Ordering::Relaxed),
+        true,
+        reel::active(),
+    )
 }
 
 /// Whether right-click precision aim is held in the driver's seat.
@@ -1758,6 +1751,8 @@ pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
 
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
+    kn_game::prompts::set_driver_axes(false);
+    LAST_RIGHT_STICK_KEY_US.store(0, Ordering::Relaxed);
     LATCHED.store(0, Ordering::Relaxed);
     DRIVER_AIMING.store(false, Ordering::Relaxed);
     crate::mapmouse::on_focus_lost();
@@ -2001,10 +1996,12 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
 
     if let Some(menu_btns) = game_menu_btns {
+        kn_game::prompts::set_driver_axes(false);
+        LAST_RIGHT_STICK_KEY_US.store(0, Ordering::Relaxed);
         DRIVER_AIMING.store(false, Ordering::Relaxed);
         lock(&MNK_WHEEL_PHONE).step(Instant::now(), false, false, false);
         let _ = super::mouse::filter_vehicle_steering(0.0, false);
-        let k = stand_in_pad_with_state(keys, VehicleSeat::None, DriverStickMode::Moving, false, false);
+        let k = stand_in_pad_with_state(keys, VehicleSeat::None, DriverStickMode::Driving, false, false);
         let m_stick = if alt_held {
             mouse_pad_with(VehicleSeat::None, true)
         } else {
@@ -2034,18 +2031,17 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
         return menu_pad;
     }
 
-    let last_rs_key = LAST_RIGHT_STICK_KEY_US.load(Ordering::Relaxed);
-    let rs_recent = last_rs_key != 0 && now.saturating_sub(last_rs_key) <= RIGHT_STICK_KEY_LATCH_US;
-
     let seat = mousehook::vehicle_seat();
     let kb_driving = super::mouse::keyboard_driving_wanted();
-    let mode = if alt_held || look_paused || rs_recent || (seat == VehicleSeat::Driver && !kb_driving) {
-        DriverStickMode::DualStick
-    } else if seat == VehicleSeat::Driver && mousehook::driver_vehicle_stationary() {
-        DriverStickMode::Stationary
-    } else {
-        DriverStickMode::Moving
-    };
+    let in_driver_seat = seat == VehicleSeat::Driver;
+    let last_rs_key = LAST_RIGHT_STICK_KEY_US.load(Ordering::Relaxed);
+    let latch = in_driver_seat && kb_driving && active_capture && !map_open && !wheel_open;
+    if !latch && last_rs_key != 0 {
+        LAST_RIGHT_STICK_KEY_US.store(0, Ordering::Relaxed);
+    }
+    let rs_recent = latch && last_rs_key != 0
+        && now.saturating_sub(last_rs_key) <= RIGHT_STICK_KEY_LATCH_US;
+    let mut mode = driver_mode(kb_driving, alt_held, look_paused, rs_recent);
     let at_wheel = seat == VehicleSeat::Driver && mode != DriverStickMode::DualStick;
     let cinematic = at_wheel && crate::vehicle::is_cinematic_camera_active();
     let phone_open = if at_wheel && !cinematic && super::mouse::wheel_phone_back_enabled() {
@@ -2058,13 +2054,16 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
     };
 
     let mut k = stand_in_pad_with_state(keys, seat, mode, cinematic, phone_open);
-    if k.right_x != 0.0 || k.right_y != 0.0 {
-        LAST_RIGHT_STICK_KEY_US.store(now.max(1), Ordering::Relaxed);
+    if in_driver_seat && (k.right_x != 0.0 || k.right_y != 0.0) {
+        if latch {
+            LAST_RIGHT_STICK_KEY_US.store(now.max(1), Ordering::Relaxed);
+        }
         // Upgrade this very first `I/J/K/L` poll to `DualStick` immediately if we
         // weren't already in `DualStick` mode.
-        if seat == VehicleSeat::Driver && mode != DriverStickMode::DualStick {
+        if mode != DriverStickMode::DualStick {
+            mode = DriverStickMode::DualStick;
             lock(&MNK_WHEEL_PHONE).step(Instant::now(), false, false, false);
-            k = stand_in_pad_with_state(keys, seat, DriverStickMode::DualStick, false, false);
+            k = stand_in_pad_with_state(keys, seat, mode, false, false);
         }
     }
 
@@ -2096,6 +2095,9 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
         && mode != DriverStickMode::DualStick
         && !wheel_open
         && !map_open;
+    kn_game::prompts::set_driver_axes(
+        steer_active && !phone_open && !cinematic && !settings_open && !game_menu_open,
+    );
     let left_x = super::mouse::filter_vehicle_steering(k.left_x, steer_active);
 
     let mut buttons = k.buttons | m.buttons | wheel_btns;
@@ -2250,7 +2252,10 @@ mod tests {
 
     #[test]
     fn legacy_reload_labels_use_the_actual_bindings_and_keep_other_prompts() {
-        let controls = legacy_prompt_keys(&[(b'P', X), (5, X), (b'K', B), (VK_BACK, B)]);
+        let controls = legacy_prompt_keys(&[
+            (b'P', X), (5, X), (b'K', B), (VK_BACK, B),
+            (b'Q', RIGHT_SHOULDER), (VK_TAB, LEFT_SHOULDER),
+        ]);
         let keys = |c| {
             &controls
                 .iter()
@@ -2260,28 +2265,87 @@ mod tests {
         };
         assert_eq!(keys(PadControl::X), &[b'P', 5]);
         assert_eq!(keys(PadControl::B), &[b'K', VK_BACK]);
+        assert_eq!(keys(PadControl::RightShoulder), b"Q");
+        assert_eq!(keys(PadControl::LeftShoulder), &[VK_TAB]);
         assert_eq!(keys(PadControl::A), &[VK_RETURN]);
         assert_eq!(controls.len(), PadControl::ALL.len());
     }
 
     #[test]
-    fn stationary_car_hotwire_and_dual_stick_modes_trace_unit_circle_on_both_sticks() {
+    fn excavator_travel_steering_boom_and_claw_are_independent() {
+        let cfg = parse(DEFAULT_BINDINGS).unwrap();
+        // Exhaust all chords, including direction reversal, both modifiers,
+        // full steering during travel, and gripping while operating the arm.
+        for only in [false, true] {
+            for (shift, ctrl) in [(0x10, 0x11), (0xA0, 0xA2), (0xA1, 0xA3)] {
+                let keys = [b'W', b'S', b'A', b'D', shift, ctrl, b'Q'];
+                for mask in 0u8..128 {
+                    let pressed: Vec<_> = keys.iter().enumerate()
+                        .filter_map(|(i, &k)| (mask & (1 << i) != 0).then_some(k)).collect();
+                    let on = |i: u8| f32::from((mask >> i) & 1);
+                    let pad = stand_in_pad_with(&held(&pressed), &cfg, only, VehicleSeat::Driver);
+                    assert_eq!(pad, PadState {
+                        left_trigger: on(1),
+                        right_trigger: on(0),
+                        left_x: on(3) - on(2),
+                        left_y: on(4) - on(5),
+                        buttons: if mask & 64 != 0 { RIGHT_SHOULDER } else { 0 },
+                        ..Default::default()
+                    }, "keys {pressed:?}, bindings_only={only}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn excavator_keeps_custom_drive_keys_and_releases_on_the_same_poll() {
+        let b = parse("MoveUp = U\nMoveDown = O\nMoveLeft = A\nMoveRight = D\nRB = Q\nLS = Shift\nRS = Ctrl").unwrap();
+        let poll = |keys: &[u8]| stand_in_pad_with(&held(keys), &b, true, VehicleSeat::Driver);
+        for (keys, lt, rt, y) in [
+            (b"U".as_slice(), 0., 1., 0.),
+            (&[b'U', 0xA0], 0., 1., 1.),
+            (&[0xA0], 0., 0., 1.),
+            (&[b'O', 0xA0], 1., 0., 1.),
+            (b"O", 1., 0., 0.),
+            (&[0xA3], 0., 0., -1.),
+            (b"", 0., 0., 0.),
+        ] {
+            let p = poll(keys);
+            assert_eq!((p.buttons, p.left_trigger, p.right_trigger, p.left_y), (0, lt, rt, y));
+        }
+        let default = parse(DEFAULT_BINDINGS).unwrap();
+        for (key, brake, gas) in [(b'C', 0., 1.), (b'Z', 1., 0.)] {
+            let p = stand_in_pad_with(&held(&[key]), &default, false, VehicleSeat::Driver);
+            assert_eq!((p.left_trigger, p.right_trigger, p.left_y), (brake, gas, 0.));
+        }
+    }
+
+    #[test]
+    fn camera_idle_or_recent_look_alone_cannot_move_the_arm() {
+        use DriverStickMode::*;
+        assert_eq!(driver_mode(true, false, false, false), Driving);
+        assert_eq!(driver_mode(true, false, true, false), Driving);
+        assert_eq!(driver_mode(true, false, false, true), Driving);
+        assert_eq!(driver_mode(true, false, true, true), DualStick);
+        assert_eq!(driver_mode(true, true, false, false), DualStick);
+        assert_eq!(driver_mode(false, false, false, false), DualStick);
+    }
+
+    #[test]
+    fn keyboard_driving_and_hotwire_keep_independent_axis_ownership() {
         let defaults = parse(DEFAULT_BINDINGS).unwrap();
         let diag = std::f32::consts::FRAC_1_SQRT_2;
 
         for bindings_only in [false, true] {
-            // 1. Stationary car (unstarted / hotwiring before touching IJKL):
-            //    W+D drives throttle (for normal cars) AND unit-circle (left_x, left_y).
+            // No automatic stick deflection on the first W+D after stopping.
             let st_wd = stand_in_pad_with_mode(
                 &held(&[b'W', b'D']),
                 &defaults,
                 bindings_only,
                 VehicleSeat::Driver,
-                DriverStickMode::Stationary,
+                driver_mode(true, false, false, false),
             );
-            assert_eq!(st_wd.right_trigger, 1.0);
-            assert!((st_wd.left_x - diag).abs() < 1e-5);
-            assert!((st_wd.left_y - diag).abs() < 1e-5);
+            assert_eq!((st_wd.right_trigger, st_wd.left_x, st_wd.left_y), (1.0, 1.0, 0.0));
 
             // 2. DualStick mode (IJKL / Alt / camera-locked minigame):
             //    W+D + I+L traces exact unit-circle diagonals on BOTH sticks with RT/LT = 0.
@@ -2298,13 +2362,13 @@ mod tests {
             assert!((ds.right_x - diag).abs() < 1e-5);
             assert!((ds.right_y - diag).abs() < 1e-5);
 
-            // 3. Moving car: W+D preserves full left_x = 1.0 steering lock and left_y = 0.0.
+            // A camera hitch alone cannot divert travel to the arm.
             let mv = stand_in_pad_with_mode(
                 &held(&[b'W', b'D']),
                 &defaults,
                 bindings_only,
                 VehicleSeat::Driver,
-                DriverStickMode::Moving,
+                driver_mode(true, false, true, false),
             );
             assert_eq!((mv.right_trigger, mv.left_x, mv.left_y), (1.0, 1.0, 0.0));
         }
@@ -2451,14 +2515,14 @@ mod tests {
         assert_eq!(eval(b"R", VehicleSeat::None).buttons, X);
         assert_eq!(eval(b"X", VehicleSeat::None).buttons, B);
 
-        // Shift while driving: suppresses A | X | LEFT_STICK and drives RT throttle + forward pitch (+1.0).
+        // Shift while driving: suppresses A | X | LEFT_STICK and pitches without pressing the throttle.
         let drv_shift = eval(&[0xA0], VehicleSeat::Driver);
         assert_eq!(
             drv_shift.buttons & (A | X | LEFT_STICK),
             0,
             "Shift must not press A, X, or L3 horn while driving"
         );
-        assert_eq!(drv_shift.right_trigger, 1.0);
+        assert_eq!(drv_shift.right_trigger, 0.0);
         assert_eq!(drv_shift.left_y, 1.0);
 
         // Ctrl: Crouch (RIGHT_STICK / R3) on foot even while stationary;
@@ -2622,7 +2686,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(foot_h.buttons, 0);
             let foot_q = stand_in_pad_for_seat(
@@ -2633,7 +2697,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(foot_q.buttons, RIGHT_SHOULDER);
             let foot_i = stand_in_pad_for_seat(
@@ -2644,7 +2708,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!((foot_i.right_x, foot_i.right_y), (0.0, 1.0));
 
@@ -2657,7 +2721,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(drv_h.buttons, X);
             let drv_g = stand_in_pad_for_seat(
@@ -2668,7 +2732,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(drv_g.buttons, LEFT_STICK);
             let drv_q = stand_in_pad_for_seat(
@@ -2679,7 +2743,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(drv_q.buttons, LEFT);
 
@@ -2692,7 +2756,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(drv_tab_q.buttons, LEFT_SHOULDER | RIGHT_SHOULDER);
 
@@ -2705,7 +2769,7 @@ mod tests {
                 false,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(drv_tab_h.buttons, LEFT_SHOULDER);
 
@@ -2719,7 +2783,7 @@ mod tests {
                 false,
                 false,
                 true,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(fly_i.left_y, 1.0);
             assert_eq!((fly_i.right_x, fly_i.right_y), (0.0, 0.0));
@@ -2784,46 +2848,45 @@ mod tests {
 
         for bindings_only in [false, true] {
             for cfg in [&defaults, &classic] {
-                for mode in [DriverStickMode::Moving, DriverStickMode::Stationary] {
-                    // Phone closed: Ctrl leans back (-1.0) and emits no buttons.
-                    let closed = stand_in_pad_for_seat(
-                        &held(&[0xA2]),
-                        cfg,
-                        bindings_only,
-                        true,
-                        false,
-                        false,
-                        false,
-                        mode,
-                    );
-                    assert_eq!((closed.buttons, closed.left_y), (0, -1.0));
+                let mode = DriverStickMode::Driving;
+                // Phone closed: Ctrl leans back (-1.0) and emits no buttons.
+                let closed = stand_in_pad_for_seat(
+                    &held(&[0xA2]),
+                    cfg,
+                    bindings_only,
+                    true,
+                    false,
+                    false,
+                    false,
+                    mode,
+                );
+                assert_eq!((closed.buttons, closed.left_y), (0, -1.0));
 
-                    // Phone open: Ctrl sends B (phone back / put-away) and does not lean;
-                    // Shift still leans forward (+1.0).
-                    let open_ctrl = stand_in_pad_for_seat(
-                        &held(&[0xA2]),
-                        cfg,
-                        bindings_only,
-                        true,
-                        false,
-                        true,
-                        false,
-                        mode,
-                    );
-                    assert_eq!((open_ctrl.buttons, open_ctrl.left_y), (B, 0.0));
+                // Phone open: Ctrl sends B (phone back / put-away) and does not lean;
+                // Shift still leans forward (+1.0).
+                let open_ctrl = stand_in_pad_for_seat(
+                    &held(&[0xA2]),
+                    cfg,
+                    bindings_only,
+                    true,
+                    false,
+                    true,
+                    false,
+                    mode,
+                );
+                assert_eq!((open_ctrl.buttons, open_ctrl.left_y), (B, 0.0));
 
-                    let open_both = stand_in_pad_for_seat(
-                        &held(&[0xA0, 0xA3]),
-                        cfg,
-                        bindings_only,
-                        true,
-                        false,
-                        true,
-                        false,
-                        mode,
-                    );
-                    assert_eq!((open_both.buttons, open_both.left_y), (B, 1.0));
-                }
+                let open_both = stand_in_pad_for_seat(
+                    &held(&[0xA0, 0xA3]),
+                    cfg,
+                    bindings_only,
+                    true,
+                    false,
+                    true,
+                    false,
+                    mode,
+                );
+                assert_eq!((open_both.buttons, open_both.left_y), (B, 1.0));
             }
 
             // Non-gameplay / Cinematic vehicle camera in Classic PC:
@@ -2836,7 +2899,7 @@ mod tests {
                 true,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!((cin_ctrl.buttons, cin_ctrl.left_y), (B, 0.0));
             let cin_shift = stand_in_pad_for_seat(
@@ -2847,7 +2910,7 @@ mod tests {
                 true,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!((cin_shift.buttons, cin_shift.left_y, cin_shift.right_trigger), (LEFT_STICK, 0.0, 0.0));
             let cin_space = stand_in_pad_for_seat(
@@ -2858,7 +2921,7 @@ mod tests {
                 true,
                 false,
                 false,
-                DriverStickMode::Moving,
+                DriverStickMode::Driving,
             );
             assert_eq!(cin_space.buttons, X);
 

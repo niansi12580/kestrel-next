@@ -1,4 +1,27 @@
-# Kestrel-Next 0.20.7 — third-party notices
+# Kestrel-Next 0.20.8 — third-party notices
+
+## Offline story profile (optional)
+
+The optional F10 story integration targets the public
+[ViceHook 0.15.0 SDK](https://github.com/0x000NULL/vicehook/tree/b1ac3a08b071a6f25ce2f0845652244e07f32f73),
+MIT, copyright (c) 2026 Ethan Aldrich. Its SDK declarations, sample menu,
+inventory and vehicle lists informed the Rust ABI bindings, identifier
+tables and story actions. The accompanying licence and third-party
+notices are in [licenses/vicehook](licenses/vicehook/). The Windows release
+includes a second copy of LICENSE and NOTICE.md beside the DLL in
+story-tools/. Only the offline story launcher uses
+the original unmodified ViceHook.dll from the
+[official release](https://github.com/0x000NULL/vicehook/releases/tag/v0.15.0);
+no replacement console, plugin manager or game files are included.
+
+The native names, IDs and argument types in crates/kn-hle/src/story/native.rs
+are adapted from the GTA VI NativeDB, ScriptHook VI (modpapi/scripthook-vi,
+commit 505c54a, nativedb/db/1794606036/native_table_full.json), via
+[ViceHook sdk/inc/natives.h](https://github.com/0x000NULL/vicehook/blob/b1ac3a08b071a6f25ce2f0845652244e07f32f73/sdk/inc/natives.h).
+[Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).
+Changes: selected a limited set of story calls, translated names and types
+to Rust, and implemented typed argument and result marshalling. These
+licences do not convey rights to the game, its assets or trademarks.
 
 ## Contextual mouse wheel
 
@@ -32,7 +55,7 @@ keyboard prompts in its own input and UI modules.
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.7).
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.8).
 
 ## Background mip preparation
 

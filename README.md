@@ -64,6 +64,8 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
    - Kestrel-Next starts in English. Change **F10 → Picture → Language** to save a different menu and overlay language. For the diagnostic tool, use `doctor-kestrel-next.cmd -Language zh-CN` for Simplified Chinese.
 3. **Tune live in-game:** Press **`F10`** anytime to open the mouse-driven settings menu — adjust frame rate, upscaling, ray tracing, FOV, and graphics presets. If you started with RT off, restart after enabling it. Press **`F9`** for the FPS and VRAM overlay.
 
+**Optional offline profile:** After the first normal launch, exit and run **`01-Story.cmd`**. **F10 → Cheats** has eight categories, including four extra aim presets (experimental). On first use, it copies your progress and controls into `story-data/`. It never syncs back. Tools start off. Use the normal launcher for regular saves, VR or benchmarks. [Story guide](STORY.md)
+
 ---
 
 ## Highlights
@@ -120,6 +122,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | **Combat & Scopes** | `Left Click` fire · `Right Click` aim · **`Scroll Wheel` while aiming zooms sniper scopes** · **`R`** / `Mouse4` reload · `Tab` weapon wheel |
 | **Driving** | `W / S` throttle & brake · `A / D` smooth steering · `Space` handbrake · `H` headlights · `Ctrl` put away phone |
 | **World Map** | **`Left / Middle Drag` pan map** · **`Scroll Wheel` zoom around cursor** · `Left Click` waypoint · `Right Click` back |
+| **Excavator** | `W / S` drive or reverse · `A / D` steer · `Shift / Ctrl` move the arm · `Q` close the claw. Travel and arm stay independent even at rest. Hold `Alt` for the `WASD` hotwire dial. |
 | **Aircraft & Minigames** | `W / S` throttle · `I J K L` (or Numpad / `Alt + Mouse`) pitch, roll & dual-stick minigames |
 
 **Reload bindings:** Keyboard `R` sends pad X. Keyboard `X` now sends pad B; `Backspace` still goes back. Existing custom bindings take priority. To adopt the new layout in `bindings.ini`, replace the two button lines with `X = R, Mouse4` and `B = X, Backspace`, then restart.
