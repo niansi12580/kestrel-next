@@ -257,7 +257,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.keyboard_driving.label" => Some("键盘驾驶模式 (W / S)"),
             "setting.keyboard_driving.about" => {
-                Some("驾驶汽车、摩托或船只时，W / S 控制油门与刹车（RT / LT），Shift 与 Ctrl 控制车身前倾与后仰。")
+                Some("W / S 前进、刹车或倒车；Shift / Ctrl 单独控制支臂或车身倾斜，不给油。双摇杆小游戏按住 Alt。")
             }
             "setting.vehicle_auto_center.label" => Some("载具镜头自动回正"),
             "setting.vehicle_auto_center.about" => {
@@ -631,7 +631,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.keyboard_driving.label" => Some("鍵盤駕駛模式 (W / S)"),
             "setting.keyboard_driving.about" => {
-                Some("駕駛汽車、機車或船隻時，W / S 控制油門與煞車（RT / LT），Shift 與 Ctrl 控制車身前傾與後仰。")
+                Some("W / S 前進、煞車或倒車；Shift / Ctrl 獨立控制支臂或車身傾斜，不加速。雙搖桿小遊戲按住 Alt。")
             }
             "setting.vehicle_auto_center.label" => Some("載具鏡頭自動回正"),
             "setting.vehicle_auto_center.about" => {
@@ -834,7 +834,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.keyboard_driving.label" => Some("Keyboard driving (W / S)"),
             "setting.keyboard_driving.about" => {
-                Some("In the driver's seat of cars, bikes, and boats, W and S control throttle and brake (RT / LT) while Shift and Ctrl lean forward and back.")
+                Some("W / S drive and brake. Shift / Ctrl operate the boom or lean without throttle. Hold Alt for dual-stick minigames.")
             }
             "setting.vehicle_auto_center.label" => Some("Vehicle camera auto-center"),
             "setting.vehicle_auto_center.about" => {

@@ -258,6 +258,19 @@ pub fn show(panel: Panel) {
     put(Place::Middle, panel);
 }
 
+/// Status-only polls should not re-rasterize a menu whose contents are
+/// identical. All F10 updates are serialized by the settings lock.
+pub fn refresh_menu(panel: Panel) {
+    let slot = &SLOTS[Place::Middle as usize];
+    if slot.shown.load(Ordering::Acquire)
+        && slot.panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .is_some_and(|(_, current)| current == &panel)
+    {
+        return;
+    }
+    show(panel);
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
@@ -701,6 +714,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     raster_with_grid(panel, look).0
 }
 
+/// Exercise the same raster and hit map as the desktop F10 menu without a
+/// swap chain. Intended for offline diagnostics tests, never a title capture.
+#[cfg(feature = "diagnostics")]
+pub fn preview_menu(panel: &Panel, width: u32, height: u32) -> (PanelGrid, Vec<u8>) {
+    let (image, grid) = raster_with_grid(panel, Look::menu(scale(panel, width, height)));
+    let mut out = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
+    out.extend_from_slice(image.pixels.as_flattened());
+    (grid, out)
+}
+
 /// Draws `panel` as `look` has it into an opaque RGB [`Picture`] along with its
 /// normalized [`PanelGrid`] hit-testing layout.
 fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
@@ -892,7 +915,9 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 continue;
             }
 
+            let compact_tabs = menu && row.band == Band::Title && row.spans.len() >= 5;
             let (pad, trailing) = match chip {
+                Some(ChipStyle::Tab) if compact_tabs => (36, 10),
                 Some(ChipStyle::Tab) => (41, 15),
                 Some(ChipStyle::Status | ChipStyle::Pool) => (15, 0),
                 Some(ChipStyle::Switch(_)) => (40, 0),
@@ -902,6 +927,7 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
             let (pad_x, end_pad) = (px(pad), px(trailing));
             let em = match (&row.band, span.tone) {
                 (Band::Title, Tone::Heading) if menu => 23,
+                (Band::Title, _) if compact_tabs => 18,
                 (Band::Subhead { .. }, _) => 17,
                 (Band::Help | Band::Footer, _) => 18,
                 (_, Tone::BadgeNow | Tone::BadgeLater | Tone::BadgeFixed) => 17,
@@ -939,7 +965,7 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
         // Horizontal layout pass.
         let footer_keycap_flow = row.band == Band::Footer && prepared.iter().any(|p| p.tone == Tone::KeyCap);
         if row.band == Band::Title && menu {
-            // Preserve [heading, tab0, tab1, tab2] in the hit map. Align
+            // Preserve [heading, tabs...] in the hit map. Align
             // against actual glyph widths, not English character counts.
             let mut right = right_margin;
             for tab in prepared.iter_mut().skip(1).rev() {
@@ -1023,7 +1049,7 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                             canvas.fill(p.x0, y0 + px(6), chip_x1, y1 - one, [17, 51, 69]);
                             canvas.fill(p.x0, y1.saturating_sub(px(3)), chip_x1, y1, ACCENT_LEFT);
                         }
-                        canvas.tab_icon(look, index.saturating_sub(1), p.x0 + px(13), (y0 + y1) / 2, tone(p.tone));
+                        canvas.tab_icon(look, index.saturating_sub(1), p.x0 + px(if row.spans.len() >= 5 { 9 } else { 13 }), (y0 + y1) / 2, tone(p.tone));
                     }
                     ChipStyle::Switch(on) => canvas.switch(look, p.x0, (y0 + y1) / 2, on),
                     ChipStyle::Status | ChipStyle::Pool => {

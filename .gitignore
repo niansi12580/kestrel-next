@@ -2,3 +2,16 @@
 *.pdb
 *.exe
 *.dll
+
+# Local portable profiles, SDK logs and derived output
+/data/
+/story-data/
+/.story-copy-*/
+/story-tools/
+/check-data/
+/cache/
+/logs/
+/temp/
+/game_dir.txt
+/bindings.ini
+/controls.ini

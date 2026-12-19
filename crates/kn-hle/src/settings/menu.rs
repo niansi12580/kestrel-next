@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use kn_game::settings::{EngineGroup, Page, Target, When};
 use kn_gpu::overlay::{self, Band, MiddleLayout, Panel, Row, Span, Tone};
 
+use crate::story::{Deck, Tool};
 use super::{MENU_OPEN, Pick, QUEUED, State, file, save, state};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode};
 
@@ -90,9 +91,10 @@ enum MenuTab {
     Picture = 0,
     Controls = 1,
     Untested = 2,
+    Story = 3,
 }
 
-const TABS: [MenuTab; 3] = [MenuTab::Picture, MenuTab::Controls, MenuTab::Untested];
+const TABS: [MenuTab; 4] = [MenuTab::Picture, MenuTab::Controls, MenuTab::Untested, MenuTab::Story];
 const PAGE_COUNT: usize = TABS.len();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +217,7 @@ enum Item {
     Opt(usize),
     Control(ControlItem),
     EngineTool(EngineTool),
+    Story(Tool),
 }
 
 fn nearest_f32_index(choices: &[f32], value: f32) -> usize {
@@ -289,7 +292,7 @@ impl ControlItem {
                 "Progressively ramps keyboard A / D vehicle steering (120 ms exponential curve with instant deadzone lift and fast centering) instead of snapping to full lock."
             }
             Self::KeyboardDriving => {
-                "In the driver's seat of cars, bikes, and boats, W and S control throttle and brake (RT / LT) while Shift and Ctrl lean forward and back."
+                "W / S drive and brake. Shift / Ctrl operate the boom or lean without throttle. Hold Alt for dual-stick minigames."
             }
             Self::VehicleAutoCenter => {
                 "Follow-camera auto-centering in vehicles: on keeps stock centering, auto holds the camera free after mouse movement before centering, and off disables auto-centering. F8 cycles live."
@@ -738,6 +741,7 @@ impl EngineTool {
 
 #[derive(Default)]
 pub(super) struct Menu {
+    story: Deck,
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -766,16 +770,27 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
+impl Menu {
+    fn pages(&self) -> usize {
+        if self.story.visible() { PAGE_COUNT } else { PAGE_COUNT - 1 }
+    }
+}
+
 /// The items of tab `page`.
 fn items_on_page(s: &State, page: usize) -> Vec<Item> {
-    match TABS[page.min(PAGE_COUNT - 1)] {
+    match TABS[page.min(s.menu.pages() - 1)] {
         MenuTab::Picture => (0..s.opts.len())
             .filter(|&i| s.opts[i].def.page == Page::Picture)
             .map(Item::Opt)
             .collect(),
+        MenuTab::Story => s.menu.story.rows().into_iter().map(Item::Story).collect(),
         MenuTab::Controls => CONTROL_ITEMS
             .into_iter()
-            .map(Item::Control)
+            .flat_map(|c| {
+                let extra = (c == ControlItem::AimSensitivity && s.menu.story.visible())
+                    .then_some(Item::Story(Tool::Strength));
+                std::iter::once(Item::Control(c)).chain(extra)
+            })
             .chain(
                 (0..s.opts.len())
                     .filter(|&i| s.opts[i].def.page == Page::Controls)
@@ -809,6 +824,7 @@ fn item_choice_count(s: &State, item: Item) -> usize {
         Item::Opt(o) => s.opts[o].def.choices.len() + 1,
         Item::Control(c) => c.choice_count(s),
         Item::EngineTool(t) => t.choice_count(),
+        Item::Story(t) => s.menu.story.count(t),
     }
 }
 
@@ -817,6 +833,7 @@ fn item_current_index(s: &State, item: Item) -> usize {
         Item::Opt(o) => index(s.opts[o].wanted),
         Item::Control(c) => c.current_index(s),
         Item::EngineTool(t) => t.current_index(s),
+        Item::Story(t) => s.menu.story.current(t),
     }
 }
 
@@ -828,7 +845,7 @@ fn item_env_lock(s: &State, item: Item) -> Option<(&'static str, String)> {
             Some((var, text.clone()))
         }
         Item::Control(c) => c.env_lock(s),
-        Item::EngineTool(_) => None,
+        Item::EngineTool(_) | Item::Story(_) => None,
     }
 }
 
@@ -837,12 +854,21 @@ fn apply_item_index(s: &mut State, item: Item, idx: usize) {
         Item::Opt(o) => change(s, o, pick(idx)),
         Item::Control(c) => c.apply_index(s, idx),
         Item::EngineTool(t) => t.apply_index(s, idx),
+        Item::Story(t) => s.menu.story.apply(t, idx),
     }
 }
 
 fn step_item_direct(s: &mut State, item: Item, step: isize) {
     if let Some((var, _)) = item_env_lock(s, item) {
         s.menu.note = Some(kn_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+        return;
+    }
+    if let Item::Story(tool) = item && tool.action() {
+        if step > 0 {
+            s.menu.story.trigger(tool);
+        } else {
+            s.menu.story.disarm();
+        }
         return;
     }
     let n = item_choice_count(s, item);
@@ -931,6 +957,7 @@ pub fn on_mouse_move(nx: f32, ny: f32) {
     let list = items_on_page(s, page);
     let target = s.menu.top[page] + slot;
     if target < list.len() && s.menu.cursor[page] != target {
+        s.menu.story.disarm();
         s.menu.cursor[page] = target;
         s.menu.note = None;
         show(s);
@@ -945,12 +972,13 @@ fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, n
         return false;
     };
 
-    // Row 0: title bar tab pills (`[Picture] [Controls] [Untested]`).
+    // Row 0: actual title-bar tab pills, including the optional story profile.
     if row_idx == 0 {
         if let Some(spans) = layout.grid.spans.first() {
-            for (tab_idx, tab_span) in spans.iter().skip(1).take(PAGE_COUNT).enumerate() {
+            for (tab_idx, tab_span) in spans.iter().skip(1).take(s.menu.pages()).enumerate() {
                 if u >= tab_span.u0 && u <= tab_span.u1 {
                     if s.menu.page != tab_idx || s.menu.edit.is_some() {
+                        s.menu.story.disarm();
                         s.menu.page = tab_idx;
                         s.menu.edit = None;
                         s.menu.note = None;
@@ -1015,6 +1043,9 @@ fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, n
             s.menu.edit = None;
         }
 
+        if s.menu.cursor[page] != target {
+            s.menu.story.disarm();
+        }
         s.menu.cursor[page] = target;
         step_item_direct(s, item, 1);
         return true;
@@ -1126,6 +1157,7 @@ fn apply_mouse_wheel_steps(s: &mut State, steps: i32) -> bool {
     keep_cursor_in_view(&mut s.menu, page, len);
 
     if s.menu.cursor[page] != old_cursor || s.menu.top[page] != old_top {
+        s.menu.story.disarm();
         s.menu.note = None;
         true
     } else {
@@ -1251,6 +1283,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if s.menu.story.visible()
+        && (s.menu.page == MenuTab::Story as usize || s.menu.page == MenuTab::Controls as usize)
+        && s.menu.story.refresh_due(now)
+    {
+        overlay::refresh_menu(build_panel(s));
     }
     true
 }
@@ -1262,6 +1299,7 @@ pub(super) fn refresh_if_open(s: &mut State) {
 }
 
 fn close(s: &mut State) {
+    s.menu.story.disarm();
     s.menu.open = false;
     s.menu.wheel_accum = 0;
     super::set_menu_open(false);
@@ -1282,6 +1320,9 @@ fn act_on(s: &mut State, act: u32) {
     let list = items_on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&item) = list.get(at) else { return };
+    if act != CONFIRM {
+        s.menu.story.disarm();
+    }
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = item_choice_count(s, item).max(1);
@@ -1302,10 +1343,14 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (page + s.menu.pages() - 1) % s.menu.pages();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = (page + 1) % s.menu.pages();
     } else if act & CONFIRM != 0 {
+        if let Item::Story(tool) = item && (tool.action() || tool.toggle()) {
+            step_item_direct(s, item, 1);
+            return;
+        }
         match item_env_lock(s, item) {
             Some((var, _)) => {
                 s.menu.note = Some(kn_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -1488,7 +1533,8 @@ fn option_tone(opt: &super::Opt) -> Tone {
 
 /// Builds the panel for the menu as it stands.
 fn build_panel(s: &State) -> Panel {
-    let page = s.menu.page.min(PAGE_COUNT - 1);
+    let page = s.menu.page.min(s.menu.pages() - 1);
+    let story = s.menu.story.snapshot();
     let list = items_on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1502,7 +1548,9 @@ fn build_panel(s: &State) -> Panel {
         kn_core::i18n::text("menu.page.picture"),
         kn_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         kn_core::i18n::text("menu.page.untested"),
+        Deck::page_name(),
     ];
+    let page_names = &page_names[..s.menu.pages()];
     let tab_gap: u16 = 3;
     let tabs_width: u16 = page_names
         .iter()
@@ -1641,6 +1689,23 @@ fn build_panel(s: &State) -> Panel {
                     spans,
                 ));
             }
+            Item::Story(t) => {
+                let edit = s.menu.edit.filter(|_| selected);
+                let (value, tone, badge, badge_tone) = story.row(t, edit);
+                let value = if edit.is_some() {
+                    format!("‹ {} ›", fit_cols(&value, value_max.saturating_sub(4)))
+                } else {
+                    fit_cols(&value, value_max)
+                };
+                rows.push(row(
+                    if selected { Band::Selected } else { Band::Plain },
+                    vec![
+                        span(LABEL_AT, fit_cols(t.label(), label_max), label_tone),
+                        span(VALUE_AT, value, tone),
+                        span(WHEN_AT, badge, badge_tone),
+                    ],
+                ));
+            }
             Item::EngineTool(tool) => {
                 let mut spans = vec![span(
                     LABEL_AT,
@@ -1678,6 +1743,7 @@ fn build_panel(s: &State) -> Panel {
         Some(Item::Opt(o)) => wrap(setting_about(s.opts[o].def), text_width),
         Some(Item::Control(c)) => wrap(c.about(), text_width),
         Some(Item::EngineTool(t)) => wrap(t.about(), text_width),
+        Some(Item::Story(t)) => wrap(t.about(), text_width),
         None => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
@@ -1736,6 +1802,7 @@ fn build_panel(s: &State) -> Panel {
                 ),
                 None => (file::when_localized(When::Now), Tone::Now),
             },
+            Some(Item::Story(t)) => story.status(t),
             Some(Item::EngineTool(_)) => (file::when_localized(When::Now), Tone::Now),
             None => (String::new(), Tone::Dim),
         }
@@ -1976,6 +2043,144 @@ mod swallow_tests {
             live: true,
             applied: false,
         }
+    }
+
+    // Run on its own: this preview switches the process-wide locale.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "offline F10 raster matrix; run with --ignored --test-threads=1"]
+    fn story_live_raster_matrix() {
+        let out = std::env::var_os("F10_PREVIEW_DIR").map(std::path::PathBuf::from);
+        let mut count = 0;
+        for (lang, _) in kn_core::i18n::languages() {
+            kn_core::i18n::set_language(Some(lang));
+            for group in 0..8 {
+                for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                    let mut s = full_test_state(std::path::PathBuf::new());
+                    s.menu.story = Deck::mock();
+                    s.menu.story.apply(Tool::Group, group);
+                    if group == 1 { s.menu.story.apply(Tool::Strength, 6); }
+                    let page = MenuTab::Story as usize;
+                    s.menu.page = page;
+                    s.menu.cursor[page] = 1;
+                    let panel = build_panel(&s);
+                    let (grid, ppm) = overlay::preview_menu(&panel, w, h);
+                    assert_eq!(grid.spans[0].len(), 5);
+                    for (idx, row) in panel.rows.iter().enumerate() {
+                        let (a, b) = grid.rows[idx];
+                        assert_eq!(grid.row_at((a + b) * 0.5), Some(idx));
+                        let hits = &grid.spans[idx];
+                        assert_eq!(hits.len(), row.spans.iter().filter(|v| !v.text.trim().is_empty()).count());
+                        for pair in hits.windows(2) {
+                            assert!(pair[0].u1 <= pair[1].u0, "overlap {lang} {group} {h} {idx} {row:?}");
+                        }
+                        for (i, hit) in hits.iter().enumerate() {
+                            assert!(hit.u0 < hit.u1 && hit.u0 >= 0.0 && hit.u1 <= 1.0,
+                                "bounds {lang} {group} {h} {idx} {row:?}");
+                            assert_eq!(grid.span_at(idx, (hit.u0 + hit.u1) * 0.5).unwrap().0, i);
+                        }
+                    }
+                    if let Some(home) = &out && h == 1080 {
+                        std::fs::write(home.join(format!("{lang}-{group}.ppm")), ppm).unwrap();
+                    }
+                    let layout = MiddleLayout { rect: [0.0, 0.0, 1.0, 1.0], grid };
+                    let tab = layout.grid.spans[0][4];
+                    let (a, b) = layout.grid.rows[0];
+                    s.menu.page = 0;
+                    assert!(handle_mouse_click_in_layout(&mut s, &layout, (tab.u0+tab.u1)*0.5, (a+b)*0.5));
+                    assert_eq!(s.menu.page, page);
+                    let (a, b) = layout.grid.rows[FIRST_ITEM_ROW];
+                    assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.45, (a+b)*0.5));
+                    assert_eq!(s.menu.story.current(Tool::Group), (group + 1) % 8);
+                    count += 1;
+                }
+            }
+        }
+        kn_core::i18n::set_language(Some("en"));
+        println!("PASS {count} F10 panels, hit maps and category controls");
+    }
+
+    #[test]
+    fn story_tab_is_opt_in_and_shares_aim_with_controls() {
+        let mut s = full_test_state(std::path::PathBuf::new());
+        assert_eq!(s.menu.pages(), 3);
+        assert_eq!(build_panel(&s).rows[0].spans.len(), 4);
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, 0);
+        s.menu.story = Deck::mock();
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, MenuTab::Story as usize);
+        let page = s.menu.page;
+        let rows = items_on_page(&s, page);
+        assert_eq!(rows.len(), VISIBLE);
+        assert_eq!(rows[0], Item::Story(Tool::Group));
+        assert_eq!(rows[1], Item::Story(Tool::Strength));
+        assert_eq!(build_panel(&s).rows[0].spans.len(), 5);
+        let sens = mouse::aim_sensitivity();
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(12));
+        let preview = build_panel(&s);
+        assert!(preview.rows[FIRST_ITEM_ROW + 1].spans[1].text.contains("+300%"));
+        assert_eq!(s.menu.story.current(Tool::Strength), 0);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.story.current(Tool::Strength), 12);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.story.current(Tool::God), 1);
+        s.menu.page = MenuTab::Controls as usize;
+        let controls = items_on_page(&s, s.menu.page);
+        assert_eq!(controls[2], Item::Control(ControlItem::AimSensitivity));
+        assert_eq!(controls[3], Item::Story(Tool::Strength));
+        step_item_direct(&mut s, controls[3], 1);
+        assert_eq!(s.menu.story.current(Tool::Strength), 0);
+        assert_eq!(mouse::aim_sensitivity(), sens);
+        assert!(s.opts.iter().all(|o| o.wanted.is_none()));
+    }
+
+    #[test]
+    fn story_mouse_tab_groups_and_confirmation_are_bounded() {
+        let mut s = full_test_state(std::path::PathBuf::new());
+        s.menu.story = Deck::mock();
+        let n = build_panel(&s).rows.len();
+        let rows = (0..n).map(|i| (i as f32 / n as f32, (i+1) as f32 / n as f32)).collect();
+        let mut spans = vec![Vec::new(); n];
+        for i in 0..5 {
+            spans[0].push(SpanHit {
+                column: 2 + i * 15,
+                tone: if i == 0 { Tone::Heading } else { Tone::TabInactive },
+                u0: i as f32 * 0.2,
+                u1: (i + 1) as f32 * 0.2,
+            });
+        }
+        let layout = MiddleLayout {
+            rect: [0.0, 0.0, 1.0, 1.0],
+            grid: PanelGrid { columns: COLUMNS, base_size: (898, 560), margin_u: 0.02,
+                col_w_u: 0.012, rows, spans },
+        };
+        let y = |row: usize| (row as f32 + 0.5) / n as f32;
+        assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.9, y(0)));
+        assert_eq!(s.menu.page, MenuTab::Story as usize);
+        for i in 0..s.menu.story.count(Tool::Group) {
+            assert_eq!(s.menu.story.current(Tool::Group), i);
+            let rows = items_on_page(&s, s.menu.page);
+            assert!(rows.len() <= VISIBLE);
+            assert_eq!(rows.last(), Some(&Item::Story(Tool::Reset)));
+            assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.45, y(FIRST_ITEM_ROW)));
+        }
+        assert_eq!(s.menu.story.current(Tool::Group), 0);
+        let action = Item::Story(Tool::Cash);
+        let rows = items_on_page(&s, s.menu.page);
+        let at = rows.iter().position(|item| *item == action).unwrap();
+        let value = |s: &State| build_panel(s).rows[FIRST_ITEM_ROW + at].spans[1].text.clone();
+        let before = value(&s);
+        step_item_direct(&mut s, action, -1);
+        assert_eq!(value(&s), before);
+        assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.45, y(FIRST_ITEM_ROW + at)));
+        assert_ne!(value(&s), before);
+        act_on(&mut s, UP);
+        assert_eq!(value(&s), before);
     }
 
     #[test]

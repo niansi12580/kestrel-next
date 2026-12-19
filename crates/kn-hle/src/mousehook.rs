@@ -11,7 +11,7 @@
 //! waits for the hook's prologue to match that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -68,89 +68,7 @@ static LAST_SEAT: AtomicU8 = AtomicU8::new(u8::MAX);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-static DRIVER_STATIONARY: AtomicBool = AtomicBool::new(false);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-#[derive(Clone, Copy, Default)]
-struct DriverMotionSample {
-    veh: u64,
-    at_us: u64,
-    pos: [f32; 3],
-    stationary: bool,
-}
-
-static DRIVER_MOTION: Mutex<DriverMotionSample> = Mutex::new(DriverMotionSample {
-    veh: 0,
-    at_us: 0,
-    pos: [0.0; 3],
-    stationary: false,
-});
-
-/// Whether the player is currently seated as `VehicleSeat::Driver` in a
-/// stationary vehicle (`< 1.0 m/s`, e.g. parked or hotwiring an unstarted car).
-pub fn driver_vehicle_stationary() -> bool {
-    DRIVER_STATIONARY.load(Ordering::Relaxed)
-}
-
-fn update_driver_stationary(veh: Option<u64>) {
-    let Some(raw_veh) = veh else {
-        DRIVER_STATIONARY.store(false, Ordering::Relaxed);
-        if let Ok(mut s) = DRIVER_MOTION.lock() {
-            s.veh = 0;
-            s.stationary = false;
-        }
-        return;
-    };
-    let v = raw_veh & !0x0f;
-    if !ptr_ok(v) {
-        DRIVER_STATIONARY.store(false, Ordering::Relaxed);
-        return;
-    }
-    // SAFETY: `v` was validated as a live `ENTITY_TYPE_VEHICLE` (`fwEntity`
-    // `Mat34V` at `+0x70..+0xb0`, where `+0x9c` is the entity handle and
-    // `+0xa0..+0xac` is `col3.xyz` world position).
-    let (x, y, z) = unsafe {
-        (
-            ((v + 0xa0) as *const f32).read_unaligned(),
-            ((v + 0xa4) as *const f32).read_unaligned(),
-            ((v + 0xa8) as *const f32).read_unaligned(),
-        )
-    };
-    if !x.is_finite()
-        || !y.is_finite()
-        || !z.is_finite()
-        || x.abs() > 1.0e6
-        || y.abs() > 1.0e6
-        || z.abs() > 1.0e6
-    {
-        DRIVER_STATIONARY.store(false, Ordering::Relaxed);
-        return;
-    }
-    let now = now_us();
-    let mut s = DRIVER_MOTION.lock().unwrap_or_else(|e| e.into_inner());
-    if s.veh != v {
-        *s = DriverMotionSample {
-            veh: v,
-            at_us: now,
-            pos: [x, y, z],
-            stationary: true,
-        };
-    } else {
-        let dt_us = now.saturating_sub(s.at_us);
-        if dt_us >= 100_000 {
-            let dx = x - s.pos[0];
-            let dy = y - s.pos[1];
-            let dz = z - s.pos[2];
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            let dt_s = (dt_us as f32) * 1.0e-6;
-            // Stationary threshold: < 1.0 m/s (~3.6 km/h).
-            s.stationary = dist_sq < (dt_s * dt_s);
-            s.at_us = now;
-            s.pos = [x, y, z];
-        }
-    }
-    DRIVER_STATIONARY.store(s.stationary, Ordering::Relaxed);
-}
 
 fn now_us() -> u64 {
     START.elapsed().as_micros() as u64
@@ -249,7 +167,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         });
     }
 
-    if !mnk::native_mouse_enabled()
+    let mouse = mnk::native_mouse_enabled();
+    let assist = crate::story::aim_enabled();
+    if !(mouse || assist)
         || cached_radial_wheel_active()
         || mnk::mouse_right_stick_override_active()
         || is_menu_or_paused()
@@ -258,15 +178,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     {
         return;
     }
-    let motion = mnk::take_mouse_delta_for_block(block as usize);
-    if motion.empty() {
+    let motion = if mouse {
+        mnk::take_mouse_delta_for_block(block as usize)
+    } else {
+        mnk::CameraDelta::default()
+    };
+    // Story tracking is already in camera radians, independent of raw
+    // mouse gain/inversion. It also works with a stationary mouse or LT.
+    let turn = if assist && !mnk::driver_aim_held() {
+        crate::story::camera_turn(block as usize, mnk::story_aim_held(), motion.counts(1.0))
+    } else {
+        None
+    };
+    if motion.empty() && turn.is_none() {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let (zoom_gain, rmb_gain) = crate::modules::gameinput::mouse::look_gains();
         let driver = mnk::driver_aim_held();
         let (dx, dy) = motion.counts(if driver { 1.0 } else { rmb_gain });
-        if dx == 0.0 && dy == 0.0 {
+        if dx == 0.0 && dy == 0.0 && turn.is_none() {
             return;
         }
         static REPORTED_RMB: AtomicBool = AtomicBool::new(false);
@@ -275,7 +206,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         {
             tracing::info!(rmb_gain, "mouse: on-foot right-click gain applied");
         }
-        crate::vehicle::note_mouse_motion();
+        if !motion.empty() {
+            crate::vehicle::note_mouse_motion();
+        }
         let driver_gain = if driver { 0.60 } else { 1.0 };
         let sens = mnk::mouse_sensitivity() * driver_gain * zoom_gain;
         let invert_y = mnk::mouse_invert_y();
@@ -308,7 +241,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -dx * sens * sx;
             let dp = if invert_y { dy } else { -dy } * sens * sy;
-            add_look(block, dh, dp, true);
+            let (yaw, pitch) = turn.unwrap_or_default();
+            add_look(block, dh + yaw, dp + pitch, true);
         }
     });
 }
@@ -694,24 +628,24 @@ unsafe fn is_aircraft_vehicle(veh: u64) -> bool {
     }
 }
 
-unsafe fn vehicle_seat_for_player(base: usize, local_player: u64) -> (VehicleSeat, Option<u64>) {
+unsafe fn vehicle_seat_for_player(base: usize, local_player: u64) -> VehicleSeat {
     if !ptr_ok(local_player) {
-        return (VehicleSeat::None, None);
+        return VehicleSeat::None;
     }
     // SAFETY: `local_player` is checked before its handle is read.
     unsafe {
         let ped_handle = ((local_player + 0x9c) as *const u32).read_unaligned();
         let Some(veh) = vehicle_ped_is_in(base, local_player, ped_handle) else {
-            return (VehicleSeat::None, None);
+            return VehicleSeat::None;
         };
         if is_ped_driver_of_vehicle(base, veh, local_player) {
             if is_aircraft_vehicle(veh) {
-                (VehicleSeat::AircraftPilot, None)
+                VehicleSeat::AircraftPilot
             } else {
-                (VehicleSeat::Driver, Some(veh))
+                VehicleSeat::Driver
             }
         } else {
-            (VehicleSeat::Passenger, None)
+            VehicleSeat::Passenger
         }
     }
 }
@@ -724,15 +658,14 @@ pub(crate) fn cached_on_foot() -> bool {
 /// The local player's vehicle seat (read-only, for the 8 ms input poll).
 pub fn vehicle_seat() -> VehicleSeat {
     let base = READ_BASE.load(Ordering::Acquire);
-    let (seat, driver_veh) = if base == 0 || is_menu_or_paused() {
-        (VehicleSeat::None, None)
+    let seat = if base == 0 || is_menu_or_paused() {
+        VehicleSeat::None
     } else {
         // SAFETY: `READ_BASE` is set only for the known build; `LOCAL_PLAYER` lies in its `.data`.
         unsafe {
             vehicle_seat_for_player(base, ((base + LOCAL_PLAYER) as *const u64).read_unaligned())
         }
     };
-    update_driver_stationary(driver_veh);
     let code = match seat {
         VehicleSeat::None => 0,
         VehicleSeat::Driver => 1,

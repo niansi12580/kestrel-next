@@ -279,7 +279,9 @@ fn main() -> Result<()> {
                 if !mods::mfg_loaded() {
                     kn_gpu::streamline::preflight();
                 }
-                mods::load_mods();
+                if !kn_hle::story::requested() {
+                    mods::load_mods();
+                }
             }
             run::run(
                 &exe,

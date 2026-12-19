@@ -42,6 +42,7 @@ pub mod rainrange;
 pub mod runtime;
 pub mod screenfx;
 pub mod settings;
+pub mod story;
 pub mod vehicle;
 
 pub use host::HostPolicy;
