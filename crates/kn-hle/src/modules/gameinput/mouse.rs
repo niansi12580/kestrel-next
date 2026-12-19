@@ -486,21 +486,17 @@ fn load_config() -> &'static Bindings {
                 candidates.push(PathBuf::from(trimmed));
             }
         }
-        // A private profile must never fall back to a writable normal
-        // controls.ini, even if its own file became unreadable.
-        if !crate::story::requested() {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-                    candidates.push(root.join("controls.ini"));
-                    candidates.push(root.join("data").join("7952987A").join("controls.ini"));
-                }
-                if let Some(bin) = exe.parent() {
-                    candidates.push(bin.join("controls.ini"));
-                }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
+                candidates.push(root.join("controls.ini"));
+                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
             }
-            if let Ok(cwd) = std::env::current_dir() {
-                candidates.push(cwd.join("controls.ini"));
+            if let Some(bin) = exe.parent() {
+                candidates.push(bin.join("controls.ini"));
             }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("controls.ini"));
         }
         let default_write_path = candidates.first().cloned();
         let mut loaded_path: Option<PathBuf> = None;

@@ -71,7 +71,7 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -165,7 +165,7 @@ fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
     out
 }
 
-fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {

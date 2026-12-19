@@ -64,7 +64,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
    - Kestrel-Next starts in English. Change **F10 → Picture → Language** to save a different menu and overlay language. For the diagnostic tool, use `doctor-kestrel-next.cmd -Language zh-CN` for Simplified Chinese.
 3. **Tune live in-game:** Press **`F10`** anytime to open the mouse-driven settings menu — adjust frame rate, upscaling, ray tracing, FOV, and graphics presets. If you started with RT off, restart after enabling it. Press **`F9`** for the FPS and VRAM overlay.
 
-**Optional offline profile:** After the first normal launch, exit and run **`01-Story.cmd`**. **F10 → Cheats** has eight categories, including four extra aim presets (experimental). On first use, it copies your progress and controls into `story-data/`. It never syncs back. Tools start off. Use the normal launcher for regular saves, VR or benchmarks. [Story guide](STORY.md)
+**One launcher, one save.** For offline play, use **F10 → Cheats** in the regular desktop launcher. All effects start off. The first effect each session waits for a verified copy of the current on-disk saves in `save-backups/`. No backup is made just for browsing. [Tools, upgrades and restore instructions](STORY.md)
 
 ---
 

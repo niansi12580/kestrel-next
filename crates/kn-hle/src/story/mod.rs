@@ -1,9 +1,10 @@
-//! F10 tools for an opt-in, separate offline story profile. The usual
-//! launcher never starts the SDK or allocates a bridge. No settings or
-//! entity handles from this page are written to the title's settings file.
+//! Desktop F10 tools use the normal save and start off every session.
+//! Before the first effect, the bridge waits for a verified save snapshot.
+//! No option or entity handle on this page is stored in title settings.
 
 mod actions;
 mod aim;
+mod backup;
 mod bridge;
 mod catalog;
 mod effects;
@@ -26,7 +27,6 @@ pub(crate) use catalog::Tool;
 static BRIDGE: OnceLock<Arc<Bridge>> = OnceLock::new();
 const TITLE: u32 = 0x7952987A;
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-const MARKER: &str = "Kestrel story save copy v1";
 
 pub fn requested() -> bool {
     std::env::var("KN_STORY_TOOLS").as_deref() == Ok("1")
@@ -36,12 +36,13 @@ fn profile(root: &Path, data: &Path, title: u32, hash: &str, vr: bool) -> Result
     if vr || title != TITLE || !hash.eq_ignore_ascii_case(BUILD) {
         return Err("story tools require the supported non-VR story build".into());
     }
-    let expected = root.join("story-data");
-    if expected != data
+    // Never arm tools for arbitrary data roots (VR, benchmarks, old private
+    // installations or redirected folders). The backup worker uses this root.
+    let expected = root.join("data");
+    if data.canonicalize().ok().as_deref() != Some(expected.as_path())
         || expected.canonicalize().ok().as_deref() != Some(expected.as_path())
-        || !std::fs::read_to_string(data.join(".story-copy-v1")).is_ok_and(|s| s.trim() == MARKER)
     {
-        return Err("story tools require an isolated save copy from the story launcher".into());
+        return Err("story tools require the portable data folder".into());
     }
     Ok(root.join("story-tools"))
 }
@@ -57,18 +58,16 @@ fn root() -> Result<PathBuf, String> {
 }
 
 /// File and ABI validation only. This never loads the optional SDK.
-pub fn check(title: u32, hash: &str, vr: bool) -> Result<(), String> {
+pub fn check(data: &Path, title: u32, hash: &str, vr: bool) -> Result<(), String> {
     if !requested() {
         return Ok(());
     }
-    if vr || title != TITLE || !hash.eq_ignore_ascii_case(BUILD) {
-        return Err("unsupported story build".into());
-    }
+    let dir = profile(&root()?, data, title, hash, vr)?;
     #[cfg(windows)]
     {
-        let found = sdk::check(&root()?.join("story-tools"))?;
+        let found = sdk::check(&dir)?;
         println!(
-            "story          offline / ViceHook 0.15.0 verified, {found} exports; no SDK loaded"
+            "story          current save / backup before first effect / ViceHook 0.15.0 verified, {found} exports; no SDK loaded"
         );
         Ok(())
     }
@@ -82,10 +81,9 @@ pub fn prepare(data: &Path, title: u32, hash: &str, vr: bool) -> Result<Option<P
         return Ok(None);
     }
     let root = root()?;
-    let data = data.canonicalize().map_err(|e| e.to_string())?;
-    let dir = profile(&root, &data, title, hash, vr || crate::vr::enabled())?;
+    let dir = profile(&root, data, title, hash, vr || crate::vr::enabled())?;
     BRIDGE
-        .set(Arc::new(Bridge::default()))
+        .set(Arc::new(Bridge::new(root)))
         .map_err(|_| "duplicate story setup")?;
     Ok(Some(dir))
 }
@@ -94,11 +92,14 @@ pub fn prepare(data: &Path, title: u32, hash: &str, vr: bool) -> Result<Option<P
 pub fn start(dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        if BRIDGE.get().is_none() {
-            return Err("missing story process".into());
+        let link = BRIDGE.get().ok_or("missing story process")?;
+        if let Err(error) = sdk::start(dir) {
+            link.setup(bridge::Mode::Unavailable, bridge::Support::default());
+            return Err(error);
         }
-        sdk::start(dir)?;
-        tracing::info!("story: registered offline F10 script; isolated saves; all options off");
+        tracing::info!(
+            "story: registered offline F10 script; current save; backup before first effect; all options off"
+        );
         Ok(())
     }
     #[cfg(not(windows))]

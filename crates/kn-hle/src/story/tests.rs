@@ -718,23 +718,26 @@ fn missing_sdk_feature_is_local_and_critical_checks_fail_closed() {
 }
 
 #[test]
-fn a_regular_data_folder_cannot_enable_the_story_profile() {
-    let tmp = std::env::temp_dir().join(format!("kn-story-profile-{}", std::process::id()));
-    std::fs::create_dir(&tmp).unwrap();
-    let root = tmp.canonicalize().unwrap();
-    let data = root.join("story-data");
+fn story_only_accepts_the_normal_desktop_data_folder() {
+    let tmp = Scratch::new("profile");
+    let root = &tmp.0;
+    let data = root.join("data");
+    let old = root.join("story-data");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join(".story-copy-v1"), "Kestrel story save copy v1").unwrap();
+    assert!(profile(root, &old, TITLE, BUILD, false).is_err());
+    assert!(profile(root, &data, TITLE, BUILD, false).is_err());
     std::fs::create_dir(&data).unwrap();
-    assert!(profile(&root, &data, TITLE, BUILD, false).is_err());
-    let marker = data.join(".story-copy-v1");
-    std::fs::write(&marker, MARKER).unwrap();
-    assert!(profile(&root, &data, TITLE, BUILD, false).is_ok());
-    assert!(profile(&root, &root.join("data"), TITLE, BUILD, false).is_err());
-    assert!(profile(&root, &data, TITLE, BUILD, true).is_err());
-    assert!(profile(&root, &data, TITLE, "other", false).is_err());
-    assert!(profile(&root, &data, 0, BUILD, false).is_err());
-    std::fs::remove_file(marker).unwrap();
-    std::fs::remove_dir(data).unwrap();
-    std::fs::remove_dir(root).unwrap();
+    assert_eq!(
+        profile(root, &data, TITLE, BUILD, false).unwrap(),
+        root.join("story-tools")
+    );
+    assert!(profile(root, &data, TITLE, BUILD, true).is_err());
+    assert!(profile(root, &data, TITLE, "other", false).is_err());
+    assert!(profile(root, &data, 0, BUILD, false).is_err());
+    let bench = root.join("bench");
+    std::fs::create_dir(&bench).unwrap();
+    assert!(profile(root, &bench, TITLE, BUILD, false).is_err());
 }
 
 #[test]
@@ -797,4 +800,361 @@ fn moving_target_does_not_fall_off_the_edge_of_gentle_preset() {
             previous = rms;
         }
     }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kn-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn save(&self) -> PathBuf {
+        let title = self.0.join("data/7952987A");
+        let dir = title.join("saves/user/config/example~01/v47");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(title.join("storage/settings")).unwrap();
+        std::fs::write(title.join("storage/settings/settings.xml"), b"<settings/>").unwrap();
+        std::fs::write(title.join("settings.ini"), b"local settings").unwrap();
+        std::fs::create_dir_all(title.join("temp")).unwrap();
+        std::fs::write(title.join("temp/render.dmp"), b"not part of save").unwrap();
+        let mut manifest = Vec::new();
+        for name in ["container", "slot", "game blob"] {
+            manifest.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            manifest.extend_from_slice(name.as_bytes());
+        }
+        std::fs::write(dir.join("manifest"), manifest).unwrap();
+        std::fs::write(dir.join("0"), b"latest progress").unwrap();
+        dir
+    }
+
+    fn copies(&self) -> Vec<PathBuf> {
+        let path = self.0.join("save-backups");
+        if !path.exists() || !path.is_dir() {
+            return vec![];
+        }
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.join("BLAKE3SUMS.txt").is_file())
+            .collect()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.0.parent() == std::env::temp_dir().canonicalize().ok().as_deref()
+            && self
+                .0
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("kn-")
+            && self.0.canonicalize().ok().as_ref() == Some(&self.0)
+        {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+impl Lab {
+    fn with_save(root: &Path) -> Self {
+        let b = Arc::new(Bridge::new(root.to_owned()));
+        let mut lab = Self {
+            g: Fixture::default(),
+            deck: Deck::fixture(b.clone()),
+            b,
+            engine: Engine::default(),
+            now: Instant::now(),
+        };
+        lab.tick();
+        lab
+    }
+
+    fn complete_backup(&mut self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.deck.snapshot().backing_up() {
+            assert!(Instant::now() < until, "backup did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+            self.now = Instant::now();
+            self.tick();
+        }
+        self.tick();
+    }
+}
+
+#[test]
+fn first_effect_waits_for_verified_backup_browsing_and_resets_do_not_copy() {
+    let tmp = Scratch::new("first-effect");
+    let live = tmp.save();
+    let mut lab = Lab::with_save(&tmp.0);
+    lab.deck.apply(Group, 1);
+    lab.deck.apply(Height, 3);
+    lab.deck.apply(Cone, 3);
+    lab.deck.apply(Strength, usize::MAX);
+    lab.run(AimReset);
+    lab.run(Reset);
+    lab.run(Mark);
+    assert!(!tmp.0.join("save-backups").exists());
+    lab.deck.apply(God, 1);
+    assert!(lab.deck.snapshot().backing_up());
+    assert_eq!(lab.deck.current(God), 0);
+    assert_eq!(lab.g.count(Op::SetEntityInvincible), 0);
+    lab.complete_backup();
+    assert!(lab.deck.snapshot().backed_up());
+    assert_eq!(lab.deck.current(God), 1);
+    assert_ne!(lab.g.count(Op::SetEntityInvincible), 0);
+    let copies = tmp.copies();
+    assert_eq!(copies.len(), 1);
+    let save = copies[0].join("7952987A");
+    assert!(!save.join("temp").exists() && !save.join("settings.ini").exists());
+    let cloned = save.join("saves/user/config/example~01/v47/0");
+    assert_eq!(std::fs::read(&cloned).unwrap(), b"latest progress");
+    assert_eq!(
+        std::fs::read(save.join("storage/settings/settings.xml")).unwrap(),
+        b"<settings/>"
+    );
+    std::fs::write(live.join("0"), b"new progress").unwrap();
+    assert_eq!(std::fs::read(&cloned).unwrap(), b"latest progress");
+    lab.run(Reset);
+    lab.deck.apply(God, 1);
+    lab.run(Heal);
+    assert_eq!(tmp.copies(), copies);
+    assert!(!tmp.0.join("story-data").exists());
+    let mut next = Lab::with_save(&tmp.0);
+    assert_eq!(next.deck.current(God), 0);
+    next.deck.apply(AimPreset, 4);
+    assert!(!next.b.feed.active());
+    next.complete_backup();
+    assert!(next.b.feed.active());
+    assert_eq!(next.deck.current(Strength), 12);
+    assert_eq!(tmp.copies().len(), 2);
+    assert_eq!(std::fs::read(&cloned).unwrap(), b"latest progress");
+}
+
+#[test]
+fn both_aim_paths_and_a_one_shot_must_wait_for_the_save_lock() {
+    for (name, t) in [
+        ("aim-control", Strength),
+        ("aim-preset", AimPreset),
+        ("action", Heal),
+    ] {
+        let tmp = Scratch::new(name);
+        tmp.save();
+        let mut lab = Lab::with_save(&tmp.0);
+        let guard = crate::modules::xgamesave::saves_lock();
+        if t == Heal {
+            lab.deck.trigger(t);
+        } else {
+            lab.deck.apply(t, 2);
+        }
+        for _ in 0..3 {
+            lab.tick();
+        }
+        assert!(lab.deck.snapshot().backing_up());
+        assert!(!lab.b.feed.active());
+        assert_eq!(lab.g.health.get(), 80);
+        assert_eq!(lab.deck.current(Strength), 0);
+        drop(guard);
+        lab.complete_backup();
+        assert_eq!(tmp.copies().len(), 1);
+        if t == Heal {
+            assert_eq!(lab.g.health.get(), 200);
+        } else {
+            assert!(lab.b.feed.active());
+        }
+    }
+}
+
+#[test]
+fn grants_require_both_confirmation_and_backup_and_do_not_replay() {
+    for (name, t) in [("grant-cash", Cash), ("grant-item", Give)] {
+        let tmp = Scratch::new(name);
+        tmp.save();
+        let mut lab = Lab::with_save(&tmp.0);
+        lab.run(t);
+        assert!(!lab.deck.snapshot().backing_up());
+        assert!(!tmp.0.join("save-backups").exists());
+        lab.deck.trigger(t);
+        assert!(lab.deck.snapshot().backing_up());
+        lab.deck.trigger(t);
+        assert_eq!(lab.g.cash_calls.get(), 0);
+        assert_eq!(lab.g.given.get(), None);
+        lab.complete_backup();
+        lab.tick();
+        assert_eq!(tmp.copies().len(), 1);
+        assert_eq!(lab.g.cash_calls.get(), u32::from(t == Cash));
+        assert_eq!(lab.g.given.get().is_some(), t == Give);
+    }
+}
+
+#[test]
+fn missing_incomplete_or_unwritable_backup_blocks_all_effects_and_allows_retry() {
+    let tmp = Scratch::new("backup-errors");
+    std::fs::create_dir_all(tmp.0.join("data/7952987A")).unwrap();
+    let mut lab = Lab::with_save(&tmp.0);
+    lab.deck.apply(Strength, 2);
+    lab.complete_backup();
+    assert!(!lab.b.feed.active() && !lab.deck.snapshot().backed_up());
+    let live = tmp.save();
+    std::fs::remove_file(live.join("0")).unwrap();
+    lab.deck.trigger(Heal);
+    lab.complete_backup();
+    assert_eq!(lab.g.health.get(), 80);
+    assert!(!lab.deck.snapshot().backed_up());
+    std::fs::write(live.join("0"), b"recovered").unwrap();
+    let out = tmp.0.join("save-backups");
+    std::fs::remove_dir(&out).unwrap();
+    std::fs::write(&out, b"blocked").unwrap();
+    lab.deck.apply(God, 1);
+    lab.complete_backup();
+    assert_eq!(lab.deck.current(God), 0);
+    lab.deck.apply(AimPreset, 4);
+    lab.complete_backup();
+    assert!(!lab.b.feed.active());
+    lab.run(Cash);
+    lab.run(Cash);
+    lab.complete_backup();
+    assert_eq!(lab.g.cash_calls.get(), 0);
+    assert!(!lab.deck.snapshot().backed_up());
+    assert_eq!(std::fs::read(&out).unwrap(), b"blocked");
+    std::fs::remove_file(out).unwrap();
+    lab.deck.trigger(Heal);
+    lab.complete_backup();
+    assert_eq!(lab.g.health.get(), 200);
+    assert!(lab.deck.snapshot().backed_up());
+    assert_eq!(tmp.copies().len(), 1);
+}
+
+#[test]
+fn reset_scene_change_and_online_cancel_an_unfinished_request() {
+    for (name, reason) in [
+        ("cancel", 0),
+        ("switch", 1),
+        ("offline", 2),
+        ("late", 3),
+        ("clear-aim", 4),
+    ] {
+        let tmp = Scratch::new(name);
+        tmp.save();
+        let mut lab = Lab::with_save(&tmp.0);
+        let guard = crate::modules::xgamesave::saves_lock();
+        lab.deck.apply(AimPreset, 4);
+        assert!(lab.deck.snapshot().backing_up());
+        match reason {
+            0 => lab.deck.trigger(Reset),
+            1 => lab.g.player.set(SECOND),
+            2 => lab.g.offline.set(false),
+            3 => lab.now += Duration::from_secs(9),
+            _ => lab.deck.trigger(AimReset),
+        }
+        lab.tick();
+        assert!(!lab.deck.snapshot().backing_up());
+        drop(guard);
+        let until = Instant::now() + Duration::from_secs(5);
+        while tmp.copies().is_empty() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        lab.g.offline.set(true);
+        lab.g.player.set(PLAYER);
+        lab.tick();
+        assert!(!lab.b.feed.active());
+        assert!(!lab.deck.snapshot().backed_up());
+        assert_eq!(lab.deck.current(Strength), 0);
+    }
+}
+
+#[test]
+fn snapshot_skips_abandoned_versions_and_rejects_a_damaged_manifest() {
+    let tmp = Scratch::new("partial");
+    let live = tmp.save();
+    let unfinished = live.with_file_name("v48.new");
+    std::fs::create_dir(&unfinished).unwrap();
+    std::fs::write(unfinished.join("0"), b"incomplete").unwrap();
+    let mut lab = Lab::with_save(&tmp.0);
+    lab.deck.apply(Weather, 1);
+    lab.complete_backup();
+    assert_eq!(lab.deck.current(Weather), 1);
+    assert_eq!(tmp.copies().len(), 1);
+    assert!(
+        !tmp.copies()[0]
+            .join("7952987A/saves/user/config/example~01/v48.new")
+            .exists()
+    );
+    assert!(unfinished.join("0").exists());
+    std::fs::write(live.join("manifest"), b"truncated").unwrap();
+    let mut next = Lab::with_save(&tmp.0);
+    next.deck.apply(Weather, 1);
+    next.complete_backup();
+    assert_eq!(next.deck.current(Weather), 0);
+    assert!(!next.deck.snapshot().backed_up());
+    assert_eq!(tmp.copies().len(), 1);
+}
+
+#[test]
+fn every_enabled_effect_and_mutating_action_reaches_the_same_backup_gate() {
+    let tmp = Scratch::new("gate-coverage");
+    std::fs::create_dir_all(tmp.0.join("data/7952987A")).unwrap();
+    std::fs::write(tmp.0.join("save-backups"), b"read only fixture").unwrap();
+    let mut count = 0;
+    for &tool in Tool::ALL {
+        let mut lab = Lab::with_save(&tmp.0);
+        if tool.action() {
+            if matches!(tool, Reset | AimReset | Mark) {
+                continue;
+            }
+            lab.deck.trigger(tool);
+            if tool.confirm() {
+                assert!(!lab.deck.snapshot().backing_up());
+                lab.deck.trigger(tool);
+            }
+        } else {
+            let mut o = Options::default();
+            if !o.set(tool, 1) || o.active() == 0 {
+                continue;
+            }
+            lab.deck.apply(tool, 1);
+        }
+        assert!(lab.deck.snapshot().backing_up(), "{tool:?}");
+        lab.complete_backup();
+        let (options, job) = lab.b.begin();
+        assert_eq!(options.active(), 0, "{tool:?}");
+        assert!(job.is_none() && !lab.b.feed.active());
+        assert!(!lab.deck.snapshot().backed_up());
+        count += 1;
+    }
+    println!("PASS {count} effect/action routes fail closed on backup I/O error");
+    assert!(count >= 45);
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore = "explicitly supplied copy of a save under the test scratch directory"]
+fn offline_save_copy_rehearsal() {
+    let base = std::env::temp_dir().canonicalize().unwrap();
+    let dir = base.join("story-backup-fixture");
+    assert_eq!(dir.canonicalize().unwrap(), dir);
+    assert_eq!(
+        std::fs::read(dir.join("fixture-only")).unwrap(),
+        b"local test copy"
+    );
+    let mut lab = Lab::with_save(&dir);
+    let start = Instant::now();
+    lab.deck.apply(Strength, 4);
+    assert!(lab.deck.snapshot().backing_up());
+    assert!(!lab.b.feed.active());
+    lab.complete_backup();
+    assert!(lab.deck.snapshot().backed_up() && lab.b.feed.active());
+    lab.run(Reset);
+    lab.deck.apply(God, 1);
+    assert_eq!(lab.deck.current(God), 1);
+    let count = std::fs::read_dir(dir.join("save-backups")).unwrap().count();
+    assert_eq!(count, 1);
+    println!(
+        "PASS copied save checkpoint before first effect; reset and re-enable: one snapshot; elapsed={:?}",
+        start.elapsed()
+    );
 }

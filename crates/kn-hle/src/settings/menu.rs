@@ -2058,6 +2058,7 @@ mod swallow_tests {
                 for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
                     let mut s = full_test_state(std::path::PathBuf::new());
                     s.menu.story = Deck::mock();
+                    if group == 0 { s.menu.story.preview_before_first_effect(); }
                     s.menu.story.apply(Tool::Group, group);
                     if group == 1 { s.menu.story.apply(Tool::Strength, 6); }
                     let page = MenuTab::Story as usize;

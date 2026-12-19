@@ -1092,6 +1092,7 @@ if ($runningProcs.Count -gt 0 -and -not $ForceNewLaunch) {
     $launchArgs.Add('Bypass')
     $launchArgs.Add('-File')
     $launchArgs.Add(('"' + $LauncherPath + '"'))
+    $launchArgs.Add('-NoStoryTools')
     if (-not $NoProfileCpu) {
         $launchArgs.Add('-ProfileCpu')
     }

@@ -135,13 +135,13 @@ catalog! {
     Peds => ("Pedestrian density", "人群密度", "人群密度"),
         ("Change the density of newly spawned pedestrians.", "改变后续生成的路人数量。", "改變後續生成的路人數量。");
     Cash => ("Add $250,000", "增加 $250,000", "增加 $250,000"),
-        ("Confirm twice to request story cash. The wallet has a cap. Only the separate playthrough is affected.", "再次确认后触发故事模式现金奖励。钱包有上限，仅影响独立存档。", "再次確認後觸發故事模式現金獎勵。錢包有上限，僅影響獨立存檔。");
+        ("Confirm twice to request story cash. The wallet has a cap. This affects your current save.", "再次确认后触发故事模式现金奖励。钱包有上限，影响当前存档。", "再次確認後觸發故事模式現金獎勵。錢包有上限，影響目前存檔。");
     WeaponGroup => ("Weapon class", "武器类别", "武器類別"),
         ("Choose a weapon class, then a weapon.", "选择武器类别，然后挑选具体武器。", "選擇武器類別，然後挑選具體武器。");
     Weapon => ("Weapon", "武器型号", "武器型號"),
         ("Choose a weapon. Use Give weapon below to receive it.", "只选择，不发放。选择下方的「领取武器」才会生效。", "只選擇，不發放。選擇下方的「領取武器」才會生效。");
     Give => ("Give weapon", "领取武器", "領取武器"),
-        ("Confirm twice to receive the selected weapon in this playthrough.", "再次确认后发放所选武器。仅影响独立存档。", "再次確認後發放所選武器。僅影響獨立存檔。");
+        ("Confirm twice to receive the selected weapon in this playthrough.", "再次确认后发放所选武器，影响当前存档。", "再次確認後發放所選武器，影響目前存檔。");
     ModelGroup => ("Vehicle class", "载具类别", "載具類別"),
         ("Choose a class, then a vehicle.", "先选类别，再选具体型号。", "先選類別，再選具體型號。");
     Model => ("Vehicle model", "载具型号", "載具型號"),

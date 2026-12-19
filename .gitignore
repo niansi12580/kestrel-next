@@ -6,6 +6,7 @@
 # Local portable profiles, SDK logs and derived output
 /data/
 /story-data/
+/save-backups/
 /.story-copy-*/
 /story-tools/
 /check-data/
