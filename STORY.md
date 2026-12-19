@@ -1,14 +1,23 @@
 # Kestrel-Next | F10 story tools
 
-[简体中文](STORY.zh-CN.md) · Offline story only, Xbox Series 1.0.2.1. Use the normal launcher for regular saves, VR and benchmarks. It does not load the optional SDK.
+[简体中文](STORY.zh-CN.md) · Windows desktop, offline story only, Xbox Series 1.0.2.1.
 
-## Start a separate playthrough
+## Play normally
 
-1. Run **`start-kestrel-next.cmd`**, choose the game folder and exit the game. Then double-click **`01-Story.cmd`**. On first use it copies available progress, settings and controls from the normal profile into **`story-data/`**. If there are no saves yet, it starts fresh. There is no sync back to `data/`.
-2. Once you can control your character, close the game's pause menu and open **F10 → Cheats**. Left-click **Category** for the next group or right-click for the previous one. With a keyboard, press Enter, use the arrows, then Enter to accept or Esc to cancel.
-3. Click a toggle or action, or press Enter. Confirm cash and item grants a second time within three seconds. Check the status below the list. Every category has **Reset all cheats**.
+1. Start **`start-kestrel-next.cmd`**. Choose your game folder on first use. Play and use the tools on the same save in `data/`. No second launcher or restart is needed.
+2. When you can control your character, close the game's pause menu and open **F10 → Cheats**. Left-click Category for the next group or right-click for the previous one. On the keyboard, press Enter, adjust with the arrow keys and press Enter to accept or Esc to cancel.
+3. Click or press Enter to toggle or run an action. Confirm cash and item grants twice within three seconds. **Reset all cheats** stops active effects. It does not undo items, money, travel or progress already saved.
 
-Tools and extra aim settings start off every session. A reset stops ongoing effects; it does **not** undo a grant, move or mission already saved to the separate profile. Exit and run the normal launcher to resume your normal playthrough.
+### Your first change in a session
+
+- All effects start off, including extra aim assist. Browsing, changing a selection, marking a position, resetting or clicking a grant just once does not create a backup.
+- The first actual effect, including aim from Controls, waits for a verified copy of the latest **on-disk** saves and local game storage. Save in-game first to include recent progress. The F10 status changes from **Backing up** to **Save backed up**. No extra copy is made on another toggle or reset that session.
+- If there is no committed save yet, save in-game and retry. If copying or checking fails, the request is not applied. Check disk space, write permissions and `logs/play-*.log`. Changing scenes or resetting while waiting can cancel a request.
+- To restore, **exit the game**. Keep a copy of your current `data/7952987A/`. Pick a completed timestamped folder in `save-backups/` with a `BLAKE3SUMS.txt` receipt. Move the current `saves/` and `storage/` aside and copy both from that backup's `7952987A/` into `data/7952987A/`. Do not merge versions. Leave `settings.ini` and custom controls alone. Ignore unfinished `.partial` folders.
+
+### Upgrading from separate profiles
+
+The launcher keeps using `data/`. It never guesses which playthrough is newer or overwrites the old `story-data/`. If you want to continue a separate playthrough instead, exit first, back up both folders, then use the restore steps above with `story-data/7952987A/` as the source. The old `01-Story.cmd` is no longer needed.
 
 ## Extra aim assist (experimental)
 
@@ -31,10 +40,8 @@ Open **Cheats → Category → 2/8 Aim assist**. Strength is also available unde
 | 7 Gear & garage | Cash, 91 weapon/item choices, 98 vehicle choices, wash and doors. The game may reject unavailable selections. |
 | 8 Travel | Five session slots, undo last move, unstuck and confirmed ground at a nearby loaded waypoint (up to 90 m) |
 
-## Updating and troubleshooting
+## Troubleshooting
 
-- Exit first. Back up `data/`, `story-data/` and custom input files. If moving folders, keep the complete story folder including the hidden marker. Do not merge saves, run two instances or overwrite another SDK installation.
-- Excavator: W/S drive, A/D steer, Shift/Ctrl operate the arm, Q closes the claw. Shift alone does not accelerate.
-- Both profiles share the render cache. No GPU, upscaler, frame generation or swap-buffer mode is forced by the story shortcut.
-- `01-Story.cmd -DryRun` checks binding and the SDK without starting gameplay or creating the save copy. See `logs/play-*.log`, `logs/stdout-*.log` and `story-tools/ViceHook.log`. Search for `story: SDK script ready`, `story: gameplay ready` and `story: extra aim totals`.
-- The story launcher disables other mods. Keep `story-tools/` free of extra files. It checks the unmodified ViceHook 0.15.0 DLL and its configuration before use. See [third-party notices](THIRD-PARTY-NOTICES.md) and [licenses](licenses/vicehook/).
+- The supported desktop launcher validates the packaged ViceHook 0.15.0 SDK at startup. VR, Doctor and new benchmark launches do not use the story tools. Run `start-kestrel-next.cmd -NoStoryTools` to skip the SDK without switching saves.
+- Extra DLL/ASI mods in the normal mod locations take precedence. Missing or altered components, unexpected files in `story-tools/` and unsupported builds disable the tools rather than blocking normal play. Keep the packaged SDK and its own logs separate from other mods.
+- `start-kestrel-next.cmd -DryRun` checks binding and eligible SDK exports without starting gameplay, loading the SDK or taking a backup. Check `logs/play-*.log` for `story: SDK script ready`, `story: gameplay ready` or `story: verified pre-effect save backup`. See [third-party notices](THIRD-PARTY-NOTICES.md) and [licenses](licenses/vicehook/).

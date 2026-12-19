@@ -1,6 +1,6 @@
-# Kestrel-Next 0.20.8 — third-party notices
+# Kestrel-Next 0.20.9 — third-party notices
 
-## Offline story profile (optional)
+## Offline F10 story tools
 
 The optional F10 story integration targets the public
 [ViceHook 0.15.0 SDK](https://github.com/0x000NULL/vicehook/tree/b1ac3a08b071a6f25ce2f0845652244e07f32f73),
@@ -9,8 +9,8 @@ inventory and vehicle lists informed the Rust ABI bindings, identifier
 tables and story actions. The accompanying licence and third-party
 notices are in [licenses/vicehook](licenses/vicehook/). The Windows release
 includes a second copy of LICENSE and NOTICE.md beside the DLL in
-story-tools/. Only the offline story launcher uses
-the original unmodified ViceHook.dll from the
+story-tools/. The standard desktop launcher can load the original
+unmodified ViceHook.dll for supported offline story builds from the
 [official release](https://github.com/0x000NULL/vicehook/releases/tag/v0.15.0);
 no replacement console, plugin manager or game files are included.
 
@@ -55,7 +55,7 @@ keyboard prompts in its own input and UI modules.
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.8).
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.9).
 
 ## Background mip preparation
 

@@ -129,7 +129,8 @@ pub fn run(
         kn_recomp::verify_prologues(image.base(), image.info().size_of_image as usize);
     }
     if !execute {
-        kn_hle::story::check(kn_hle::runtime::title().id, &hash, vr).map_err(anyhow::Error::msg)?;
+        kn_hle::story::check(&cfg.data_dir, kn_hle::runtime::title().id, &hash, vr)
+            .map_err(anyhow::Error::msg)?;
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
@@ -139,8 +140,13 @@ pub fn run(
     kn_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     kn_hle::modules::placement::start();
+    // An optional integration must not prevent normal gameplay on another
+    // build, a redirected profile or a machine with a missing component.
     let story = kn_hle::story::prepare(&cfg.data_dir, kn_hle::runtime::title().id, &hash, vr)
-        .map_err(anyhow::Error::msg)?;
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "story: disabled; continuing normal play");
+            None
+        });
     // The settings file before the hooks that read it.
     kn_hle::settings::load(kn_hle::runtime::title().settings_file());
     if let Some(res) = kn_hle::settings::requested_resolution() {
@@ -244,8 +250,10 @@ pub fn run(
     // Mouse and keyboard (`KN_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { kn_hle::mousehook::install(image.base()) };
-    if let Some(dir) = story {
-        kn_hle::story::start(&dir).map_err(anyhow::Error::msg)?;
+    if let Some(dir) = story
+        && let Err(error) = kn_hle::story::start(&dir)
+    {
+        tracing::warn!(%error, "story: SDK unavailable; continuing without tools");
     }
     if let Some(tables) = build.and_then(|b| b.wheel_tables) {
         kn_hle::modules::gameinput::mnk::configure_wheel(image.base(), tables);

@@ -1,7 +1,5 @@
-# Private offline profile. Dot-sourced by start-kestrel-next.ps1 only for -StoryTools.
-# The two profiles can share derived assets and logs, never writable saves or
-# input settings. Existing private progress always wins over the original.
-
+# Optional packaged F10 integration. This file never reads or writes saves.
+# Failure here disables only the tools, not the normal desktop launcher.
 # Do not rely on module auto-loading: Windows PowerShell launched from an
 # embedded shell can inherit a different PSModulePath.
 function Get-StoryDigest([string]$Path) {
@@ -17,103 +15,8 @@ function Assert-StoryLocal([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
         (-not $item.PSIsContainer -and $item.LinkType -eq 'HardLink')) {
-        throw "Unexpected link in story profile: $Path"
+        throw "Unexpected link in story component: $Path"
     }
-}
-
-function Get-StoryFiles([string]$Path) {
-    Assert-StoryLocal $Path
-    foreach ($item in (Get-ChildItem -Force -LiteralPath $Path -ErrorAction Stop)) {
-        Assert-StoryLocal $item.FullName
-        if ($item.PSIsContainer) { Get-StoryFiles $item.FullName }
-        else { $item.FullName }
-    }
-}
-
-function Get-StorySources([string]$Source) {
-    Assert-StoryLocal $Source
-    $data = Join-Path $Source 'data'
-    $title = Join-Path $data '7952987A'
-    $files = [ordered]@{}
-    $files['controls.ini'] = Join-Path $Source 'controls.ini'
-    foreach ($name in 'bindings.ini', 'game_dir.txt') {
-        $path = Join-Path $Source $name
-        if (Test-Path -LiteralPath $path) { $files[$name] = $path }
-    }
-    # New installations may have no custom bindings or save slots yet.
-    if (Test-Path -LiteralPath $data) { Assert-StoryLocal $data }
-    if (Test-Path -LiteralPath $title) {
-        Assert-StoryLocal $title
-        foreach ($name in 'settings.ini', '.f10-defaults-seeded') {
-            $path = Join-Path $title $name
-            if (Test-Path -LiteralPath $path) { $files['7952987A\' + $name] = $path }
-        }
-        foreach ($name in 'saves', 'storage') {
-            $dir = Join-Path $title $name
-            if (Test-Path -LiteralPath $dir) {
-                foreach ($path in (Get-StoryFiles $dir)) {
-                    $files['7952987A' + $path.Substring($title.Length)] = $path
-                }
-            }
-        }
-    }
-    foreach ($path in $files.Values) {
-        Assert-StoryLocal $path
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected a file: $path" }
-    }
-    return $files
-}
-
-function Assert-StoryCopy([string]$Path) {
-    # Never treat an arbitrary existing folder as a private playthrough.
-    Assert-StoryLocal $Path
-    $marker = Join-Path $Path '.story-copy-v1'
-    Assert-StoryLocal $marker
-    if ([IO.File]::ReadAllText($marker).Trim() -cne 'Kestrel story save copy v1') {
-        throw 'Invalid story-data marker. No files changed.'
-    }
-    $null = Get-StoryFiles $Path
-    if (-not (Test-Path -LiteralPath (Join-Path $Path 'controls.ini') -PathType Leaf)) {
-        throw 'Missing story-data\controls.ini. Restore it from your backup.'
-    }
-}
-
-function Initialize-StoryCopy([string]$Root, [string]$Source, [string]$SelectedGame = '') {
-    Assert-StoryLocal $Root
-    $dest = Join-Path $Root 'story-data'
-    $tag = 'Kestrel story save copy v1'
-    if (Test-Path -LiteralPath $dest) {
-        Assert-StoryCopy $dest
-        return
-    }
-
-    # Build the copy on the same volume, verify every byte and recheck the
-    # source list before publishing. No deletes and no merge/overwrite path.
-    $files = Get-StorySources $Source
-    $tmp = Join-Path $Root ('.story-copy-' + [guid]::NewGuid().ToString('N'))
-    $null = [IO.Directory]::CreateDirectory($tmp)
-    foreach ($name in 'saves', 'storage') {
-        $null = [IO.Directory]::CreateDirectory((Join-Path $tmp ('7952987A\' + $name)))
-    }
-    foreach ($key in $files.Keys) {
-        $out = Join-Path $tmp $key
-        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($out))
-        [IO.File]::Copy($files[$key], $out, $false)
-    }
-    $after = Get-StorySources $Source
-    if ($files.Count -ne $after.Count) { throw 'Source changed during story copy.' }
-    foreach ($key in $files.Keys) {
-        if (-not $after.Contains($key)) { throw 'Source changed during story copy.' }
-        $a = Get-StoryDigest $after[$key]
-        $b = Get-StoryDigest (Join-Path $tmp $key)
-        if (-not $a -or $a -ne $b) { throw 'Story copy failed verification.' }
-    }
-    if (-not $files.Contains('game_dir.txt') -and $SelectedGame) {
-        [IO.File]::WriteAllText((Join-Path $tmp 'game_dir.txt'), $SelectedGame, [Text.UTF8Encoding]::new($false))
-    }
-    [IO.File]::WriteAllText((Join-Path $tmp '.story-copy-v1'), $tag, [Text.Encoding]::ASCII)
-    [IO.Directory]::Move($tmp, $dest)
-    Write-Host "  [Story] Verified $($files.Count) private files. No sync back." -ForegroundColor Cyan
 }
 
 function Test-StoryKit([string]$Root) {
@@ -134,7 +37,37 @@ function Test-StoryKit([string]$Root) {
     foreach ($file in (Get-ChildItem -LiteralPath $dir -Force)) {
         Assert-StoryLocal $file.FullName
         if ($file.PSIsContainer -or $file.Name -notmatch $allowed) {
-            throw "Unexpected file in story-tools: $($file.Name). Use a clean private SDK directory."
+            throw "Unexpected file in story-tools: $($file.Name). Keep only the packaged SDK and its own logs."
         }
     }
+}
+
+function Test-StoryDesktop([string]$Root) {
+    # Custom mod users keep their normal loader. Never mix the packaged
+    # SDK with a second plugin loader or silently turn existing mods off.
+    $folders = @((Join-Path $Root 'mods'), (Join-Path $Root 'bin\mods'))
+    if ($env:LOCALAPPDATA) {
+        $folders += Join-Path $env:LOCALAPPDATA 'kestrel-next\mods'
+        $folders += Join-Path $env:LOCALAPPDATA 'larp\mods'
+    }
+    foreach ($dir in $folders) {
+        if ((Test-Path -LiteralPath $dir -PathType Container) -and
+            (Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction Stop |
+             Where-Object { $_.Extension -in '.asi', '.dll' } | Select-Object -First 1)) {
+            Write-Host '  [F10] Using your existing mod loader. Built-in story tools disabled.' -ForegroundColor Yellow
+            return $false
+        }
+    }
+    Test-StoryKit $Root
+    return $true
+}
+
+function Enable-StoryDesktop([string]$Root, [System.Collections.IDictionary]$Variables) {
+    if (-not (Test-StoryDesktop $Root)) { return }
+    Get-ChildItem Env:VICEHOOK_*, Env:LARP_STORY_TOOLS, Env:LARP_NO_MODS -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+    }
+    $Variables['KN_STORY_TOOLS'] = '1'
+    $Variables['KN_NO_MODS'] = '1'
+    Write-Host '  [F10] Cheats | offline only | current save | backup before first use | effects off' -ForegroundColor Cyan
 }

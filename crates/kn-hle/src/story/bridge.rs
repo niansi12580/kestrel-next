@@ -1,10 +1,13 @@
 //! Shared state at the menu/script boundary. The UI edits options or posts
 //! one bounded, typed action. No call into the game while this mutex is held.
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::aim::Feed;
+use super::backup::{self, Failure};
 use super::catalog::{Options, Tool, Tool::*, tr};
 use super::native::Entity;
 use kn_gpu::overlay::Tone;
@@ -65,6 +68,8 @@ pub(super) enum Reply {
     Refused,
     DisableNever,
     Stale,
+    SaveFirst,
+    BackupFailed,
 }
 
 impl Reply {
@@ -98,6 +103,16 @@ impl Reply {
                 "Turn off Never wanted first",
                 "请先关闭永不通缉",
                 "請先關閉永不通緝",
+            ),
+            Self::SaveFirst => tr(
+                "Save your game first, then retry",
+                "请先在游戏内存档，再试一次",
+                "請先在遊戲內存檔，再試一次",
+            ),
+            Self::BackupFailed => tr(
+                "Backup failed; not applied. Check disk and retry",
+                "备份失败，未生效。检查磁盘和权限后重试",
+                "備份失敗，未生效。檢查磁碟和權限後重試",
             ),
             Self::Stale => tr(
                 "Expired or scene changed",
@@ -137,6 +152,9 @@ struct Shared {
     pending: Option<Job>,
     busy: Option<Tool>,
     notice: Option<(Tool, Reply, Instant)>,
+    // One verified checkpoint for this process, even if all effects reset.
+    protected: bool,
+    saving: Option<(Job, backup::Completion)>,
 }
 
 impl Shared {
@@ -148,13 +166,32 @@ impl Shared {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Bridge {
+    root: PathBuf,
     shared: Mutex<Shared>,
     pub feed: Feed,
 }
 
+#[cfg(test)]
+impl Default for Bridge {
+    fn default() -> Self {
+        // Existing model-only fixtures have no filesystem. Integration tests
+        // use Bridge::new and the production worker.
+        let bridge = Self::new(PathBuf::new());
+        bridge.lock().protected = true;
+        bridge
+    }
+}
+
 impl Bridge {
+    pub(super) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            shared: Mutex::new(Shared::default()),
+            feed: Feed::default(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -166,8 +203,62 @@ impl Bridge {
         if matches!(mode, Mode::Unavailable | Mode::OfflineOnly) {
             s.options.reset(false);
             s.pending = None;
+            s.saving = None;
             s.busy = None;
             self.feed.configure(s.options);
+        }
+    }
+
+    // Called only after the normal value, scene and confirmation checks.
+    // Keep the proposed state private until every copied byte is verified.
+    fn defer(&self, s: &mut Shared, request: Job) {
+        match backup::start(self.root.clone()) {
+            Ok(rx) => s.saving = Some((request, rx)),
+            Err(error) => {
+                tracing::warn!(%error, "story: cannot start save worker");
+                s.notice = Some((request.tool, Reply::BackupFailed, request.posted));
+            }
+        }
+    }
+
+    fn poll_backup(&self, s: &mut Shared, now: Instant) {
+        let Some((request, rx)) = s.saving.as_ref() else {
+            return;
+        };
+        let request = *request;
+        let t = request.tool;
+        if s.scene.mode != Mode::Ready
+            || s.scene.player != request.scene.player
+            || s.scene.car != request.scene.car
+            || !s.support.has(t)
+            || now.saturating_duration_since(request.posted) > Duration::from_secs(8)
+        {
+            s.saving = None;
+            s.notice = Some((t, Reply::Stale, now));
+            return;
+        }
+        let answer = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Err(Failure::NoSave)) => Some(Reply::SaveFirst),
+            Err(TryRecvError::Disconnected) | Ok(Err(Failure::Io)) => Some(Reply::BackupFailed),
+            Ok(Ok(())) => None,
+        };
+        s.saving = None;
+        if let Some(error) = answer {
+            s.notice = Some((t, error, now));
+            return;
+        }
+        s.protected = true;
+        if t.action() {
+            // A slow disk must not replay an old one-shot in a new scene.
+            // The next script tick still rechecks the original time and IDs.
+            s.pending = Some(request);
+        } else {
+            s.options = request.options;
+            if t.aim() {
+                self.feed.configure(s.options);
+            }
+            tracing::info!(?t, value = s.options.at(t), "story: option after backup");
         }
     }
 
@@ -182,6 +273,7 @@ impl Bridge {
         let mut s = self.lock();
         s.scene = scene;
         s.heartbeat = Some(now);
+        self.poll_backup(&mut s, now);
         if let Some(tool) = s.busy.take() {
             let answer = response.unwrap_or(Reply::Stale);
             s.notice = Some((tool, answer, now));
@@ -223,6 +315,11 @@ impl Deck {
             link: Some(link),
             ..Self::default()
         }
+    }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn preview_before_first_effect(&self) {
+        self.link.as_ref().unwrap().lock().protected = false;
     }
 
     #[cfg(test)]
@@ -277,14 +374,27 @@ impl Deck {
         self.disarm();
         let Some(link) = &self.link else { return };
         let mut s = link.lock();
-        if !s.support.has(t)
+        if s.saving.is_some()
+            || !s.support.has(t)
             || t == AimPreset && !s.support.has(Strength)
             || !s.ready(Instant::now()) && (!t.selection() || t == AimPreset) && value != 0
         {
             return;
         }
-        if s.options.set(t, value) {
+        let mut next = s.options;
+        if next.set(t, value) {
             s.notice = None;
+            if !s.protected && next.active() != 0 {
+                let job = Job {
+                    tool: t,
+                    options: next,
+                    scene: s.scene,
+                    posted: Instant::now(),
+                };
+                link.defer(&mut s, job);
+                return;
+            }
+            s.options = next;
             if t.aim() {
                 link.feed.configure(s.options);
             }
@@ -306,6 +416,11 @@ impl Deck {
         let mut s = link.lock();
         if matches!(t, Reset | AimReset) {
             s.options.reset(t == AimReset);
+            // Drop the receiver, not the worker: no late application or
+            // partially published backup if Reset is used during I/O.
+            if t == Reset || s.saving.as_ref().is_some_and(|(job, _)| job.tool.aim()) {
+                s.saving = None;
+            }
             if t == Reset {
                 s.pending = None;
             }
@@ -315,7 +430,12 @@ impl Deck {
             tracing::info!(?t, "story: reset");
             return;
         }
-        if !s.support.has(t) || !s.ready(now) || s.pending.is_some() || s.busy.is_some() {
+        if !s.support.has(t)
+            || !s.ready(now)
+            || s.pending.is_some()
+            || s.busy.is_some()
+            || s.saving.is_some()
+        {
             return;
         }
         if t.confirm()
@@ -327,12 +447,18 @@ impl Deck {
             return;
         }
         s.notice = None;
-        s.pending = Some(Job {
+        let job = Job {
             tool: t,
             options: s.options,
             scene: s.scene,
             posted: now,
-        });
+        };
+        // Mark only records a location in memory and never moves the player.
+        if s.protected || t == Mark {
+            s.pending = Some(job);
+        } else {
+            link.defer(&mut s, job);
+        }
     }
 
     pub(crate) fn snapshot(&self) -> View {
@@ -346,6 +472,8 @@ impl Deck {
             options: s.options,
             scene: s.scene,
             ready: s.ready(now),
+            protected: s.protected,
+            saving: s.saving.as_ref().map(|(job, _)| job.tool),
             confirming: self
                 .armed
                 .filter(|(_, at)| now.saturating_duration_since(*at) <= CONFIRM_TIME)
@@ -366,6 +494,8 @@ pub(crate) struct View {
     options: Options,
     scene: Scene,
     ready: bool,
+    protected: bool,
+    saving: Option<Tool>,
     confirming: Option<Tool>,
     busy: Option<Tool>,
     notice: Option<(Tool, Reply)>,
@@ -373,6 +503,16 @@ pub(crate) struct View {
 }
 
 impl View {
+    #[cfg(test)]
+    pub(super) fn backing_up(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn backed_up(&self) -> bool {
+        self.protected
+    }
+
     pub(crate) fn row(&self, t: Tool, edit: Option<usize>) -> (String, Tone, &'static str, Tone) {
         let idx = self.options.at(t);
         let mut value = self.options.value(t, edit.unwrap_or(idx));
@@ -403,6 +543,8 @@ impl View {
             (tr("Reset", "本次", "本次"), Tone::BadgeFixed)
         } else if !self.support.has(t) || t == AimPreset && !self.support.has(Strength) {
             (tr("Unavailable", "不可用", "不可用"), Tone::BadgeFixed)
+        } else if self.saving == Some(t) {
+            (tr("Backing up", "备份中", "備份中"), Tone::BadgeLater)
         } else if self.busy == Some(t) {
             (tr("Working", "执行中", "執行中"), Tone::BadgeLater)
         } else if t.selection() && !t.aim() {
@@ -428,6 +570,14 @@ impl View {
     }
 
     pub(crate) fn status(&self, t: Tool) -> (String, Tone) {
+        if let Some(tool) = self.saving {
+            let msg = tr(
+                "Backing up before applying",
+                "正在备份存档，完成后生效",
+                "正在備份存檔，完成後生效",
+            );
+            return (format!("{msg}  /  {}", tool.label()), Tone::Later);
+        }
         if let Some(tool) = self.busy {
             let wait = tr("Waiting for game", "等待游戏执行", "等待遊戲執行");
             return (format!("{wait}  /  {}", tool.label()), Tone::Later);
@@ -475,9 +625,9 @@ impl View {
                 "$250,000"
             };
             let msg = tr(
-                "Confirm within 3s · separate save",
-                "3 秒内再次确认 · 仅独立存档",
-                "3 秒內再次確認 · 僅獨立存檔",
+                "Confirm within 3s · affects current save",
+                "3 秒内再次确认 · 影响当前存档",
+                "3 秒內再次確認 · 影響目前存檔",
             );
             return (format!("{msg}  /  {item}"), Tone::Fixed);
         }
@@ -489,11 +639,15 @@ impl View {
                 if r.ok() { Tone::Now } else { Tone::Fixed },
             );
         }
-        let profile = tr(
-            "Story · separate save",
-            "单机 · 独立存档",
-            "單機 · 獨立存檔",
-        );
+        let profile = if self.protected {
+            tr("Save backed up", "当前存档 · 已备份", "目前存檔 · 已備份")
+        } else {
+            tr(
+                "Backup on first use",
+                "首次启用前自动备份",
+                "首次啟用前自動備份",
+            )
+        };
         let info = if t.aim() || t == AimReset {
             let count = tr("Assisted frames", "本次修正帧数", "本次修正影格");
             format!(

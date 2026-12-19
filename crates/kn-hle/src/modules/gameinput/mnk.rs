@@ -481,9 +481,6 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())
             }
         },
-        // Never pick up a new binding file from the normal profile after
-        // the private copy has been made without a custom mapping.
-        None if crate::story::requested() => ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned()),
         // Unset: `bindings.ini` in the package's folder (beside `series-x.cmd`), then in
         // `bin\`, if there is one; else the built-in defaults.
         None => std::env::current_exe()

@@ -78,6 +78,7 @@ param(
     [switch]$NoIdleBudget,
     [switch]$DriveGather,
     [switch]$KeepIme,
+    [switch]$NoStoryTools,
     [switch]$StoryTools,
     [string]$StorySource = ''
 )
@@ -127,61 +128,18 @@ $ModsDir          = Join-Path $RuntimeRoot 'mods'
 $ControlsIni      = Join-Path $RuntimeRoot 'controls.ini'
 $GameDirFile      = Join-Path $RuntimeRoot 'game_dir.txt'
 
-if ($StoryTools) {
-    if ($Doctor -or $Vr -or $VrMode -or $VrStereo) { throw 'Use the normal launcher for VR or Doctor.' }
-    if (-not $DryRun -and (Get-Process -Name kestrel-next,game_scarlett_master -ErrorAction SilentlyContinue)) {
-        throw 'Close the existing Kestrel game before starting the separate story profile.'
-    }
-    if (Test-Path -LiteralPath $UpdateExe) { throw 'Do not mix a normal updater with this story profile.' }
-    . (Join-Path $PSScriptRoot 'story-profile.ps1')
-    Test-StoryKit $RuntimeRoot
-    if (-not $StorySource) { $StorySource = $RuntimeRoot }
-    $StorySource = (Get-Item -LiteralPath $StorySource -Force).FullName
-    Assert-StoryLocal $StorySource
-    $PrivateData = Join-Path $RuntimeRoot 'story-data'
-    $HasStoryCopy = Test-Path -LiteralPath $PrivateData
-    if ($HasStoryCopy) { Assert-StoryCopy $PrivateData }
-    # Prefer the private path. If the game moved, allow the normal launcher
-    # to point it at a new location without ever merging the two profiles.
-    if (-not $GameDir) {
-        foreach ($baseDir in $PrivateData, $StorySource) {
-            $candidate = Join-Path $baseDir 'game_dir.txt'
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                Assert-StoryLocal $candidate
-                $path = [IO.File]::ReadAllText($candidate).Trim()
-                if ($path -and (Test-Path -LiteralPath $path -PathType Container)) {
-                    $GameDir = $path
-                    break
-                }
-            }
-        }
-    }
-    if (-not $GameDir -or -not (Test-Path -LiteralPath $GameDir -PathType Container)) {
-        throw 'First run start-kestrel-next.cmd, choose the game folder and exit. Then run 01-Story.cmd.'
-    }
-    if ($DryRun) {
-        # No live data or shared cache, even if a normal instance is running.
-        $DataDir = Join-Path $RuntimeRoot 'check-data'
-        if (Test-Path -LiteralPath $DataDir) { $null = Get-StoryFiles $DataDir }
-        $CacheDir = Join-Path $DataDir 'cache'
-        $TempDir = Join-Path $CacheDir 'temp'
-    } else {
-        $DataDir = $PrivateData
-        $CacheDir = Join-Path $StorySource 'cache'
-        $TempDir = Join-Path $RuntimeRoot 'temp'
-        foreach ($dir in $CacheDir, $TempDir) {
-            if (Test-Path -LiteralPath $dir) { Assert-StoryLocal $dir }
-        }
-    }
-    $GameDirFile = Join-Path $DataDir 'game_dir.txt'
-    $ControlsIni = Join-Path $DataDir 'controls.ini'
-    Write-Host '  [Story] F10 > Cheats | offline only | separate saves | all effects off at startup' -ForegroundColor Cyan
+# Accept the previous in-place shortcut without ever forking a second save.
+# An external source belongs to another installation; do not guess which
+# playthrough to import or start a new one there.
+if ($StorySource) { throw 'External story profiles are retired. Use start-kestrel-next.cmd in your main folder.' }
+if ($StoryTools) { Write-Host '  [F10] The normal launcher now includes Cheats. Using data/, not story-data/.' }
+if (-not $Doctor -and -not $DryRun -and
+    (Get-Process -Name kestrel-next,game_scarlett_master -ErrorAction SilentlyContinue)) {
+    throw 'Close the running game before opening the same save again.'
 }
 
 if (-not $Doctor) {
     foreach ($dir in $CacheDir, $TempDir, $DataDir, $LogsDir, $ModsDir) {
-        # Publish story-data only after the directory and title checks.
-        if ($StoryTools -and -not $DryRun -and $dir -eq $DataDir) { continue }
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 }
@@ -278,15 +236,6 @@ if (-not $TitleExe -or -not (Test-Path -LiteralPath $TitleExe)) {
     exit 1
 }
 
-if ($StoryTools) {
-    if ($DetectedTitleId -and $DetectedTitleId -ne '7952987A') {
-        throw 'Unsupported title for offline story tools.'
-    }
-    if (-not $DryRun -and -not $HasStoryCopy) {
-        Initialize-StoryCopy $RuntimeRoot $StorySource $GameDir
-    }
-}
-
 # Detect discrete GPU vendor and true 64-bit physical VRAM (Win32_VideoController.AdapterRAM caps at 4 GiB)
 $GpuVendor = 'unknown'
 $MaxVramMb = 0
@@ -328,7 +277,7 @@ if ($IsLowVramGpu) {
 }
 
 # Auto-apply NVIDIA 2048 MiB driver shader heap once (prevents 0x887A0005 Device Lost on 60k+ pipelines)
-if ($GpuVendor -eq 'nvidia' -and -not $DryRun -and -not $StoryTools) {
+if ($GpuVendor -eq 'nvidia' -and -not $DryRun) {
     $NvMarker = Join-Path $DataDir '.nv-shader-heap-2048'
     if (-not (Test-Path -LiteralPath $NvMarker)) {
         try {
@@ -430,15 +379,14 @@ $envVars = [ordered]@{
     KN_PROMPTS             = $effectivePrompts
     KN_LOG                 = $LogFilter
 }
-if ($StoryTools) {
-    $envVars['KN_STORY_TOOLS'] = '1'
-    $envVars['KN_NO_MODS'] = '1'
-    $StoryBindings = Join-Path $DataDir 'bindings.ini'
-    if (Test-Path -LiteralPath $StoryBindings -PathType Leaf) {
-        $envVars['KN_MNK_BINDINGS'] = $StoryBindings
-    }
-    Get-ChildItem Env:LARP_*, Env:VICEHOOK_* -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -LiteralPath ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+# A single desktop profile. The SDK is optional: a missing or unexpected
+# file cannot prevent normal play or force an unrelated game to use it.
+if (-not ($NoStoryTools -or $Vr -or $VrMode -or $VrStereo) -and $DetectedTitleId -eq '7952987A') {
+    try {
+        . (Join-Path $PSScriptRoot 'story-profile.ps1')
+        Enable-StoryDesktop $RuntimeRoot $envVars
+    } catch {
+        Write-Warning "F10 story tools disabled; continuing normal play. $($_.Exception.Message)"
     }
 }
 if ($FsrVersion)                         { $envVars['KN_FSR_VERSION']      = $FsrVersion }
