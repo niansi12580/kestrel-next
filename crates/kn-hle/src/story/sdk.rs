@@ -231,6 +231,7 @@ impl Fiber<'_> {
                 native_count = Op::ALL.len(),
                 missing,
                 assist = support.has(Strength),
+                training = support.has(TrainMax),
                 "story: SDK script ready"
             );
             Some(support)
@@ -257,9 +258,45 @@ impl Game for Fiber<'_> {
                 }
             } else if op == Op::IsPlayerOnline {
                 out[0] = 1;
+            } else if matches!(
+                op,
+                Op::CharacterRank | Op::GetAttributeRank | Op::GetPlayerIndex | Op::CharacterId
+            ) {
+                out[0] = u64::from(u32::MAX); // never mistake a failed call for rank or ID zero
             }
         }
         out
+    }
+
+    fn fitness_region(&self) -> Option<super::training::Region> {
+        super::training::Region::current()
+    }
+
+    fn fitness_stat(&self, id: [u32; 4], set: Option<i32>) -> Option<i32> {
+        // Only the three CurrentLevel integer stats. Do not assume an
+        // unloaded stat is zero. The SDK's pointer parameters live for
+        // the synchronous native call only; reserve two aligned cells.
+        if !super::training::known_stat(id) || set.is_some_and(|n| !(0..=4).contains(&n)) {
+            return None;
+        }
+        #[repr(align(16))]
+        struct Aligned<T>(T);
+        let key = Aligned(id);
+        let mut args = Args::default();
+        args.push(key.0.as_ptr() as u64);
+        if self.invoke(Op::StatIdValid, &args)[0] as u32 == 0 {
+            return None;
+        }
+        if let Some(n) = set {
+            args.push(n as u64);
+            if self.invoke(Op::StatIdSetInt, &args)[0] as u32 == 0 {
+                return None;
+            }
+            return self.fitness_stat(id, None);
+        }
+        let mut value = Aligned([-1i64; 2]);
+        args.push(value.0.as_mut_ptr() as u64);
+        (self.invoke(Op::StatIdGetInt, &args)[0] as u32 != 0).then_some(value.0[0] as i32)
     }
 
     fn peds(&self, dst: &mut [Entity]) -> usize {

@@ -1,8 +1,8 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`kn_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! (`crate::pipeline`) in the middle of the top, and the optional trigger
+//! pressure card at top right, each shown and hidden independently.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -16,6 +16,7 @@
 mod deck;
 mod font;
 pub mod perf;
+mod pressure;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -210,9 +211,10 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Pressure = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Pressure];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -221,7 +223,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -296,6 +298,15 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Manual analog trigger mode does not own the F9 or pipeline slots.
+pub fn set_trigger_pressure(levels: Option<[u8; 2]>) {
+    if let Some(values) = levels {
+        put(Place::Pressure, pressure::panel(values, kn_core::i18n::language()));
+    } else {
+        take_away(Place::Pressure);
+    }
 }
 
 /// Whether a panel is to be drawn.
@@ -1281,7 +1292,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
 
     #[derive(Clone)]
     struct PanelCopy {
@@ -1367,6 +1378,12 @@ mod copy {
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| {
+                // Never cover the settings menu or pipeline progress, even
+                // on the one frame before input sees the context change.
+                if place == Place::Pressure && (menu_left.is_some()
+                    || SLOTS[Place::Top as usize].shown.load(std::sync::atomic::Ordering::Acquire)) {
+                    return None;
+                }
                 let panel = prepare_one(host, format, texel, width, height, place)?;
                 if place == Place::Middle {
                     menu_left = Some(panel.offset[0]);
@@ -1419,7 +1436,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s >= 0.5).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(panel, corner_scale(height), width, height, CORNER_INSET),
+            Place::Corner | Place::Top | Place::Pressure => corner_look(panel, corner_scale(height), width, height, CORNER_INSET),
         };
         if d.number != slot_number {
             let Some((number, picture, grid, look)) = picture(place, d.number, look_of) else {
@@ -1478,6 +1495,7 @@ mod copy {
             Place::Middle => [(width - f.Width) / 2, (height - f.Height) / 2],
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
+            Place::Pressure => [width - f.Width - inset, inset],
         };
         if place == Place::Middle
             && let Some(grid) = d.grid.as_ref()

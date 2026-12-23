@@ -94,6 +94,14 @@ pub enum Mode {
     Dynamic(Style),
 }
 
+impl Mode {
+    // Locking the input style to keyboard must not lock the meaning of
+    // L3 to sprint. Controller-only styles need no contextual swaps.
+    fn contextual_keys(self) -> bool {
+        matches!(self, Self::Dynamic(_) | Self::Fixed(Style::KeyCaps))
+    }
+}
+
 static TITLE: OnceLock<Title> = OnceLock::new();
 
 /// How the hook chooses which prompt style to serve, set once with [`install`].
@@ -215,7 +223,7 @@ pub unsafe fn install(
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
-    if dynamic {
+    if mode.contextual_keys() {
         // SAFETY: no title thread runs, per the caller.
         unsafe { live::install(image, offsets) }?;
     }
@@ -375,7 +383,7 @@ fn redrawn(original: Box<[u8]>) -> Option<Variants> {
             return Some(redrawn);
         }
         let redrawn: Variants = drawn.map(|b| b.map(|v| &*Box::leak(v.into_boxed_slice())));
-        let orig_for_live = matches!(MODE.get(), Some(Mode::Dynamic(_))).then(|| original.clone());
+        let orig_for_live = MODE.get().is_some_and(|m| m.contextual_keys()).then(|| original.clone());
         kept.drawn.push(Drawn { original, redrawn });
         drop(kept);
         for (style, variant) in [Style::Xbox, Style::KeyCaps, Style::PlayStation]
@@ -545,6 +553,16 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn horn_legend_can_change_within_fixed_keyboard_but_not_controller_styles() {
+        use super::{Mode, Style};
+        assert!(Mode::Dynamic(Style::Xbox).contextual_keys());
+        assert!(Mode::Dynamic(Style::KeyCaps).contextual_keys());
+        assert!(Mode::Fixed(Style::KeyCaps).contextual_keys());
+        assert!(!Mode::Fixed(Style::Xbox).contextual_keys());
+        assert!(!Mode::Fixed(Style::PlayStation).contextual_keys());
+    }
+
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 

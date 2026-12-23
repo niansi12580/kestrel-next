@@ -124,7 +124,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // Change only this executable's video scheduling, never the DLLs'
+    // own imports or another game's dynamically loaded modules.
+    let video = crate::video::VideoImports::new(&with_dlls, &image, &dlls, vr || kn_gpu::vr::enabled());
+    show(&exe_name, image.bind_imports(&video, policy)?);
     if kn_recomp::Config::from_env().any() {
         kn_recomp::verify_prologues(image.base(), image.info().size_of_image as usize);
     }
@@ -180,6 +183,9 @@ pub fn run(
                 );
                 if let Some(keys) = kn_hle::modules::gameinput::mnk::prompt_keys() {
                     kn_game::prompts::use_bound_keys(keys);
+                    kn_game::prompts::use_driver_horn_keys(
+                        &kn_hle::modules::gameinput::mnk::driver_horn_keys(),
+                    );
                 }
             }
             let label = match mode {

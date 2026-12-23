@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 pub mod mnk;
 pub mod mouse;
 mod playstation;
+mod pressure;
 mod scopezoom;
 mod script;
 mod sdl;
@@ -104,6 +105,19 @@ fn resolve_stick_chord(buttons: u32, deferred_shift: bool) -> u32 {
         buttons | LEFT_STICK
     } else {
         buttons
+    }
+}
+
+/// The driver prompt and the translated pad share the same context. Log
+/// only L3 edges (not raw keys) so a silent horn can be distinguished
+/// from a mission that did not accept a delivered press.
+fn driver_prompt(active: bool, buttons: u32) {
+    static HORN_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    kn_game::prompts::set_driver_axes(active);
+    let down = active && buttons & LEFT_STICK != 0;
+    if HORN_DOWN.load(Ordering::Relaxed) != down {
+        HORN_DOWN.store(down, Ordering::Relaxed);
+        tracing::info!(down, "vehicle: horn LS output");
     }
 }
 
@@ -1019,7 +1033,8 @@ impl Hub {
                 let _ = kn_game::prompts::set_active_style(style);
             }
         }
-        let events = self.state().poll(&self.devices, pads_now, keys);
+        // The capture gate and the manual dials must see the same focus sample.
+        let events = self.state().poll(&self.devices, pads_now, keys, mnk::enabled() && mnk::focused());
         stats::polled();
         self.deliver(events);
     }
@@ -1064,9 +1079,15 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
+        mut keys: Vec<KeyState>,
+        native_focus: bool,
     ) -> Vec<Event> {
         let now = now();
+        pressure::update(&keys, &pads, native_focus);
+        if pressure::active() {
+            // Shift is fine adjustment here, never sprint / focus.
+            keys.retain(|k| !matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
+        }
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
@@ -1076,7 +1097,7 @@ impl State {
         let typed = if mnk::enabled() {
             let pad_stick = pads.iter().flatten()
                 .any(|p| p.right_x.abs().max(p.right_y.abs()) > 0.25);
-            mnk::pad(&keys, pad_stick)
+            mnk::pad(&keys, pad_stick, native_focus)
         } else if HOST_PAD_USED.load(Ordering::Relaxed) {
             PadState::default()
         } else {
@@ -1088,7 +1109,7 @@ impl State {
             crate::story::poll_aim(
                 mnk::story_aim_held(),
                 lt,
-                !manual && host::focused() && !kn_gpu::pipeline::holding_input(),
+                !manual && !pressure::active() && host::focused() && !kn_gpu::pipeline::holding_input(),
             );
         }
         for (slot, pad) in pads.into_iter().enumerate() {

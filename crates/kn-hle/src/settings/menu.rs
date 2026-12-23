@@ -280,7 +280,7 @@ impl ControlItem {
                 "Inverts vertical mouse look (up pitches down, down pitches up)."
             }
             Self::WheelInvert => {
-                "Reverses cycling and zoom only. Scroll text with the wheel (hold F5 if needed). Fishing: A/D steer, down to reel, up to stop. Alt assist."
+                "Reverses cycling and zoom only. Tap F5 for trigger pressure; hold F5 to scroll text. Fishing: A/D steer, down to reel, up to stop. Alt assist."
             }
             Self::ScrollScopeZoom => {
                 "While aiming through a sniper or marksman rifle scope, scrolling the mouse wheel steps magnification in and out instead of cycling weapons. Game build 1.0.2.1 only."
@@ -866,6 +866,13 @@ fn step_item_direct(s: &mut State, item: Item, step: isize) {
     if let Item::Story(tool) = item && tool.action() {
         if step > 0 {
             s.menu.story.trigger(tool);
+            if tool == Tool::TrainingPage {
+                let page = s.menu.page;
+                s.menu.cursor[page] = 0;
+                s.menu.top[page] = 0;
+                s.menu.edit = None;
+                s.menu.note = None;
+            }
         } else {
             s.menu.story.disarm();
         }
@@ -1299,6 +1306,7 @@ pub(super) fn refresh_if_open(s: &mut State) {
 }
 
 fn close(s: &mut State) {
+    s.menu.story.show_story(false);
     s.menu.story.disarm();
     s.menu.open = false;
     s.menu.wheel_accum = 0;
@@ -1845,6 +1853,7 @@ fn build_panel(s: &State) -> Panel {
 
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
+    s.menu.story.show_story(s.menu.open && s.menu.page == MenuTab::Story as usize);
     overlay::show(build_panel(s));
 }
 
@@ -2054,7 +2063,8 @@ mod swallow_tests {
         let mut count = 0;
         for (lang, _) in kn_core::i18n::languages() {
             kn_core::i18n::set_language(Some(lang));
-            for group in 0..8 {
+            let groups = Deck::mock().count(Tool::Group);
+            for group in 0..groups {
                 for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
                     let mut s = full_test_state(std::path::PathBuf::new());
                     s.menu.story = Deck::mock();
@@ -2092,13 +2102,54 @@ mod swallow_tests {
                     assert_eq!(s.menu.page, page);
                     let (a, b) = layout.grid.rows[FIRST_ITEM_ROW];
                     assert!(handle_mouse_click_in_layout(&mut s, &layout, 0.45, (a+b)*0.5));
-                    assert_eq!(s.menu.story.current(Tool::Group), (group + 1) % 8);
+                    assert_eq!(s.menu.story.current(Tool::Group), (group + 1) % groups);
                     count += 1;
                 }
             }
         }
         kn_core::i18n::set_language(Some("en"));
         println!("PASS {count} F10 panels, hit maps and category controls");
+    }
+
+    #[test]
+    fn story_player_training_shortcut_keeps_selectors_inert_and_confirmation_cancelable() {
+        let mut s = full_test_state(std::path::PathBuf::new());
+        s.menu.story = Deck::mock();
+        let page = MenuTab::Story as usize;
+        s.menu.page = page;
+        s.menu.story.apply(Tool::Group, 2);
+        assert_eq!(items_on_page(&s, page)[1], Item::Story(Tool::TrainingPage));
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.cursor[page], 0);
+        let rows = items_on_page(&s, page);
+        assert_eq!(rows[1], Item::Story(Tool::TrainMax));
+        assert_eq!(rows[2], Item::Story(Tool::TrainPower));
+        assert_eq!(rows[5], Item::Story(Tool::TrainApply));
+        assert!(rows.len() <= VISIBLE);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(4));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.story.current(Tool::TrainPower), 4);
+        assert_eq!(s.menu.story.current(Tool::TrainCardio), 0);
+        s.menu.cursor[page] = 5;
+        let label = |s: &State| {
+            build_panel(s).rows[FIRST_ITEM_ROW + 5].spans[1]
+                .text
+                .clone()
+        };
+        let plain = label(&s);
+        act_on(&mut s, CONFIRM);
+        assert_ne!(label(&s), plain);
+        act_on(&mut s, UP);
+        assert_eq!(label(&s), plain);
+        s.menu.story.apply(Tool::Group, 0);
+        step_item_direct(&mut s, Item::Story(Tool::Group), -1);
+        assert_eq!(items_on_page(&s, page), rows);
+        assert_eq!(s.menu.story.current(Tool::TrainPower), 0);
     }
 
     #[test]

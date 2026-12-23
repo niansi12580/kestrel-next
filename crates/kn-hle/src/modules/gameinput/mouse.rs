@@ -832,6 +832,20 @@ pub(super) fn configured_buttons() -> &'static [(u8, u32)] {
     &load_config().buttons
 }
 
+pub(super) fn configured_horn_keys() -> Vec<u8> {
+    legacy_horn_keys(load_config())
+}
+
+fn legacy_horn_keys(cfg: &Bindings) -> Vec<u8> {
+    let explicit = cfg.horn_vks.iter().copied();
+    let stick = cfg.buttons.iter().filter_map(|&(vk, button)| {
+        (button == LEFT_STICK && !is_lean_key(vk)).then_some(vk)
+    });
+    explicit.chain(stick).filter(|&key| {
+        !cfg.buttons.iter().any(|&(vk, bit)| bit == LEFT_SHOULDER && same_vk(key, vk))
+    }).collect()
+}
+
 pub(super) fn configured_vehicle_and_flight_binds() -> (Vec<u8>, Vec<u8>, Vec<u8>, FlightBinds) {
     let cfg = load_config();
     (
@@ -1029,6 +1043,30 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+pub(super) fn wheel_pending() -> bool {
+    WHEEL_ACCUM.load(Ordering::Relaxed) != 0
+}
+
+pub(super) fn swallow_selectors() {
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    F10_SWALLOW_MB.fetch_or(held & (MB_LEFT | MB_RIGHT), Ordering::Relaxed);
+}
+
+pub(super) fn f5_available() -> bool {
+    !claims_pressure_key(load_config())
+}
+
+fn claims_pressure_key(b: &Bindings) -> bool {
+    use super::pressure::F5;
+    [b.left_trigger_vk, b.right_trigger_vk, b.move_up, b.move_down, b.move_left, b.move_right,
+        b.handbrake_vk].contains(&F5)
+        || b.buttons.iter().any(|&(k, _)| k == F5)
+        || b.horn_vks.contains(&F5)
+        || b.radio_vks.contains(&F5)
+        || b.headlights_vks.contains(&F5)
+        || b.flight.claims(F5)
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
@@ -1082,6 +1120,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
                 while ShowCursor(1) < 0 {}
             }
         }
+        super::pressure::suspend();
         MOUSE_BUTTONS.store(0, Ordering::Relaxed);
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
@@ -1179,12 +1218,12 @@ pub fn handle_window_message(
                 return true;
             }
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
-            false
+            super::pressure::active()
         }
         wm::WM_LBUTTONUP => {
             MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
             F10_SWALLOW_MB.fetch_and(!MB_LEFT, Ordering::Relaxed);
-            menu_open
+            menu_open || super::pressure::active()
         }
         wm::WM_RBUTTONDOWN => {
             if menu_open {
@@ -1195,12 +1234,12 @@ pub fn handle_window_message(
                 return true;
             }
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
-            false
+            super::pressure::active()
         }
         wm::WM_RBUTTONUP => {
             MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
             F10_SWALLOW_MB.fetch_and(!MB_RIGHT, Ordering::Relaxed);
-            menu_open
+            menu_open || super::pressure::active()
         }
         wm::WM_MBUTTONDOWN => {
             if menu_open {
@@ -1245,6 +1284,9 @@ pub fn handle_window_message(
             }
             if CAPTURED.load(Ordering::Relaxed) {
                 let delta = ((wparam >> 16) as u16) as i16;
+                if super::pressure::wheel(wparam) {
+                    return true;
+                }
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)
                 } else {
@@ -2110,12 +2152,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         now_us,
     );
     let mb = raw_mb & !menu_swallow;
+    let mb = if super::pressure::active() { mb & !(MB_LEFT | MB_RIGHT) } else { mb };
 
     let (mut buttons, mut left_x, mut left_y) =
         move_and_buttons_for_seat(cfg, keys, mb, driving, cinematic, flying);
 
     if let Some(menu_btns) = game_menu_btns {
-        kn_game::prompts::set_driver_axes(false);
+        super::driver_prompt(false, 0);
         buttons |= menu_btns;
         left_x = filter_vehicle_steering(left_x, false);
         let (mut rx, mut ry) = if alt_held {
@@ -2141,6 +2184,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             right_x: rx,
             right_y: ry,
         };
+    }
+
+    if super::pressure::active() {
+        let _ = wheel_buttons(0, now_us, false);
+        let (right_x, right_y) = ijkl_right_stick(keys, false, &cfg.flight);
+        return super::pressure::apply(PadState {
+            buttons, left_x, left_y, right_x, right_y, ..PadState::default()
+        });
     }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
@@ -2189,7 +2240,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
-    kn_game::prompts::set_driver_axes(driver_axes);
+    super::driver_prompt(driver_axes, buttons);
     left_x = filter_vehicle_steering(
         left_x,
         seat == VehicleSeat::Driver && !wheel_open && !map_open && !alt_held,
@@ -2394,6 +2445,15 @@ mod tests {
     }
 
     #[test]
+    fn pressure_respects_custom_f5_in_controls_ini() {
+        assert!(!claims_pressure_key(&build_bindings(&parse_ini_text(""))));
+        for key in ["move_up", "lt", "rt", "horn", "radio_wheel", "headlights", "flight_fire"] {
+            let cfg = build_bindings(&parse_ini_text(&format!("{key} = F5\n")));
+            assert!(claims_pressure_key(&cfg), "{key}");
+        }
+    }
+
+    #[test]
     fn shift_sprint_gates_l3_on_movement_and_default_layout_matches_title() {
         let b = build_bindings(&HashMap::new());
         // Stationary Shift (LShift / RShift) must not assert L3 before WASD movement starts.
@@ -2415,6 +2475,20 @@ mod tests {
         assert_eq!(move_and_buttons(&b, &[ks(0x0D)], 0), (A, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(b'R')], 0), (X, 0.0, 0.0));
         assert_eq!(move_and_buttons(&b, &[ks(b'X')], 0), (B, 0.0, 0.0));
+    }
+
+    #[test]
+    fn legacy_horn_prompt_matches_the_actual_config_without_replacing_sprint() {
+        for (ini,expected) in [
+            ("horn=G", &b"G"[..]),
+            ("horn=N,G", &b"NG"[..]),
+            ("horn=Tab,G", &b"G"[..]),
+            ("horn=none", &b""[..]),
+            ("horn=Mouse4", &[5][..]),
+        ] {
+            let cfg = build_bindings(&parse_ini_text(ini));
+            assert_eq!(legacy_horn_keys(&cfg), expected);
+        }
     }
 
     #[test]

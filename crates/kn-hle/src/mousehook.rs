@@ -655,8 +655,18 @@ pub(crate) fn cached_on_foot() -> bool {
     LAST_SEAT.load(Ordering::Relaxed) == 0
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// An isolated keyboard replay never reads or drives a live title.
+    pub(crate) static REPLAY_SEAT: std::cell::Cell<Option<VehicleSeat>> = const { std::cell::Cell::new(None) };
+}
+
 /// The local player's vehicle seat (read-only, for the 8 ms input poll).
 pub fn vehicle_seat() -> VehicleSeat {
+    #[cfg(test)]
+    if let Some(replay) = REPLAY_SEAT.get() {
+        return replay;
+    }
     let base = READ_BASE.load(Ordering::Acquire);
     let seat = if base == 0 || is_menu_or_paused() {
         VehicleSeat::None

@@ -40,6 +40,12 @@ struct Fixture {
     ground: Cell<Option<f32>>,
     waypoint: Cell<Point>,
     scans: Cell<u32>,
+    // Emulate the visible post effect separately from the index reported
+    // on the script fiber. A drawn preset need not have a synchronous id.
+    night_index: Cell<i32>,
+    night_visible: Cell<bool>,
+    delay_filter_index: Cell<bool>,
+    refuse_clears: Cell<u8>,
 }
 
 impl Default for Fixture {
@@ -63,6 +69,10 @@ impl Default for Fixture {
             ground: Cell::new(Some(10.0)),
             waypoint: Cell::new(Point::new(20.0, 30.0, 0.0)),
             scans: Cell::default(),
+            night_index: Cell::new(-1),
+            night_visible: Cell::default(),
+            delay_filter_index: Cell::default(),
+            refuse_clears: Cell::default(),
         }
     }
 }
@@ -134,8 +144,8 @@ impl Game for Fixture {
             | IsScreenFadedIn
             | IsWaypointActive
             | HasCollisionLoadedAroundEntity
-            | GetEntityCanBeDamaged
             | GetVehicleTyresCanBurst => 1,
+            GetEntityCanBeDamaged => u64::from(self.protection(entity).1),
             GetGameplayCamFov => 60.0f32.to_bits() as u64,
             GetGameplayCamRot => return packed(self.rotation.get()),
             GetEntityCoords => {
@@ -158,12 +168,23 @@ impl Game for Fixture {
                 ));
                 0
             }
-            GetTimecycleModifierIndex => {
-                if self.count(SetTransitionTimecycleModifier) > 0 {
-                    34
-                } else {
-                    u32::MAX as u64
+            GetTimecycleModifierIndex => self.night_index.get() as u32 as u64,
+            SetTransitionTimecycleModifier => {
+                self.night_visible.set(true);
+                if !self.delay_filter_index.get() {
+                    self.night_index.set(34);
                 }
+                0
+            }
+            ClearTimecycleModifier => {
+                let left = self.refuse_clears.get();
+                if left == 0 {
+                    self.night_index.set(-1);
+                    self.night_visible.set(false);
+                } else {
+                    self.refuse_clears.set(left - 1);
+                }
+                0
             }
             _ => 0,
         };
@@ -542,6 +563,145 @@ fn end_to_end_story_poll_script_camera_and_reset() {
     assert_eq!(lab.deck.current(God), 1);
 }
 
+// Model the two independent flags, rather than assuming a damage query is
+// the inverse of invincibility. The title can briefly report no damage for
+// other reasons, even before this menu has ever touched the character.
+impl Fixture {
+    fn protection(&self, entity: Entity) -> (bool, bool) {
+        let mut flags = (false, true);
+        for (op, args) in self.history.borrow().iter() {
+            if !args.starts_with(&[entity.0, entity.1]) {
+                continue;
+            }
+            match op {
+                Op::SetEntityInvincible => flags.0 = args[2] != 0,
+                Op::SetEntityCanBeDamaged => flags.1 = args[2] != 0,
+                _ => {}
+            }
+        }
+        flags
+    }
+
+    fn simulated_hit(&self) {
+        if self.protection(self.player.get()) == (false, true) {
+            self.health.set(self.health.get() - 10);
+        }
+    }
+}
+
+#[test]
+fn god_off_allows_damage_even_after_a_temporary_no_damage_read() {
+    for hold_ms in [678, 538] {
+        for prior_block in [true, false] {
+            let mut lab = Lab::ready();
+            // The second toggle happened with a different tool still active.
+            if hold_ms == 538 {
+                lab.deck.apply(Strength, 12);
+            }
+            if prior_block {
+                lab.g.bad.set(Some(Op::GetEntityCanBeDamaged));
+            }
+            lab.deck.apply(God, 1);
+            lab.tick();
+            lab.g.bad.set(None);
+            lab.g.simulated_hit();
+            assert_eq!(lab.g.health.get(), 80);
+            assert_eq!(lab.g.protection(PLAYER), (true, false));
+            // Cross the periodic reapply, then close F10 on the off edge.
+            lab.now += Duration::from_millis(400);
+            lab.tick();
+            lab.deck.apply(God, 0);
+            lab.now += Duration::from_millis(hold_ms - 416);
+            lab.engine
+                .tick(&lab.g, &lab.b, Support::default(), true, false, lab.now);
+            lab.g.simulated_hit();
+            println!(
+                "hold={hold_ms}ms prior_block={prior_block} after={:?} simulated_hp={}",
+                lab.g.protection(PLAYER),
+                lab.g.health.get()
+            );
+            assert_eq!(lab.g.protection(PLAYER), (false, true));
+            assert_eq!(lab.g.health.get(), 70);
+            let writes = lab.g.count(Op::SetEntityInvincible);
+            for _ in 0..80 {
+                lab.tick();
+            }
+            assert_eq!(lab.g.count(Op::SetEntityInvincible), writes);
+            assert_eq!(lab.g.health.get(), 70);
+        }
+    }
+}
+
+#[test]
+fn god_off_releases_only_owned_flags_on_reset_pause_and_switch() {
+    for mode in 0..4 {
+        let mut lab = Lab::ready();
+        lab.g.car.set(CAR);
+        lab.g.bad.set(Some(Op::GetEntityCanBeDamaged));
+        lab.deck.apply(God, 1);
+        lab.deck.apply(CarGod, 1);
+        lab.tick();
+        lab.g.bad.set(None);
+        match mode {
+            0 => lab.run(Reset),
+            1 => lab
+                .engine
+                .tick(&lab.g, &lab.b, Support::default(), false, true, lab.now),
+            2 => {
+                lab.g.player.set(SECOND);
+                lab.g.car.set(Entity::default());
+                lab.tick();
+                assert_eq!(lab.g.protection(SECOND), (true, false));
+                lab.run(Reset);
+                assert_eq!(lab.g.protection(SECOND), (false, true));
+            }
+            _ => {
+                lab.deck.apply(God, 0);
+                lab.tick();
+                assert_eq!(lab.g.protection(PLAYER), (false, true));
+                assert_eq!(lab.g.protection(CAR), (true, false));
+                lab.deck.apply(CarGod, 0);
+                lab.tick();
+            }
+        }
+        assert_eq!(lab.g.protection(PLAYER), (false, true), "mode {mode}");
+        assert_eq!(lab.g.protection(CAR), (false, true), "mode {mode}");
+        assert_eq!(lab.g.last(Op::SetVehicleTyresCanBurst), [CAR.0, CAR.1, 1]);
+    }
+}
+
+#[test]
+fn god_off_does_not_touch_unprotected_actors_or_force_damage_every_frame() {
+    let mut lab = Lab::ready();
+    lab.g.car.set(CAR);
+    lab.deck.apply(God, 1);
+    lab.deck.apply(God, 0); // both changes arrived before the script tick
+    lab.tick();
+    lab.run(Reset);
+    lab.deck.apply(Strength, 4);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetEntityInvincible), 0);
+    assert_eq!(lab.g.count(Op::SetEntityCanBeDamaged), 0);
+    lab.deck.apply(God, 1);
+    lab.tick();
+    lab.deck.apply(God, 0);
+    lab.tick();
+    assert_eq!(lab.g.last(Op::SetEntityInvincible), [PLAYER.0, PLAYER.1, 0]);
+    assert_eq!(
+        lab.g.last(Op::SetEntityCanBeDamaged),
+        [PLAYER.0, PLAYER.1, 1]
+    );
+    assert_eq!(lab.g.count(Op::SetVehicleCanBeVisiblyDamaged), 0);
+    // A subsequent protection set by a mission must be left alone.
+    lab.g.set_entity_can_be_damaged(PLAYER, false);
+    lab.run(Reset);
+    lab.deck.apply(Strength, 1);
+    for _ in 0..90 {
+        lab.tick();
+    }
+    assert_eq!(lab.g.protection(PLAYER), (false, false));
+}
+
 #[test]
 fn actor_vehicle_and_world_restore_only_on_release_or_identity_change() {
     let mut lab = Lab::ready();
@@ -597,6 +757,211 @@ fn actor_vehicle_and_world_restore_only_on_release_or_identity_change() {
     let n = lab.g.count(Op::SetEntityInvincible);
     lab.tick();
     assert_eq!(lab.g.count(Op::SetEntityInvincible), n);
+}
+
+#[test]
+fn night_off_when_the_index_is_delayed_or_never_published() {
+    for delay in [0, 1, 30, 128] {
+        let mut lab = Lab::ready();
+        lab.g.delay_filter_index.set(true);
+        lab.deck.apply(Night, 1);
+        lab.tick();
+        assert!(lab.g.night_visible.get());
+        for _ in 0..delay {
+            lab.tick();
+        }
+        if delay > 0 {
+            lab.g.night_index.set(34);
+        }
+        lab.deck.apply(Night, 0);
+        lab.tick();
+        assert!(!lab.g.night_visible.get(), "still visible, delay {delay}");
+        assert_eq!(lab.g.count(Op::SetTransitionTimecycleModifier), 1);
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+    }
+}
+
+#[test]
+fn night_four_on_off_cycles_follow_the_log_even_with_other_options_on() {
+    let mut lab = Lab::ready();
+    lab.g.delay_filter_index.set(true);
+    lab.g.car.set(CAR);
+    lab.deck.apply(CarGod, 1);
+    lab.deck.apply(Regen, 4);
+    for (n, hold_ms) in [2437, 1346, 894, 662].into_iter().enumerate() {
+        lab.deck.apply(Night, 1);
+        lab.tick();
+        lab.now += Duration::from_millis(hold_ms);
+        lab.tick();
+        lab.deck.apply(Night, 0);
+        lab.tick();
+        assert!(!lab.g.night_visible.get());
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), n + 1);
+        assert_eq!(lab.g.count(Op::SetTransitionTimecycleModifier), n + 1);
+        assert_eq!(lab.deck.current(CarGod), 1);
+        assert_eq!(lab.deck.current(Regen), 4);
+    }
+}
+
+#[test]
+fn night_reset_and_pause_clean_up_even_before_index_arrives() {
+    for pause in [false, true] {
+        let mut lab = Lab::ready();
+        lab.g.delay_filter_index.set(true);
+        lab.deck.apply(Night, 1);
+        lab.tick();
+        if pause {
+            lab.now += Duration::from_millis(16);
+            lab.engine
+                .tick(&lab.g, &lab.b, Support::default(), false, false, lab.now);
+        } else {
+            lab.run(Reset);
+        }
+        assert!(!lab.g.night_visible.get());
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+        lab.run(Reset);
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+    }
+}
+
+#[test]
+fn night_retry_is_bounded_and_never_clears_a_replacement_filter() {
+    for changed in [false, true] {
+        let mut lab = Lab::ready();
+        lab.deck.apply(Night, 1);
+        lab.tick();
+        lab.g.refuse_clears.set(1);
+        lab.deck.apply(Night, 0);
+        lab.tick();
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+        if changed {
+            lab.g.night_index.set(99);
+        }
+        for _ in 0..96 {
+            lab.tick();
+        }
+        if changed {
+            assert_eq!(lab.g.night_index.get(), 99);
+            assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+        } else {
+            assert_eq!(lab.g.night_index.get(), -1);
+            assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 2);
+        }
+    }
+}
+
+#[test]
+fn night_relinquishes_a_preset_replaced_by_a_story_filter() {
+    for prior in [false, true] {
+        let mut lab = Lab::ready();
+        if prior {
+            lab.g.night_index.set(17);
+        }
+        lab.deck.apply(Night, 1);
+        lab.tick();
+        assert_eq!(
+            lab.g.count(Op::SetTransitionTimecycleModifier),
+            usize::from(!prior)
+        );
+        lab.g.night_index.set(17);
+        lab.deck.apply(Night, 0);
+        lab.tick();
+        lab.run(Reset);
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 0);
+        assert_eq!(lab.g.night_index.get(), 17);
+    }
+}
+
+#[test]
+fn night_unknown_index_and_visible_tint_release_without_a_second_set() {
+    let mut lab = Lab::ready();
+    lab.deck.apply(Night, 1);
+    lab.tick();
+    lab.g.night_index.set(-1);
+    lab.g.delay_filter_index.set(true);
+    lab.now += Duration::from_millis(550);
+    lab.tick();
+    lab.run(Reset);
+    assert!(!lab.g.night_visible.get());
+    assert_eq!(lab.g.count(Op::SetTransitionTimecycleModifier), 1);
+    assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+}
+
+#[test]
+fn night_sticky_clear_stops_after_two_retries_and_does_not_poll_when_idle() {
+    let mut lab = Lab::ready();
+    lab.deck.apply(Night, 1);
+    lab.tick();
+    lab.g.refuse_clears.set(20);
+    lab.run(Reset);
+    for _ in 0..10 {
+        lab.now += Duration::from_millis(16);
+        lab.engine
+            .tick(&lab.g, &lab.b, Support::default(), true, false, lab.now);
+    }
+    assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 3);
+    let reads = lab.g.count(Op::GetTimecycleModifierIndex);
+    for _ in 0..250 {
+        lab.tick();
+    }
+    assert_eq!(lab.g.count(Op::GetTimecycleModifierIndex), reads);
+    assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 3);
+    lab.g.refuse_clears.set(0);
+    lab.run(ClearFilter);
+    assert!(lab.g.night_visible.get());
+    lab.run(ClearFilter);
+    assert!(!lab.g.night_visible.get());
+}
+
+#[test]
+fn night_manual_clear_is_explicit_can_be_cancelled_and_only_turns_off_night() {
+    for ours in [true, false] {
+        let mut lab = Lab::ready();
+        lab.deck.apply(Regen, 3);
+        if !ours {
+            lab.g.night_index.set(22);
+        }
+        lab.deck.apply(Night, 1);
+        lab.tick();
+        lab.run(ClearFilter);
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 0);
+        assert_eq!(lab.deck.current(Night), 1);
+        let label = lab.deck.snapshot().status(ClearFilter).0;
+        assert!(!label.contains("250,000"));
+        lab.deck.disarm();
+        lab.run(ClearFilter);
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 0);
+        lab.run(ClearFilter);
+        for _ in 0..60 {
+            lab.tick();
+        }
+        assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 1);
+        assert_eq!(lab.g.night_index.get(), -1);
+        assert_eq!(lab.deck.current(Night), 0);
+        assert_eq!(lab.deck.current(Regen), 3);
+        assert!(!lab.g.night_visible.get());
+    }
+}
+
+#[test]
+fn night_reset_during_pending_confirmation_does_not_clear_ambient_filter() {
+    let mut lab = Lab::ready();
+    lab.g.night_index.set(54);
+    lab.run(ClearFilter);
+    lab.run(Reset);
+    lab.run(ClearFilter);
+    assert_eq!(lab.g.count(Op::ClearTimecycleModifier), 0);
+    assert_eq!(lab.g.night_index.get(), 54);
+}
+
+#[test]
+fn night_manual_clear_respects_missing_capabilities() {
+    for missing in [Op::ClearTimecycleModifier, Op::GetTimecycleModifierIndex] {
+        let mut support = Support::default();
+        assert!(engine::without(&mut support, missing));
+        assert!(!support.has(Night) && !support.has(ClearFilter));
+        assert!(support.has(Heal) && support.has(Weather));
+    }
 }
 
 #[test]
@@ -1103,8 +1468,26 @@ fn every_enabled_effect_and_mutating_action_reaches_the_same_backup_gate() {
     for &tool in Tool::ALL {
         let mut lab = Lab::with_save(&tmp.0);
         if tool.action() {
-            if matches!(tool, Reset | AimReset | Mark) {
+            if matches!(tool, Reset | AimReset | Mark | TrainingPage) {
                 continue;
+            }
+            if tool.edits_training() {
+                lab.deck.apply(Group, catalog::TRAINING_TAB);
+                let mut v = training::Readout::sample(PLAYER);
+                v.undo = true;
+                lab.b.finish(
+                    bridge::Scene {
+                        mode: Mode::Ready,
+                        player: PLAYER,
+                        training: Some(v),
+                        ..Default::default()
+                    },
+                    None,
+                    lab.now,
+                );
+                if tool == TrainApply {
+                    lab.deck.apply(TrainPower, 4);
+                }
             }
             lab.deck.trigger(tool);
             if tool.confirm() {

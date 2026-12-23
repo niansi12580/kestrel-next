@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Actor {
     id: Entity,
-    damage: Option<bool>,
+    // Some means we actually applied protection. The sampled permission
+    // is for diagnostics only, not a saved invincibility flag.
+    damage_at_enable: Option<bool>,
     visible: Option<bool>,
     tyres: Option<bool>,
 }
@@ -16,7 +18,7 @@ struct Actor {
 impl Actor {
     fn protect(&mut self, g: &impl Game, car: bool) {
         let e = self.id;
-        self.damage
+        self.damage_at_enable
             .get_or_insert_with(|| g.get_entity_can_be_damaged(e));
         g.set_entity_invincible(e, true);
         g.set_entity_can_be_damaged(e, false);
@@ -29,9 +31,18 @@ impl Actor {
     }
 
     fn unprotect(&mut self, g: &impl Game) {
-        if let Some(damage) = self.damage.take() {
-            g.set_entity_invincible(self.id, !damage);
-            g.set_entity_can_be_damaged(self.id, damage);
+        if let Some(damage_at_enable) = self.damage_at_enable.take() {
+            // A cutscene or a stale query can report no damage without God
+            // mode. Inverting that result would turn invincibility back ON.
+            // Undo both writes once, only for the actor we protected.
+            g.set_entity_invincible(self.id, false);
+            g.set_entity_can_be_damaged(self.id, true);
+            tracing::info!(
+                vehicle = self.tyres.is_some(),
+                damage_at_enable,
+                damage_after = g.get_entity_can_be_damaged(self.id),
+                "story: protection off"
+            );
         }
         if let Some(burst) = self.tyres.take() {
             g.set_vehicle_can_be_visibly_damaged(self.id, true);
@@ -52,6 +63,86 @@ impl Actor {
     }
 }
 
+// The game may draw EquipmentNightVision before reporting its index
+// (or never report one). Remember *issuing* the preset, not just the
+// immediate read-back. A pre-existing scene filter never becomes ours.
+#[derive(Default)]
+enum NightFilter {
+    #[default]
+    Idle,
+    Applied(Option<i32>),
+    Clearing {
+        index: i32,
+        retries: u8,
+    },
+}
+
+impl NightFilter {
+    fn update(&mut self, g: &impl Game, wanted: bool, refresh: bool) {
+        use NightFilter::*;
+        if matches!(self, Idle) && !wanted || wanted && !refresh {
+            return;
+        }
+
+        let current = g.get_timecycle_modifier_index();
+        match *self {
+            Applied(Some(known)) if current >= 0 && current != known => {
+                // A different filter has taken over. Leave the scene alone.
+                tracing::info!(known, current, "story: night vision replaced by scene");
+                *self = Idle;
+            }
+            Applied(ref mut id) if wanted => {
+                if id.is_none() && current >= 0 {
+                    *id = Some(current);
+                }
+            }
+            Applied(id) => {
+                // Even when both lookups return -1, pair our own Set
+                // with one Clear. Never keep reapplying a pending preset.
+                g.clear_timecycle_modifier();
+                let after = g.get_timecycle_modifier_index();
+                let expected = id.or_else(|| (current >= 0).then_some(current));
+                tracing::info!(?id, current, after, "story: night vision off");
+                *self = match expected {
+                    Some(index) if after == index => Clearing { index, retries: 2 },
+                    _ => Idle,
+                };
+            }
+            Clearing { index, .. } if wanted && current == index => {
+                *self = Applied(Some(index));
+            }
+            Clearing { index, retries } if !wanted && current == index => {
+                g.clear_timecycle_modifier();
+                let after = g.get_timecycle_modifier_index();
+                tracing::info!(index, after, retries, "story: night vision clear retry");
+                *self = if after == index && retries > 1 {
+                    Clearing {
+                        index,
+                        retries: retries - 1,
+                    }
+                } else {
+                    if after == index {
+                        tracing::warn!(
+                            index,
+                            "story: filter still reported; use Clear screen filter if needed"
+                        );
+                    }
+                    Idle
+                };
+            }
+            Idle | Clearing { .. } => {
+                *self = Idle;
+                if wanted && current < 0 {
+                    g.set_transition_timecycle_modifier(joaat("EquipmentNightVision") as i32, 0.0);
+                    let reported = g.get_timecycle_modifier_index();
+                    *self = Applied((reported >= 0).then_some(reported));
+                    tracing::info!(reported, "story: night vision applied");
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     player: Actor,
@@ -62,12 +153,12 @@ pub(super) struct Effects {
     regen_tick: Option<Instant>,
     regen_rest: f32,
     jumping: bool,
-    night_filter: Option<i32>,
+    night_filter: NightFilter,
 }
 
 impl Effects {
     pub fn engaged(&self) -> bool {
-        self.last.active() > 0
+        self.last.active() > 0 || !matches!(self.night_filter, NightFilter::Idle)
     }
 
     fn release_player(&mut self, g: &impl Game, next: Options) {
@@ -273,27 +364,8 @@ impl Effects {
             } else if self.last.on(Weather) {
                 g.clear_weather_type_persist();
             }
-            if o.on(Night) {
-                let index = g.get_timecycle_modifier_index();
-                if self.night_filter != Some(index) {
-                    self.night_filter = None;
-                    if index < 0 {
-                        g.set_transition_timecycle_modifier(
-                            joaat("EquipmentNightVision") as i32,
-                            0.0,
-                        );
-                        let ours = g.get_timecycle_modifier_index();
-                        if ours >= 0 {
-                            self.night_filter = Some(ours);
-                        }
-                    }
-                }
-            } else if let Some(index) = self.night_filter.take()
-                && g.get_timecycle_modifier_index() == index
-            {
-                g.clear_timecycle_modifier();
-            }
         }
+        self.night_filter.update(g, o.on(Night), refresh);
         if o.at(Gravity) != self.last.at(Gravity) {
             g.set_gravity_level(o.at(Gravity) as i32);
         }
@@ -329,15 +401,29 @@ impl Effects {
     }
 
     pub fn filter_busy(&self) -> bool {
-        self.last.on(Night) && self.night_filter.is_none()
+        self.last.on(Night) && matches!(self.night_filter, NightFilter::Idle)
+    }
+
+    // A separate, explicitly confirmed action for a stale screen preset.
+    // Never called on an ordinary reset, death, pause or character switch.
+    pub fn clear_screen_filter(&mut self, g: &impl Game) {
+        let before = g.get_timecycle_modifier_index();
+        g.clear_timecycle_modifier();
+        let after = g.get_timecycle_modifier_index();
+        self.night_filter = NightFilter::Idle;
+        tracing::info!(before, after, "story: manual filter clear");
     }
 
     pub fn release(&mut self, g: &impl Game) {
-        if self.last.active() > 0 {
+        if self.engaged() {
             self.switch(g, Entity::default(), Entity::default(), Options::default());
             self.world(g, Options::default(), true);
         }
-        *self = Self::default();
+        // Keep only a bounded same-index retry if a clear was deferred.
+        *self = Self {
+            night_filter: std::mem::take(&mut self.night_filter),
+            ..Self::default()
+        };
     }
 }
 

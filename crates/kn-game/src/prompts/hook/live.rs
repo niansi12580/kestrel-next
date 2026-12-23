@@ -802,6 +802,47 @@ mod tests {
         assert_eq!(available_slot(READ, &[1, 2, 3, 4, 0, 6]), Style::KeyCaps as usize);
     }
 
+    // Deliberately isolated: the live keyboard layout and the initial
+    // control map are installed once per process, just as at startup.
+    #[test]
+    #[ignore = "run alone with the driver's selected horn key"]
+    fn parked_driver_cap_is_distinct_from_the_on_foot_sprint_cap() {
+        use crate::prompts::{BLACK, PadControl, label, use_bound_keys};
+        let key = std::env::var("TEST_DRIVER_HORN").unwrap_or_else(|_| "G".into());
+        let label_for = |text: &str| {
+            let fonts = Fonts::open();
+            let chars = text.chars().map(|c| (c, fonts.glyph(c).unwrap())).collect();
+            let ink = label(&[text], &chars).unwrap();
+            kn_formats::gfx::shape(1601, BLACK, &ink).unwrap()
+        };
+        let mut bindings: Vec<_> = PadControl::ALL.iter()
+            .map(|&c| (c, vec![kn_core::pad::fallback_key(c)])).collect();
+        bindings.iter_mut().find(|(c,_)| *c == PadControl::LeftStick).unwrap().1 = vec![0x10];
+        assert!(use_bound_keys(bindings));
+        let vk = match key.as_str() {
+            "M4" => 5,
+            "L3" => 0,
+            _ => key.as_bytes()[0],
+        };
+        crate::prompts::use_driver_horn_keys(&[0, vk]);
+        let original = icon_movie(&known_icons());
+        let fonts = Fonts::open();
+        let keys = key_caps(&original, &|c| fonts.glyph(c)).unwrap();
+        let diff = shape_variants(&original, Some(&keys), None).unwrap();
+        let ink = |text: &str| {
+            let expected = kn_formats::gfx::Movie::parse(&keys).unwrap()
+                .replace_shapes(&[label_for(text)]).unwrap();
+            shape_tags(&expected).unwrap().remove(&1601).unwrap()
+        };
+        let click = &diff[&1601];
+        assert!(click[Style::KeyCaps as usize].as_ref()==Some(&ink("Shift")));
+        assert!(click[DRIVER].as_ref()==Some(&ink(&key)), "parked driver still inherits Shift, expected horn {key}");
+        assert!(diff[&1600][DRIVER].is_none());
+        assert!(diff[&1901][DRIVER].is_none());
+        assert!(diff[&3601][DRIVER].is_none());
+        println!("PASS: LS click on foot=Shift, parked driver={key}, only the driver label changed");
+    }
+
     #[test]
     fn excavator_changes_only_vertical_left_stick_and_travel_legends() {
         use crate::prompts::{BLACK, label};

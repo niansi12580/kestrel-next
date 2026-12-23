@@ -11,6 +11,7 @@ mod effects;
 mod engine;
 mod inventory;
 mod native;
+mod training;
 #[cfg(windows)]
 mod sdk;
 #[cfg(test)]
