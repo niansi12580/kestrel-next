@@ -941,7 +941,7 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<(ID3D12Resource, u64, crate::texture::album::Caption)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1032,14 +1032,15 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    let success = detiled.is_ok();
+    if !settle(Bytes::Read(detiled.ok().map(|caption| (buffer, offset, caption)), counted)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
-    if !detiled {
+    if !success {
         add(NOT_DETILED, 1);
         return;
     }
@@ -2982,6 +2983,7 @@ pub fn video_skipped(why: VideoSkip) {
 /// An upload into a title texture object's host copy, which the lists'
 /// state tracking moves ([`take_objects`]).
 pub(crate) struct ObjectUpload {
+    pub(crate) caption: crate::texture::album::Caption,
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
@@ -3566,13 +3568,13 @@ fn feed_made(
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            let Ok(caption) = crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) else {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
                 }
                 continue;
-            }
+            };
             let copies = f
                 .parts
                 .iter()
@@ -3587,7 +3589,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, caption }));
             fed.push((resource, host));
         }
     });
@@ -3822,10 +3824,13 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    if !OBJECTS_HAS_WORK.load(Acquire) {
-        return Vec::new();
-    }
-    with_queue(|q| std::mem::take(&mut q.objects))
+    let mut uploads = if OBJECTS_HAS_WORK.load(Acquire) {
+        with_queue(|q| std::mem::take(&mut q.objects))
+    } else {
+        Vec::new()
+    };
+    crate::texture::album::objects(&mut uploads);
+    uploads
 }
 
 /// An upload a drain records.
@@ -3954,7 +3959,10 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some((buffer, offset, caption)), _) => {
+                crate::texture::album::placed(&late.hosted, caption);
+                Some((buffer, offset, late.shape.clone()))
+            }
             _ => None,
         };
         if let Some((_, _, shape)) = &from

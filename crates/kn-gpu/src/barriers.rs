@@ -1317,6 +1317,66 @@ pub(crate) fn clamp_after(list: &HostList, scratch: &ID3D12Resource) {
     unsafe { list.list7.Barrier(std::slice::from_ref(&group)) };
 }
 
+/// A mesh call being recorded. An indirect limit is not the count the
+/// GPU will actually read. This wait separates calls, not records within one.
+#[derive(Clone, Copy)]
+pub(crate) enum MeshCall {
+    Direct(u32),
+    Indirect(u32),
+}
+
+// Vertex shading includes mesh and amplification in D3D12. Restrict
+// this enhanced UAV barrier to vertex and pixel shading on this queue.
+// No layout changes, CPU waits or ordering of indirect argument reads.
+const CABLE_SHADING: u32 = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32
+    | windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+const CABLE_WAIT: Global = Global {
+    sync: [CABLE_SHADING; 2],
+    access: [ACCESS_UNORDERED_ACCESS; 2],
+};
+
+impl MeshCall {
+    fn needs_wait(self, order_cable: bool) -> bool {
+        order_cable && !matches!(self, Self::Direct(0) | Self::Indirect(0))
+    }
+}
+
+/// At the last common preparation point, before the draw's own DRED
+/// marker. Record directly: this wait must not be merged with or removed
+/// by the title barrier optimizer.
+#[inline]
+pub(crate) fn before_mesh(list: &HostList, call: MeshCall, order_cable: bool) {
+    if call.needs_wait(order_cable) {
+        record_cable_wait(list, call);
+    }
+}
+
+fn record_cable_wait(list: &HostList, call: MeshCall) {
+    static DIRECT: std::sync::Once = std::sync::Once::new();
+    static INDIRECT: std::sync::Once = std::sync::Once::new();
+    let (kind, count, first) = match call {
+        MeshCall::Direct(x) => ("DispatchMesh", x, &DIRECT),
+        MeshCall::Indirect(max) => ("ExecuteIndirect", max, &INDIRECT),
+    };
+    let text = || format!("RDNA3 cable barrier before {kind} ({count})");
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(text);
+        other_barrier(list);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_program(text);
+    record(&list.list7, &[CABLE_WAIT], &[]);
+    first.call_once(|| {
+        tracing::info!(
+            kind,
+            groups_or_max_calls = count,
+            frame = crate::frame::current(),
+            "RDNA3 cable barrier recorded: mesh + pixel UAV, draw retained (KN_RDNA3_CABLE_BARRIER)"
+        );
+    });
+}
+
 /// One `Barrier` call of a global compute UAV sync (`SYNC_COMPUTE_SHADING`
 /// -> `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` ->
 /// `ACCESS_UNORDERED_ACCESS`) into `list`.
@@ -1971,6 +2031,26 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cable_barrier_excludes_unrelated_scopes_and_accesses() {
+        assert_eq!(CABLE_WAIT.sync, [0x18; 2]);
+        assert_eq!(CABLE_WAIT.access, [0x10; 2]);
+        assert!(!CABLE_WAIT.orders_indirect());
+        assert_eq!(CABLE_SHADING & (SYNC_ALL | SYNC_COPY | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING), 0);
+    }
+
+    #[test]
+    fn cable_barrier_only_before_nonempty_matching_calls() {
+        for call in [MeshCall::Direct(1), MeshCall::Indirect(1), MeshCall::Direct(65_535), MeshCall::Indirect(512)] {
+            assert!(call.needs_wait(true));
+            assert!(!call.needs_wait(false));
+        }
+        for call in [MeshCall::Direct(0), MeshCall::Indirect(0)] {
+            assert!(!call.needs_wait(true));
+            assert!(!call.needs_wait(false));
+        }
+    }
 
     #[test]
     fn copy_source_holds_only_compatible_layouts() {

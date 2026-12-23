@@ -238,6 +238,12 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
+        self.host_description(self.rasterizer, false)
+    }
+
+    // The title key above must keep the requested state, even if the
+    // driver blob below is shared with an ordinary rasterization variant.
+    fn host_description(&self, rasterizer: D3D12_RASTERIZER_DESC, quad: bool) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -254,11 +260,12 @@ impl GraphicsState {
         } else {
             ""
         };
+        let variant = if quad { " quad mask" } else { "" };
         format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}{variant}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            rasterizer,
             self.depth,
             self.strip_cut.0,
             self.topology.0,
@@ -517,6 +524,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Runtime ordering only; not part of the serialized PSO or its cache identity.
+    pub(crate) order_cable: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -834,6 +843,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                order_cable: false,
                 pso,
                 root,
                 stages: bound,
@@ -869,14 +879,17 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            let pixel = find("pixel").map(|ps| ps.hash.as_str());
+            let rasterizer = cable_rasterizer(g.rasterizer, &ms.hash, pixel, cable_compat_enabled());
+            let state = g.host_description(rasterizer, quad);
+            let options = MeshOptions { rasterizer, sample_mask, depth_bounds };
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, options, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -886,11 +899,23 @@ impl HostPipeline {
                     return None;
                 }
             };
+            if rasterizer.ConservativeRaster != g.rasterizer.ConservativeRaster {
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| {
+                    tracing::info!(
+                        mesh = CABLE_MESH,
+                        pixel = CABLE_PIXEL,
+                        blob = %name,
+                        "RDNA3 cable PSO ready: conservative raster off, draw retained (KN_RDNA3_CABLE_FIX)"
+                    );
+                });
+            }
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                order_cable: order_cable(&ms.hash, pixel),
                 pso,
                 root,
                 stages: bound,
@@ -906,6 +931,7 @@ impl HostPipeline {
             });
         }
 
+        let state = g.host_description(g.rasterizer, quad);
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
@@ -1010,6 +1036,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            order_cable: false,
             pso,
             root,
             stages: bound,
@@ -1211,6 +1238,68 @@ fn graphics_depth_bounds_pipeline(
     }
 }
 
+// RX 7000 timeout candidate: the cable LOD pass. Keep the mesh, shader
+// translations and draw count intact. Only change a requested conservative
+// pass of this exact pair; other passes (even other cables) keep their state.
+const CABLE_MESH: &str = "38ad582f523fd7cf";
+const CABLE_PIXEL: &str = "d42a2d8a9d2c954a";
+
+fn cable_policy(generation: Option<crate::amdgen::AmdGen>, wine: bool, vr: bool, setting: Option<&str>) -> bool {
+    generation == Some(crate::amdgen::AmdGen::Rdna3)
+        && !wine
+        && !vr
+        && setting.is_none_or(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "auto" | "1" | "on" | "true" | "yes"
+            )
+        })
+}
+
+fn cable_switch(name: &str) -> bool {
+    cable_policy(
+        crate::host::host_amd_gen(),
+        crate::host::on_wine(),
+        crate::vr::enabled(),
+        kn_core::env_var(name).ok().as_deref(),
+    )
+}
+
+fn cable_compat_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| cable_switch("KN_RDNA3_CABLE_FIX"))
+}
+
+fn cable_pair(mesh: &str, pixel: Option<&str>) -> bool {
+    mesh == CABLE_MESH && pixel == Some(CABLE_PIXEL)
+}
+
+// Evaluate once per PSO, not per draw. Both the ordinary and quad mask
+// variants use the original shader IDs. This is independent of whether
+// that particular pass requested conservative rasterization.
+fn order_cable(mesh: &str, pixel: Option<&str>) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    cable_pair(mesh, pixel) && *ENABLED.get_or_init(|| cable_switch("KN_RDNA3_CABLE_BARRIER"))
+}
+
+fn cable_rasterizer(
+    mut rasterizer: D3D12_RASTERIZER_DESC,
+    mesh: &str,
+    pixel: Option<&str>,
+    enabled: bool,
+) -> D3D12_RASTERIZER_DESC {
+    if enabled && rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON && cable_pair(mesh, pixel) {
+        rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    }
+    rasterizer
+}
+
+struct MeshOptions {
+    rasterizer: D3D12_RASTERIZER_DESC,
+    sample_mask: u32,
+    depth_bounds: bool,
+}
+
 /// A mesh pipeline from the title's graphics state: the pipeline-state
 /// stream form (no input layout).
 ///
@@ -1224,11 +1313,11 @@ fn mesh_pipeline(
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
-    sample_mask: u32,
-    depth_bounds: bool,
+    options: MeshOptions,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    let MeshOptions { rasterizer, sample_mask, depth_bounds } = options;
     #[repr(C)]
     struct Stream<D> {
         root: Sub<*mut std::ffi::c_void>,
@@ -1250,7 +1339,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1269,7 +1358,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1514,6 +1603,81 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn cable_policy_is_native_rdna3_desktop_only() {
+        use crate::amdgen::{AmdGen, generation};
+        let navi31 = generation(0x744c);
+        for value in [None, Some("auto"), Some("ON"), Some("1")] {
+            assert!(cable_policy(navi31, false, false, value));
+            assert!(!cable_policy(navi31, true, false, value));
+            assert!(!cable_policy(navi31, false, true, value));
+            for other in [None, Some(AmdGen::Rdna1), Some(AmdGen::Rdna2), Some(AmdGen::Rdna4)] {
+                assert!(!cable_policy(other, false, false, value));
+            }
+        }
+        for off in ["0", "OFF", " no ", "false", "unknown"] {
+            assert!(!cable_policy(navi31, false, false, Some(off)));
+        }
+    }
+
+    #[test]
+    fn cable_barrier_matches_both_original_shader_ids() {
+        let ms = "38ad582f523fd7cf";
+        let ps = "d42a2d8a9d2c954a";
+        assert!(cable_pair(ms, Some(ps)));
+        assert!(!cable_pair(ms, None));
+        assert!(!cable_pair(ms, Some("d42a2d8a9d2c954b")));
+        assert!(!cable_pair("38ad582f523fd7ce", Some(ps)));
+        assert!(!cable_pair(ps, Some(ms)));
+        assert!(!cable_pair("", None));
+    }
+
+    #[test]
+    fn cable_fix_changes_only_the_exact_conservative_pair() {
+        let off = GraphicsState::default().rasterizer;
+        let on = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..off
+        };
+        let ps = Some(CABLE_PIXEL);
+        assert_eq!(cable_rasterizer(on, CABLE_MESH, ps, true), off);
+        assert_eq!(cable_rasterizer(off, CABLE_MESH, ps, true), off);
+        assert_eq!(cable_rasterizer(on, CABLE_MESH, ps, false), on);
+        assert_eq!(cable_rasterizer(on, CABLE_MESH, None, true), on);
+        assert_eq!(cable_rasterizer(on, CABLE_MESH, Some("d42a2d8a9d2c954b"), true), on);
+        assert_eq!(cable_rasterizer(on, "38ad582f523fd7ce", ps, true), on);
+    }
+
+    #[test]
+    fn cable_blob_names_follow_actual_state_not_the_title_key() {
+        for depth_bounds in [false, true] {
+            let mut g = GraphicsState {
+                depth_bounds,
+                ..Default::default()
+            };
+            g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+            let ordinary = g.describe();
+            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            let requested = g.describe();
+            let key =
+                || super::super::make::key_of([("mesh", CABLE_MESH), ("pixel", CABLE_PIXEL)].into_iter(), Some(&g));
+            let title = key();
+            let raster = cable_rasterizer(g.rasterizer, CABLE_MESH, Some(CABLE_PIXEL), true);
+            let blob = |s: &str| super::super::blobs::name("mesh triangles", b"root", &[b"ms", b"ps"], s);
+            for quad in [false, true] {
+                let suffix = if quad { " quad mask" } else { "" };
+                let prior = g.host_description(g.rasterizer, quad);
+                let fixed = g.host_description(raster, quad);
+                assert_eq!(prior, format!("{requested}{suffix}"));
+                assert_eq!(fixed, format!("{ordinary}{suffix}"));
+                assert_ne!(blob(&fixed), blob(&prior));
+            }
+            assert_eq!(key(), title);
+            assert_eq!(g.describe(), requested);
+            assert_ne!(blob(&g.host_description(raster, true)), blob(&ordinary));
+        }
+    }
 
     #[test]
     fn borrowed_code_names_blobs_as_copied_code_did() {

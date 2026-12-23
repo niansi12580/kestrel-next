@@ -13,6 +13,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod album;
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
@@ -402,9 +404,11 @@ pub(crate) struct Part {
 
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
-/// reach) into upload memory at `data`. False if one could not be detiled
-/// (said once).
-pub(crate) fn detile_into(layout: &kn_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+/// reach) into upload memory at `data`. A matched album card travels with
+/// the upload; a failed detile returns an error (reported once).
+pub(crate) fn detile_into(
+    layout: &kn_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part],
+) -> Result<album::Caption, ()> {
     let _zone = kn_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;
@@ -414,10 +418,13 @@ pub(crate) fn detile_into(layout: &kn_formats::texture::Layout, tiled: &[u8], da
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
-            return false;
+            return Err(());
+        }
+        if parts.len() == 1 && layout.desc.width == 512 && layout.desc.height == 512 {
+            return Ok(album::caption(layout, tiled, p, linear));
         }
     }
-    true
+    Ok(None)
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be

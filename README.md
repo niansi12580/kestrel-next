@@ -66,7 +66,9 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 **One launcher, one save.** For offline play, use **F10 → Cheats** in the regular desktop launcher. All effects start off. The first effect each session waits for a verified copy of the current on-disk saves in `save-backups/`. Browsing makes no backup. Confirmed training edits get a separate backup. [Tools, upgrades and restore instructions](STORY.md)
 
-**New in 0.30.0:** Adjust your current character’s training levels in **F10 → Cheats → Player → Training & limits**. Tap **F5** for independent trigger pressure, or press **G** to honk while driving. [Night vision and video playback options](STORY.md#night-vision-and-screen-color)
+**0.30.1:** On RX 7000 desktop systems running native Windows, this update addresses a driver timeout reported during the AudaCity escape after landing. It keeps the cables visible and does not turn off ray tracing or frame generation. In the phone gallery, 24 vehicle posters now show Chinese captions when you choose Simplified or Traditional Chinese. Other languages keep the original artwork.
+
+**Controls:** Adjust your current character’s training levels in **F10 → Cheats → Player → Training & limits**. Tap **F5** for independent trigger pressure, or press **G** to honk while driving. [Night vision and video playback options](STORY.md#night-vision-and-screen-color)
 
 ---
 
