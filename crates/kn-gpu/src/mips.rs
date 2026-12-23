@@ -521,7 +521,12 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        caption: crate::texture::album::Caption,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -558,10 +563,13 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-    with_ops(std::mem::take)
+    let mut ops = if HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        with_ops(std::mem::take)
+    } else {
+        Vec::new()
+    };
+    crate::texture::album::views(&mut ops);
+    ops
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1358,6 +1366,7 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
+    let mut caption = None;
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
@@ -1377,9 +1386,12 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let Ok(photo) = crate::texture::detile_into(r, bytes, data, &detile_parts) else {
             add(NOT_DETILED, 1);
             continue;
+        };
+        if parts.len() == 1 && hosted.desc().MipLevels == 1 && hosted.desc().DepthOrArraySize == 1 {
+            caption = photo;
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
             d.done.push((level, slice));
@@ -1405,7 +1417,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, caption });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d

@@ -1,4 +1,4 @@
-# Kestrel-Next 0.30.0 — third-party notices
+# Kestrel-Next 0.30.1 — third-party notices
 
 ## Offline F10 story tools
 
@@ -88,7 +88,20 @@ keyboard prompts in its own input and UI modules.
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.30.0).
+## Cable rendering and vehicle gallery
+
+- The native Windows RDNA 3 cable workaround draws on the public
+  [mesh ordering experiment by BoogieWoogie23](https://github.com/Mrsalai/kalinka/pull/3348),
+  [Jaxe's mesh/pixel pair investigation](https://github.com/JaxeMaster/Jaxe/pull/351)
+  and [the conservative rasterization discussion](https://github.com/tando101hx/Theseus-Studio/pull/1).
+  Kestrel limits both changes to the matching cable shader pair.
+- The phone gallery captions are text panels, not the underlying game
+  artwork. Vehicle names were cross-checked with the
+  [Kerosene Simplified Chinese locale](https://github.com/ACDevkit/Kerosene/blob/aabebecc18709a9af2806f5972e1ed8faa83bd23/data/locales/zh-CN.ini).
+  Captions use rasterized [Noto Sans CJK](https://github.com/notofonts/noto-cjk)
+  lettering. No font file or game texture is included.
+
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.30.1).
 
 ## Background mip preparation
 
