@@ -1,7 +1,7 @@
 //! Shared state at the menu/script boundary. The UI edits options or posts
 //! one bounded, typed action. No call into the game while this mutex is held.
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use super::aim::Feed;
 use super::backup::{self, Failure};
 use super::catalog::{Options, Tool, Tool::*, tr};
 use super::native::Entity;
+use super::training::Readout;
 use kn_gpu::overlay::Tone;
 
 const FRESH: Duration = Duration::from_millis(900);
@@ -54,6 +55,10 @@ pub(super) struct Scene {
     pub marked: u8,
     pub undo: bool,
     pub night_busy: bool,
+    pub training: Option<Readout>,
+    pub training_fault: bool,
+    pub training_epoch: u64,
+    pub discovery: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,11 +75,43 @@ pub(super) enum Reply {
     Stale,
     SaveFirst,
     BackupFailed,
+    NoTraining,
+    PickLevels,
+    Unchanged,
+    RankConflict,
+    Trained,
+    PartialStat,
+    Locked,
+    Unlocked,
+    RolledBack,
+    CheckBackup,
 }
 
 impl Reply {
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
+            Self::NoTraining => tr("Waiting for training data", "等待训练数据", "等候訓練資料"),
+            Self::PickLevels => tr("Select a level first", "请先选择等级", "請先選擇等級"),
+            Self::Unchanged => tr("Already at target", "已是目标值", "已是目標值"),
+            Self::RankConflict => tr(
+                "Rank changed; retry later",
+                "属性有加成或变化，请稍后再试",
+                "屬性有加成或變化，請稍後再試",
+            ),
+            Self::Trained => tr("Applied and verified", "已应用并回读", "已套用並核對"),
+            Self::PartialStat => tr(
+                "Level OK; stat unavailable",
+                "等级已改，部分统计未同步",
+                "等級已改，部分統計未同步",
+            ),
+            Self::Locked => tr("Level floor on", "已锁定最低等级", "已鎖定最低等級"),
+            Self::Unlocked => tr("Level floor off", "已解除锁定", "已解除鎖定"),
+            Self::RolledBack => tr("Rejected; restored", "未通过，已回退", "未通過，已還原"),
+            Self::CheckBackup => tr(
+                "Verify backup before saving",
+                "校验异常，请勿存档并检查备份",
+                "核對異常，請勿存檔並檢查備份",
+            ),
             Self::Done => tr("Done", "已执行", "已執行"),
             Self::Requested => tr(
                 "Requested; check wallet",
@@ -123,7 +160,15 @@ impl Reply {
     }
 
     fn ok(self) -> bool {
-        matches!(self, Self::Done | Self::Requested)
+        matches!(
+            self,
+            Self::Done
+                | Self::Requested
+                | Self::Trained
+                | Self::Unchanged
+                | Self::Locked
+                | Self::Unlocked
+        )
     }
 }
 
@@ -136,8 +181,22 @@ pub(super) struct Job {
 }
 
 impl Job {
+    pub fn training(self) -> Option<Readout> {
+        self.scene.training
+    }
+    pub fn epoch(self) -> u64 {
+        self.scene.training_epoch
+    }
+
     pub fn valid(self, now: Instant, player: Entity, car: Entity) -> bool {
-        now.saturating_duration_since(self.posted) <= FRESH
+        // Training has a separate verified save copy and checks the full
+        // skill snapshot again. Other one-shot tools keep the normal TTL.
+        let timeout = if self.tool.edits_training() {
+            Duration::from_secs(8)
+        } else {
+            FRESH
+        };
+        now.saturating_duration_since(self.posted) <= timeout
             && player == self.scene.player
             && car == self.scene.car
     }
@@ -170,6 +229,8 @@ pub(super) struct Bridge {
     root: PathBuf,
     shared: Mutex<Shared>,
     pub feed: Feed,
+    training_epoch: AtomicU64,
+    story_visible: AtomicBool,
 }
 
 #[cfg(test)]
@@ -189,11 +250,21 @@ impl Bridge {
             root,
             shared: Mutex::new(Shared::default()),
             feed: Feed::default(),
+            training_epoch: AtomicU64::new(0),
+            story_visible: AtomicBool::new(false),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn story_visible(&self) -> bool {
+        self.story_visible.load(Ordering::Acquire)
+    }
+
+    pub fn training_epoch(&self) -> u64 {
+        self.training_epoch.load(Ordering::Acquire)
     }
 
     pub fn setup(&self, mode: Mode, support: Support) {
@@ -202,6 +273,8 @@ impl Bridge {
         s.scene.mode = mode;
         if matches!(mode, Mode::Unavailable | Mode::OfflineOnly) {
             s.options.reset(false);
+            s.scene.training = None;
+            self.training_epoch.fetch_add(1, Ordering::AcqRel);
             s.pending = None;
             s.saving = None;
             s.busy = None;
@@ -231,6 +304,9 @@ impl Bridge {
             || s.scene.player != request.scene.player
             || s.scene.car != request.scene.car
             || !s.support.has(t)
+            || t.edits_training()
+                && (s.scene.training != request.training()
+                    || request.epoch() != self.training_epoch())
             || now.saturating_duration_since(request.posted) > Duration::from_secs(8)
         {
             s.saving = None;
@@ -271,11 +347,28 @@ impl Bridge {
 
     pub fn finish(&self, scene: Scene, response: Option<Reply>, now: Instant) {
         let mut s = self.lock();
+        if s.scene
+            .training
+            .is_some_and(|old| scene.training.is_none_or(|v| !v.same_actor(old)))
+        {
+            s.options.clear_levels();
+        }
         s.scene = scene;
         s.heartbeat = Some(now);
         self.poll_backup(&mut s, now);
         if let Some(tool) = s.busy.take() {
             let answer = response.unwrap_or(Reply::Stale);
+            if tool == ClearFilter && answer == Reply::Done {
+                s.options.set(Night, 0);
+            }
+            if tool.edits_training()
+                && matches!(
+                    answer,
+                    Reply::Trained | Reply::PartialStat | Reply::Unchanged
+                )
+            {
+                s.options.clear_levels();
+            }
             s.notice = Some((tool, answer, now));
             drop(s);
             tracing::info!(?tool, ?answer, "story: action");
@@ -285,7 +378,7 @@ impl Bridge {
 
 pub(crate) struct Deck {
     link: Option<Arc<Bridge>>,
-    armed: Option<(Tool, Instant)>,
+    armed: Option<(Tool, Instant, Option<Readout>)>,
     refresh: Option<Instant>,
 }
 
@@ -307,6 +400,7 @@ impl Deck {
             mode: Mode::Ready,
             player: Entity(1, 0),
             health: 180,
+            training: Some(Readout::sample(Entity(1, 0))),
             hour: 12,
             ..Scene::default()
         };
@@ -324,9 +418,31 @@ impl Deck {
 
     #[cfg(test)]
     pub(super) fn fixture(link: Arc<Bridge>) -> Self {
+        link.story_visible.store(true, Ordering::Release);
         Self {
             link: Some(link),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn show_story(&self, visible: bool) {
+        if let Some(link) = &self.link
+            && link.story_visible.swap(visible, Ordering::AcqRel)
+            && !visible
+        {
+            // Cancel unclaimed training jobs immediately, even if the
+            // page reopens before the next game tick. Keep active locks.
+            let mut s = link.lock();
+            if s.saving
+                .as_ref()
+                .is_some_and(|(j, _)| j.tool.edits_training())
+            {
+                s.saving = None;
+            }
+            if s.pending.is_some_and(|j| j.tool.edits_training()) {
+                s.pending = None;
+            }
+            s.options.clear_levels();
         }
     }
 
@@ -375,6 +491,10 @@ impl Deck {
         let Some(link) = &self.link else { return };
         let mut s = link.lock();
         if s.saving.is_some()
+            || t.training()
+                && (s.scene.training.is_none_or(|v| v.special(t))
+                    || s.busy.is_some()
+                    || s.pending.is_some())
             || !s.support.has(t)
             || t == AimPreset && !s.support.has(Strength)
             || !s.ready(Instant::now()) && (!t.selection() || t == AimPreset) && value != 0
@@ -383,6 +503,9 @@ impl Deck {
         }
         let mut next = s.options;
         if next.set(t, value) {
+            if t == Group {
+                next.clear_levels();
+            }
             s.notice = None;
             if !s.protected && next.active() != 0 {
                 let job = Job {
@@ -414,6 +537,14 @@ impl Deck {
             return;
         }
         let mut s = link.lock();
+        if t == TrainingPage {
+            if s.saving.is_none() {
+                s.options.set(Group, super::catalog::TRAINING_TAB);
+                s.options.clear_levels();
+                s.notice = None;
+            }
+            return;
+        }
         if matches!(t, Reset | AimReset) {
             s.options.reset(t == AimReset);
             // Drop the receiver, not the worker: no late application or
@@ -422,7 +553,12 @@ impl Deck {
                 s.saving = None;
             }
             if t == Reset {
+                self.armed = None;
+                link.training_epoch.fetch_add(1, Ordering::AcqRel);
                 s.pending = None;
+                if let Some(v) = &mut s.scene.training {
+                    v.locked = false;
+                }
             }
             s.notice = None;
             link.feed.configure(s.options);
@@ -438,11 +574,40 @@ impl Deck {
         {
             return;
         }
+        let mut ticket = None;
+        if t.edits_training() {
+            let Some(view) = s.scene.training else {
+                s.notice = Some((
+                    t,
+                    if s.scene.training_fault {
+                        Reply::CheckBackup
+                    } else {
+                        Reply::NoTraining
+                    },
+                    now,
+                ));
+                return;
+            };
+            if t == TrainHold && view.locked {
+                link.training_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Some(v) = &mut s.scene.training {
+                    v.locked = false;
+                }
+                s.notice = Some((t, Reply::Unlocked, now));
+                return;
+            }
+            if let Some(reason) = view.no_op(t, s.options) {
+                s.notice = Some((t, reason, now));
+                return;
+            }
+            ticket = Some(view);
+        }
         if t.confirm()
-            && !armed
-                .is_some_and(|(a, at)| a == t && now.saturating_duration_since(at) <= CONFIRM_TIME)
+            && !armed.is_some_and(|(a, at, original)| {
+                a == t && original == ticket && now.saturating_duration_since(at) <= CONFIRM_TIME
+            })
         {
-            self.armed = Some((t, now));
+            self.armed = Some((t, now, ticket));
             s.notice = None;
             return;
         }
@@ -454,7 +619,12 @@ impl Deck {
             posted: now,
         };
         // Mark only records a location in memory and never moves the player.
-        if s.protected || t == Mark {
+        // Each explicit training edit/lock is a new checkpoint, even if
+        // another cheat already made the session's first backup.
+        if t == Mark
+            || s.protected
+                && (!t.edits_training() || cfg!(test) && link.root.as_os_str().is_empty())
+        {
             s.pending = Some(job);
         } else {
             link.defer(&mut s, job);
@@ -476,8 +646,11 @@ impl Deck {
             saving: s.saving.as_ref().map(|(job, _)| job.tool),
             confirming: self
                 .armed
-                .filter(|(_, at)| now.saturating_duration_since(*at) <= CONFIRM_TIME)
-                .map(|(t, _)| t),
+                .filter(|(t, at, ticket)| {
+                    now.saturating_duration_since(*at) <= CONFIRM_TIME
+                        && (!t.edits_training() || *ticket == s.scene.training)
+                })
+                .map(|(t, _, _)| t),
             busy: s.busy.or_else(|| s.pending.map(|j| j.tool)),
             notice: s
                 .notice
@@ -516,7 +689,18 @@ impl View {
     pub(crate) fn row(&self, t: Tool, edit: Option<usize>) -> (String, Tone, &'static str, Tone) {
         let idx = self.options.at(t);
         let mut value = self.options.value(t, edit.unwrap_or(idx));
-        let mut tone = if t.toggle() {
+        if t.training() {
+            if let Some(view) = self.scene.training {
+                if let Some(v) = view.value(t, self.options, edit.unwrap_or(idx)) {
+                    value = v;
+                }
+            } else {
+                value = "—".into();
+            }
+        }
+        let mut tone = if t == TrainHold && self.scene.training.is_some() {
+            Tone::Switch(self.scene.training.is_some_and(|v| v.locked))
+        } else if t.toggle() {
             Tone::Switch(idx != 0)
         } else {
             Tone::Value
@@ -537,7 +721,7 @@ impl View {
         } else if t == Group || !t.selection() && !t.toggle() && !t.action() && idx != 0 {
             tone = Tone::Now;
         }
-        let (badge, badge_tone) = if t == Group {
+        let (badge, badge_tone) = if matches!(t, Group | TrainingPage) {
             (tr("Browse", "切换", "切換"), Tone::BadgeNow)
         } else if t == Reset || t == AimReset {
             (tr("Reset", "本次", "本次"), Tone::BadgeFixed)
@@ -547,6 +731,29 @@ impl View {
             (tr("Backing up", "备份中", "備份中"), Tone::BadgeLater)
         } else if self.busy == Some(t) {
             (tr("Working", "执行中", "執行中"), Tone::BadgeLater)
+        } else if t.training() && self.scene.training_fault {
+            (tr("Check save", "检查备份", "檢查備份"), Tone::BadgeFixed)
+        } else if t.training() && self.scene.training.is_none() {
+            (tr("Waiting", "等待中", "等候中"), Tone::BadgeLater)
+        } else if self.scene.training.is_some_and(|v| v.special(t)) {
+            (tr("Kept", "保留", "保留"), Tone::BadgeFixed)
+        } else if t == TrainUndo && self.scene.training.is_some_and(|v| !v.undo) {
+            (tr("Empty", "无记录", "無記錄"), Tone::BadgeFixed)
+        } else if t == TrainApply
+            && ![TrainPower, TrainCardio, TrainFocus]
+                .iter()
+                .any(|&k| self.options.on(k))
+        {
+            (tr("Pick first", "先选择", "先選擇"), Tone::BadgeFixed)
+        } else if matches!(t, TrainMax | TrainCapacity)
+            && self
+                .scene
+                .training
+                .is_some_and(|v| v.no_op(t, self.options) == Some(Reply::Unchanged))
+        {
+            (tr("At max", "已满", "已滿"), Tone::BadgeNow)
+        } else if t == TrainHold && self.scene.training.is_some_and(|v| v.locked) {
+            (tr("Disable", "可解除", "可解除"), Tone::BadgeNow)
         } else if t.selection() && !t.aim() {
             (tr("Select", "选择", "選擇"), Tone::BadgeNow)
         } else if !self.ready {
@@ -607,7 +814,12 @@ impl View {
             };
             return (note.into(), Tone::Fixed);
         }
-        if !self.support.has(t) || t == AimPreset && !self.support.has(Strength) {
+        let training_page =
+            t.training() || t == Group && self.options.at(Group) == super::catalog::TRAINING_TAB;
+        if !self.support.has(t)
+            || t == AimPreset && !self.support.has(Strength)
+            || training_page && !self.support.has(TrainMax)
+        {
             return (
                 tr(
                     "Feature unavailable in this session",
@@ -618,7 +830,34 @@ impl View {
                 Tone::Fixed,
             );
         }
+        if training_page && self.scene.training_fault {
+            return (Reply::CheckBackup.text().into(), Tone::Fixed);
+        }
         if self.confirming == Some(t) {
+            if t == ClearFilter {
+                return (
+                    tr(
+                        "Confirm in 3s · also clears the current scene filter",
+                        "3 秒内再次确认 · 也会清除当前剧情滤镜",
+                        "3 秒內再次確認 · 也會清除目前劇情濾鏡",
+                    )
+                    .into(),
+                    Tone::Fixed,
+                );
+            }
+            if t.training()
+                && let Some(view) = self.scene.training
+            {
+                let label = tr(
+                    "Confirm in 3s · save affected",
+                    "3 秒内再次确认 · 影响存档",
+                    "3 秒內再次確認 · 影響存檔",
+                );
+                return (
+                    format!("{label}  /  {}", view.preview(t, self.options)),
+                    Tone::Fixed,
+                );
+            }
             let item = if t == Give {
                 self.options.weapon().0
             } else {
@@ -638,6 +877,27 @@ impl View {
                 format!("{}  /  {}", tool.label(), r.text()),
                 if r.ok() { Tone::Now } else { Tone::Fixed },
             );
+        }
+        if training_page {
+            return match self.scene.training {
+                Some(v) => (v.summary(), Tone::Now),
+                None if self.scene.discovery.is_some() => {
+                    let label = tr("Reading training data", "读取训练数据", "讀取訓練資料");
+                    (
+                        format!("{label}  {}%", self.scene.discovery.unwrap_or(0)),
+                        Tone::Later,
+                    )
+                }
+                None => (
+                    tr(
+                        "Waiting for current lead · stay in free play",
+                        "等待主角训练数据，请留在可操作场景",
+                        "等候主角訓練資料，請留在可操作場景",
+                    )
+                    .into(),
+                    Tone::Later,
+                ),
+            };
         }
         let profile = if self.protected {
             tr("Save backed up", "当前存档 · 已备份", "目前存檔 · 已備份")
@@ -668,7 +928,7 @@ impl View {
             let stars = tr("Wanted", "通缉", "通緝");
             format!(
                 "{} {enabled}  /  HP {}  /  {stars} {}  /  {:02}:{:02}",
-                self.options.active(),
+                self.options.active() + usize::from(self.scene.training.is_some_and(|v| v.locked)),
                 self.scene.health,
                 self.scene.stars,
                 self.scene.hour,

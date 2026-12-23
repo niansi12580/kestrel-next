@@ -24,6 +24,10 @@ pub(super) fn without(s: &mut Support, op: Op) -> bool {
         | GetPlayerWantedLevel
         | GetClockHours
         | GetClockMinutes => return false,
+        GetPlayerIndex | ViPlayerCharacter | CharacterId | CharacterRank | SetCharacterRank
+        | GetAttributeRank | SetAttributeBaseRank | StatIdValid | StatIdGetInt | StatIdSetInt => {
+            super::catalog::TRAINING_TOOLS
+        }
         GetEntityCoords => &[Strength, Mark, Return, Undo, Forward, Up, Waypoint],
         SetEntityCoords | RequestCollisionAtCoord => &[Return, Undo, Forward, Up, Waypoint],
         GetOffsetFromEntityInWorldCoords => &[Forward, Spawn],
@@ -84,9 +88,8 @@ pub(super) fn without(s: &mut Support, op: Op) -> bool {
         IsWaypointActive | GetWaypointCoords | HasCollisionLoadedAroundEntity | Ground => {
             &[Waypoint]
         }
-        SetTransitionTimecycleModifier | ClearTimecycleModifier | GetTimecycleModifierIndex => {
-            &[Night]
-        }
+        SetTransitionTimecycleModifier => &[Night],
+        ClearTimecycleModifier | GetTimecycleModifierIndex => &[Night, ClearFilter],
         IsPedOnFoot => &[HighJump, Move, Launch, Strength],
         SetRandomVehicleDensityMultiplierThisFrame
         | SetVehicleDensityMultiplierThisFrame
@@ -101,6 +104,7 @@ pub(super) fn without(s: &mut Support, op: Op) -> bool {
 #[derive(Default)]
 pub(super) struct Engine {
     effects: Effects,
+    training: super::training::Desk,
     places: Places,
     tracker: Tracker,
     scene: Scene,
@@ -110,6 +114,11 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(super) fn training_view_for_test(&self) -> Option<super::training::Readout> {
+        self.scene.training
+    }
+
     pub fn tick(
         &mut self,
         g: &impl Game,
@@ -140,6 +149,7 @@ impl Engine {
             if self.scene.mode != Mode::OfflineOnly {
                 b.setup(Mode::OfflineOnly, support);
                 self.tracker.clear();
+                self.training.clear();
                 self.effects = Effects::default();
                 self.places = Places::default();
                 self.scene = Scene {
@@ -161,6 +171,17 @@ impl Engine {
             self.tracker.clear();
             b.feed.cancel();
             self.effects.release(g);
+            // Suspend the floor on a plain pause/map; a fade, death, switch
+            // or reload drops it. Revalidate everything before resuming.
+            if !live
+                && self.training.locked()
+                && g.is_screen_faded_in()
+                && !g.is_player_switch_in_progress()
+            {
+                self.training.suspend();
+            } else {
+                self.training.clear();
+            }
             self.scene = Scene {
                 mode: Mode::Loading,
                 ..Scene::default()
@@ -174,6 +195,7 @@ impl Engine {
             car = Entity::default();
         }
         if player != self.scene.player {
+            self.training.check_player(player);
             self.tracker.clear();
             b.feed.cancel();
             if self.scene.mode != Mode::Ready {
@@ -230,11 +252,31 @@ impl Engine {
                 None
             };
         }
+        let training_job = job.filter(|r| r.tool.edits_training());
+        let epoch = b.training_epoch();
+        let page = menu
+            && b.story_visible()
+            && o.at(Group) == super::catalog::TRAINING_TAB
+            && support.has(TrainMax);
+        let requested = training_job.filter(|r| support.has(r.tool) && r.valid(now, player, car));
+        let (view, training_reply) = self.training.tick(g, player, page, requested, epoch, now);
+        self.scene.training = view;
+        self.scene.training_epoch = epoch;
+        self.scene.discovery = self.training.discovery();
+        self.scene.training_fault = self.training.faulted();
         // Some SDK calls yield for several game frames. Do no further native
         // work on those handles after the call. Revalidate on the next tick.
         let reply = job.map(|request| {
             if !support.has(request.tool) || !request.valid(now, player, car) {
                 return Reply::Stale;
+            }
+            if request.tool.edits_training() {
+                return training_reply.unwrap_or(Reply::Stale);
+            }
+            if request.tool == ClearFilter {
+                self.effects.clear_screen_filter(g);
+                self.scene.night_busy = false;
+                return Reply::Done;
             }
             self.places.run(g, request, self.scene, o)
         });

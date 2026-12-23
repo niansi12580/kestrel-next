@@ -64,7 +64,9 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
    - Kestrel-Next starts in English. Change **F10 → Picture → Language** to save a different menu and overlay language. For the diagnostic tool, use `doctor-kestrel-next.cmd -Language zh-CN` for Simplified Chinese.
 3. **Tune live in-game:** Press **`F10`** anytime to open the mouse-driven settings menu — adjust frame rate, upscaling, ray tracing, FOV, and graphics presets. If you started with RT off, restart after enabling it. Press **`F9`** for the FPS and VRAM overlay.
 
-**One launcher, one save.** For offline play, use **F10 → Cheats** in the regular desktop launcher. All effects start off. The first effect each session waits for a verified copy of the current on-disk saves in `save-backups/`. No backup is made just for browsing. [Tools, upgrades and restore instructions](STORY.md)
+**One launcher, one save.** For offline play, use **F10 → Cheats** in the regular desktop launcher. All effects start off. The first effect each session waits for a verified copy of the current on-disk saves in `save-backups/`. Browsing makes no backup. Confirmed training edits get a separate backup. [Tools, upgrades and restore instructions](STORY.md)
+
+**New in 0.30.0:** Adjust your current character’s training levels in **F10 → Cheats → Player → Training & limits**. Tap **F5** for independent trigger pressure, or press **G** to honk while driving. [Night vision and video playback options](STORY.md#night-vision-and-screen-color)
 
 ---
 
@@ -118,9 +120,10 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | **Focus** | On foot, press `Shift + Ctrl` even at rest, or `T` with the mouse captured. If you use a custom `bindings.ini`, add `Focus = T` and restart to use the shortcut. |
 | **Right-click aim** | On foot, hold the right mouse button for **0.60×** camera speed. Release for normal look. Tune it under `F10 → Controls → Right-click aim sensitivity` or set `aim_sensitivity` in `controls.ini`. Use `1.00` for the previous speed. Vehicle and zoom settings are separate. |
 | **Fishing** | After casting, steer with `A / D` and **scroll down to reel in**. Scroll faster to reel faster. Stop scrolling to let go, or scroll up to brake immediately. If the prompt still shows `I J K L`, hold `Alt` and scroll down. The original controls still work. |
+| **Trigger pressure** | Tap `F5` while drilling. Hold **RMB + wheel** for the left ring or **LMB + wheel** for the right. Scroll up to increase, down to decrease (5% per notch, or 1% with `Shift`). Release to hold both values. Tap `F5` again to clear both and restore aim and fire before leaving. |
 | **Reading** | **Scroll up or down** through a poster or document. The wheel icon replaces `I / K` while reading. Left-click to zoom, `F` to hide text. If the prompt still shows `I / K`, hold `F5` while scrolling. The original keys still work. |
 | **Combat & Scopes** | `Left Click` fire · `Right Click` aim · **`Scroll Wheel` while aiming zooms sniper scopes** · **`R`** / `Mouse4` reload · `Tab` weapon wheel |
-| **Driving** | `W / S` throttle & brake · `A / D` smooth steering · `Space` handbrake · `H` headlights · `Ctrl` put away phone |
+| **Driving** | `W / S` throttle & brake · `A / D` smooth steering · `Space` handbrake · `G` horn (hold even when stopped) · `H` headlights · `Ctrl` put away phone |
 | **World Map** | **`Left / Middle Drag` pan map** · **`Scroll Wheel` zoom around cursor** · `Left Click` waypoint · `Right Click` back |
 | **Excavator** | `W / S` drive or reverse · `A / D` steer · `Shift / Ctrl` move the arm · `Q` close the claw. Travel and arm stay independent even at rest. Hold `Alt` for the `WASD` hotwire dial. |
 | **Aircraft & Minigames** | `W / S` throttle · `I J K L` (or Numpad / `Alt + Mouse`) pitch, roll & dual-stick minigames |
@@ -151,7 +154,7 @@ Double-click `doctor-kestrel-next.cmd` and follow the report. If the problem per
 <details>
 <summary><b>Which files should I keep when updating?</b></summary>
 
-Close the game. Back up and keep `data/` (saves and settings), `cache/`, `game_dir.txt` and any custom `controls.ini` or `bindings.ini`.
+Close the game. Keep `data/` (saves and settings), `save-backups/`, `cache/`, `game_dir.txt` and any custom `controls.ini` or `bindings.ini`. Back up these files before updating: the ZIP includes a default `controls.ini`.
 
 </details>
 

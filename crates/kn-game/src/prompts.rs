@@ -314,6 +314,17 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+// L3 has two different meanings. The regular key map names sprint;
+// only the driver variant of the stick *click* should name the horn.
+static DRIVER_HORN: OnceLock<&'static str> = OnceLock::new();
+
+pub fn use_driver_horn_keys(keys: &[u8]) {
+    let legend = keys.iter().copied().find_map(key_label).unwrap_or("L3");
+    let _ = DRIVER_HORN.set(legend);
+    #[cfg(windows)]
+    tracing::info!(horn_key = legend, "prompts: driver horn binding");
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
@@ -677,6 +688,7 @@ fn driver_caps(keycaps: &[u8]) -> Option<Vec<u8>> {
         let keys = match number {
             12 => vec!["Shift"],
             13 => vec!["Ctrl"],
+            16 => DRIVER_HORN.get().copied().into_iter().collect(),
             18 => vec!["Shift", "Ctrl"],
             35 => input_labels(&[PadControl::LeftStickDown]).unwrap_or_default(),
             37 => input_labels(&[PadControl::LeftStickUp]).unwrap_or_default(),

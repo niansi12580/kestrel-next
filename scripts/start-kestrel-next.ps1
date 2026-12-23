@@ -80,7 +80,8 @@ param(
     [switch]$KeepIme,
     [switch]$NoStoryTools,
     [switch]$StoryTools,
-    [string]$StorySource = ''
+    [string]$StorySource = '',
+    [switch]$NativeVideo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -389,6 +390,8 @@ if (-not ($NoStoryTools -or $Vr -or $VrMode -or $VrStereo) -and $DetectedTitleId
         Write-Warning "F10 story tools disabled; continuing normal play. $($_.Exception.Message)"
     }
 }
+# Per-launch rollback for the desktop video workaround; no saved setting.
+if ($NativeVideo)                        { $envVars['KN_BINK_SYNC']        = '0' }
 if ($FsrVersion)                         { $envVars['KN_FSR_VERSION']      = $FsrVersion }
 if ($FsrFgVersion)                       { $envVars['KN_FSR_FG_VERSION']   = $FsrFgVersion }
 # Explicit overrides only: keep default launches independent of inherited KN_* settings.

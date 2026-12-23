@@ -48,6 +48,24 @@ catalog! {
         ("Hold right mouse or LT while aiming on foot. Suspended in menus, on the map, in vehicles and when out of focus.", "步行瞄准时按住右键或手柄 LT。地图、轮盘、菜单、切出窗口及驾驶时暂停。", "步行瞄準時按住右鍵或手把 LT。地圖、輪盤、選單、切出視窗及駕駛時暫停。");
     AimReset => ("Reset aim assist", "恢复原版瞄准", "還原原版瞄準"),
         ("Clear extra tracking and reset this category. Stock aim assist and right-click sensitivity stay untouched.", "清除额外跟随并重置本组参数。保留游戏原有辅助和右键灵敏度。", "清除額外跟隨并重設本組參數。保留遊戲原有輔助和右鍵靈敏度。");
+    TrainingPage => ("Training & limits", "训练与上限", "訓練與上限"),
+        ("Open the current character's training page. No changes until you confirm.", "进入当前主角的三项训练。仅查看不会改动进度。", "進入目前主角的三項訓練。僅查看不會改動進度。");
+    TrainMax => ("Max all three", "三项一键满级", "三項一鍵滿級"),
+        ("Raise strength, cardio and focus to level 4. Keep special levels. New levels start at zero progress.", "力量、心肺和专注升至 4 级。保留特殊等级，升级项的级内进度归零。", "力量、心肺和專注升至 4 級。保留特殊等級，升級項的級內進度歸零。");
+    TrainPower => ("Strength · health", "力量 · 生命", "力量 · 生命"),
+        ("Choose a level, then Apply. Each regular step changes max health by 10. Muscle appearance follows strength.", "选择后点「应用所选等级」。每级改变 10 点生命上限，肌肉外观随力量变化。", "選擇後點「套用所選等級」。每級改變 10 點生命上限，肌肉外觀隨力量變化。");
+    TrainCardio => ("Cardio · stamina", "心肺 · 体力", "心肺 · 體力"),
+        ("Choose a level, then Apply. Each regular step changes max stamina by 10. No change to sprint speed.", "选择后点「应用所选等级」。每级改变 10 点体力上限，不改跑步速度。", "選擇後點「套用所選等級」。每級改變 10 點體力上限，不改跑步速度。");
+    TrainFocus => ("Focus · level", "专注 · 等级", "專注 · 等級"),
+        ("Choose a training level, then Apply. Capacity is a separate attribute, not the current charge.", "选择后点「应用所选等级」。专注训练、专注容量和当前能量是不同的数值。", "選擇後點「套用所選等級」。專注訓練、專注容量和目前能量是不同的數值。");
+    TrainApply => ("Apply selected levels", "应用所选等级", "套用所選等級"),
+        ("Apply only your selections, including lower levels. Progress resets only for changed skills. Save and reload to refresh appearance.", "只改所选项，可以降级。改动项的级内进度归零。外观可能要存档重读后才更新。", "只改所選項，可以降級。改動項的級內進度歸零。外觀可能要存檔重讀後才更新。");
+    TrainHold => ("Prevent level loss", "锁定等级防衰退", "鎖定等級防衰退"),
+        ("Hold the current lead's minimum levels for this session. Higher levels are kept. Switching leads or reloading clears the lock.", "本局只防掉级，不锁死自然升级。切换角色、读档或关闭全部作弊会解除。", "本局只防掉級，不鎖死自然升級。切換角色、讀檔或關閉全部作弊會解除。");
+    TrainCapacity => ("Max focus capacity", "提高专注容量", "提高專注容量"),
+        ("Raise the focus capacity rank to 100. Separate from training and unlimited focus. Does not enable infinite charge.", "将专注容量属性提高到 100。与训练等级分开，不会开启无限专注。", "將專注容量屬性提高到 100。與訓練等級分開，不會開啟無限專注。");
+    TrainUndo => ("Undo last training edit", "撤销上次训练修改", "復原上次訓練修改"),
+        ("Restore the last edit only while this lead and their training progress are unchanged. Releases the lock.", "仅在主角与训练进度未变时，恢复上次修改前的等级、进度和上限，并解除锁定。", "僅在主角與訓練進度未變時，復原上次修改前的等級、進度和上限，並解除鎖定。");
     God => ("Invincibility", "角色无敌", "角色無敵"),
         ("Protect the current character. Release the old character when switching leads.", "持续保护当前角色，切换主角时解除上一个角色的保护。", "持續保護當前角色，切換主角時解除上一個角色的保護。");
     Heal => ("Restore health and vitals", "回满生命和状态", "回滿生命和狀態"),
@@ -129,7 +147,9 @@ catalog! {
     Lightning => ("Lightning flash", "闪电", "閃電"),
         ("Request one flash of lightning.", "在当前天气下触发一次闪电。", "在當前天氣下觸發一次閃電。");
     Night => ("Night vision", "夜视", "夜視"),
-        ("Apply the game's night-vision preset. Do not replace an active scene filter.", "应用游戏的夜视滤镜。已有剧情滤镜时暂不覆盖。", "應用遊戲的夜視濾鏡。已有劇情濾鏡時暫不覆蓋。");
+        ("Turn off to remove our night vision. An existing scene filter takes priority.", "关闭时移除夜视，不覆盖已有剧情滤镜。若仍偏绿，可用下方的「清除画面滤镜」。", "關閉時移除夜視，不覆蓋已有劇情濾鏡。若仍偏綠，可用下方的「清除畫面濾鏡」。");
+    ClearFilter => ("Clear screen filter", "清除画面滤镜", "清除畫面濾鏡"),
+        ("Only if the tint remains. Confirm twice to turn off night vision and clear the current preset, including a scene filter.", "仅在颜色残留时使用。确认两次，关闭夜视并清除当前画面滤镜，可能影响剧情滤镜。", "僅在顏色殘留時使用。確認兩次，關閉夜視並清除目前畫面濾鏡，可能影響劇情濾鏡。");
     Traffic => ("Traffic density", "车流密度", "車流密度"),
         ("Change new traffic and parked vehicle density without removing existing vehicles.", "改变后续生成的车流和停放车辆数量，不清空现有车辆。", "改變後續生成的車流和停放車輛數量，不清空現有車輛。");
     Peds => ("Pedestrian density", "人群密度", "人群密度"),
@@ -194,7 +214,17 @@ pub(super) const GROUPS: &[(Text, &[Tool])] = &[
     (
         ["Player", "角色", "角色"],
         &[
-            God, Heal, Regen, Stamina, Focus, Ammo, Move, HighJump, Stable, Ghost, Launch,
+            TrainingPage,
+            God,
+            Heal,
+            Regen,
+            Stamina,
+            Focus,
+            Ammo,
+            Move,
+            HighJump,
+            Stable,
+            Ghost,
         ],
     ),
     (
@@ -219,7 +249,17 @@ pub(super) const GROUPS: &[(Text, &[Tool])] = &[
     (
         ["World", "世界与时间", "世界與時間"],
         &[
-            Weather, Clock, SetClock, Freeze, Slow, Gravity, Night, Lightning, Traffic, Peds,
+            Weather,
+            Clock,
+            SetClock,
+            Freeze,
+            Slow,
+            Gravity,
+            Night,
+            ClearFilter,
+            Lightning,
+            Traffic,
+            Peds,
         ],
     ),
     (
@@ -239,9 +279,27 @@ pub(super) const GROUPS: &[(Text, &[Tool])] = &[
     ),
     (
         ["Travel", "移动与传送", "移動與傳送"],
-        &[Slot, Mark, Return, Undo, Waypoint, Step, Forward, Up],
+        &[
+            Slot, Mark, Return, Undo, Waypoint, Step, Forward, Up, Launch,
+        ],
+    ),
+    (
+        ["Player · Training", "角色 · 三项训练", "角色 · 三項訓練"],
+        &[
+            TrainMax,
+            TrainPower,
+            TrainCardio,
+            TrainFocus,
+            TrainApply,
+            TrainHold,
+            TrainCapacity,
+            TrainUndo,
+        ],
     ),
 ];
+
+pub(super) const TRAINING_TAB: usize = GROUPS.len() - 1;
+pub(super) const TRAINING_TOOLS: &[Tool] = GROUPS[TRAINING_TAB].1;
 
 const PRESET_FIELDS: [Tool; 4] = [Strength, Cone, Distance, Response];
 const PRESETS: &[(Text, [u8; 4])] = &[
@@ -307,7 +365,14 @@ impl Tool {
     pub(crate) fn action(self) -> bool {
         matches!(
             self,
-            Heal | Launch
+            TrainingPage
+                | TrainMax
+                | TrainApply
+                | TrainHold
+                | TrainCapacity
+                | TrainUndo
+                | Heal
+                | Launch
                 | Clear
                 | SetWanted
                 | Fix
@@ -321,6 +386,7 @@ impl Tool {
                 | Wash
                 | SetClock
                 | Lightning
+                | ClearFilter
                 | Cash
                 | Give
                 | Spawn
@@ -336,7 +402,24 @@ impl Tool {
     }
 
     pub(super) fn confirm(self) -> bool {
-        matches!(self, Cash | Give)
+        matches!(
+            self,
+            Cash | Give
+                | ClearFilter
+                | TrainMax
+                | TrainApply
+                | TrainHold
+                | TrainCapacity
+                | TrainUndo
+        )
+    }
+
+    pub(super) fn training(self) -> bool {
+        TRAINING_TOOLS.contains(&self)
+    }
+
+    pub(super) fn edits_training(self) -> bool {
+        self.training() && self.action()
     }
 
     pub(crate) fn toggle(self) -> bool {
@@ -392,6 +475,9 @@ impl Tool {
         matches!(
             self,
             Group
+                | TrainPower
+                | TrainCardio
+                | TrainFocus
                 | AimPreset
                 | Step
                 | Slot
@@ -433,6 +519,7 @@ impl Options {
     pub fn count(self, t: Tool) -> usize {
         match t {
             Group => GROUPS.len(),
+            TrainPower | TrainCardio | TrainFocus => 5,
             Strength => GAIN.len(),
             AimPreset => PRESETS.len(),
             Cone => ANGLES.len(),
@@ -480,6 +567,12 @@ impl Options {
         true
     }
 
+    pub fn clear_levels(&mut self) {
+        for t in [TrainPower, TrainCardio, TrainFocus] {
+            self.0[t as usize] = 0;
+        }
+    }
+
     pub fn reset(&mut self, aim_only: bool) {
         let defaults = Self::default();
         for &t in Tool::ALL {
@@ -515,6 +608,11 @@ impl Options {
         }
         match t {
             Group => format!("{}/{}  {}", i + 1, GROUPS.len(), text(GROUPS[i].0)),
+            TrainingPage => tr("Open ›", "进入 ›", "進入 ›").to_owned(),
+            TrainPower | TrainCardio | TrainFocus if i == 0 => {
+                tr("Keep", "不改", "不改").to_owned()
+            }
+            TrainPower | TrainCardio | TrainFocus => format!("Lv. {i}"),
             Strength => format!("+{}%", GAIN[i]),
             AimPreset if i == 0 && !self.on(Strength) => stock.into(),
             AimPreset => text(PRESETS[i].0).to_owned(),

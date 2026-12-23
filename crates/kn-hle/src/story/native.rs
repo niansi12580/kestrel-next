@@ -127,6 +127,13 @@ pub(super) trait Game {
     fn give(&self, player: Entity, key: u32) -> bool;
     fn cash(&self) -> bool;
     fn ground(&self, point: Point) -> Option<f32>;
+    // Only the verified story fiber can supply the guest's current roster.
+    fn fitness_region(&self) -> Option<super::training::Region> {
+        None
+    }
+    fn fitness_stat(&self, _id: [u32; 4], _set: Option<i32>) -> Option<i32> {
+        None
+    }
 }
 
 macro_rules! bindings {
@@ -136,13 +143,17 @@ macro_rules! bindings {
         pub(super) enum Op {
             $($op = $id,)*
             Ground = 0x9CE61954D5D63565,
+            StatIdValid = 0xE368BC003B701E68,
+            StatIdGetInt = 0x37FD10C1898043D5,
+            StatIdSetInt = 0x6A19A1115B220A20,
         }
         impl Op {
-            pub const ALL: &[Self] = &[$(Self::$op,)*Self::Ground];
+            pub const ALL: &[Self] = &[$(Self::$op,)*Self::Ground,
+                Self::StatIdValid, Self::StatIdGetInt, Self::StatIdSetInt];
             pub fn results(self) -> usize {
                 match self {
                     $(Self::$op => size_of::<$ret>().div_ceil(8),)*
-                    Self::Ground => 1,
+                    Self::Ground | Self::StatIdValid | Self::StatIdGetInt | Self::StatIdSetInt => 1,
                 }
             }
         }
@@ -161,6 +172,13 @@ macro_rules! bindings {
 }
 
 bindings! {
+    GetPlayerIndex 0x26A8372BB81C7A4F get_player_index() -> i32;
+    ViPlayerCharacter 0x6BB683FC651CCE47 vi_player_character(index: i32) -> u32;
+    CharacterId 0x0CDE8ACB5D22736D character_id(key: u32) -> i32;
+    CharacterRank 0x5BEA2E0B99571F5A character_rank(id: i32, field: i32) -> i32;
+    SetCharacterRank 0xC9441974E6FA0BD7 set_character_rank(id: i32, field: i32, rank: i32) -> ();
+    GetAttributeRank 0xD6FBF21F5B371DC1 get_attribute_rank(player: Entity, field: i32) -> i32;
+    SetAttributeBaseRank 0xA2B82B1AA25ED1FD set_attribute_base_rank(player: Entity, field: i32, rank: i32) -> ();
     PlayerPedId 0x6471F11FF69D8A77 player_ped_id() -> Entity;
     DoesEntityExist 0xD1F0E9882BD42914 does_entity_exist(p0: Entity) -> bool;
     IsEntityDead 0x18AFB44582A4E077 is_entity_dead(p0: Entity) -> bool;

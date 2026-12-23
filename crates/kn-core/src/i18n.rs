@@ -241,7 +241,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.wheel_invert.label" => Some("反转鼠标滚轮"),
             "setting.wheel_invert.about" => {
-                Some("只反转切换和缩放。阅读时上下滚动，未识别可按住 F5 滚动。钓鱼 A/D 控竿，下滚收线，上滚急停；备用 Alt 下滚。")
+                Some("只反转切换和缩放。短按 F5 调节扳机力度，按住 F5 滚动文字。钓鱼 A/D 控竿，下滚收线，上滚急停；备用 Alt 下滚。")
             }
             "setting.scroll_scope_zoom.label" => Some("滚轮缩放狙击瞄具"),
             "setting.scroll_scope_zoom.about" => {
@@ -615,7 +615,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.wheel_invert.label" => Some("反轉滑鼠滾輪"),
             "setting.wheel_invert.about" => {
-                Some("只反轉切換和縮放。閱讀時上下捲動，未辨識可按住 F5 捲動。釣魚 A/D 控竿，下捲收線，上捲急停；備用 Alt 下捲。")
+                Some("只反轉切換和縮放。短按 F5 調整扳機力度，按住 F5 捲動文字。釣魚 A/D 控竿，下捲收線，上捲急停；備用 Alt 下捲。")
             }
             "setting.scroll_scope_zoom.label" => Some("滾輪縮放狙擊瞄具"),
             "setting.scroll_scope_zoom.about" => {
@@ -818,7 +818,7 @@ fn extra_message(tag: &str, key: &str) -> Option<&'static str> {
             }
             "setting.wheel_invert.label" => Some("Invert scroll wheel"),
             "setting.wheel_invert.about" => {
-                Some("Reverses cycling and zoom only. Scroll text with the wheel (hold F5 if needed). Fishing: A/D steer, down to reel, up to stop. Alt assist.")
+                Some("Reverses cycling and zoom only. Tap F5 for trigger pressure; hold F5 to scroll text. Fishing: A/D steer, down to reel, up to stop. Alt assist.")
             }
             "setting.scroll_scope_zoom.label" => Some("Mouse wheel zooms scopes"),
             "setting.scroll_scope_zoom.about" => {

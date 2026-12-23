@@ -26,6 +26,7 @@ pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
     info: ImageInfo,
+    original_hash: blake3::Hash,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -78,6 +79,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         module,
         path,
         info: prepared.info.clone(),
+        original_hash: prepared.original_hash,
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
@@ -200,6 +202,11 @@ impl LoadedImage {
     /// Parsed from the original image (imports, entry point, TLS callbacks).
     pub fn info(&self) -> &ImageInfo {
         &self.info
+    }
+
+    /// Identifies exactly the bytes we prepared, without re-opening the file.
+    pub fn original_hash(&self) -> &blake3::Hash {
+        &self.original_hash
     }
 
     /// Address of an export of the image, if it has one by that name.

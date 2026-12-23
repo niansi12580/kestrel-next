@@ -1,6 +1,39 @@
-# Kestrel-Next 0.20.9 — third-party notices
+# Kestrel-Next 0.30.0 — third-party notices
 
 ## Offline F10 story tools
+
+Kestrel-Next · F10 Training (Xbox 1.0.2.1, offline)
+Reference for the guest's physique layout and workout rewards:
+Kerosene v0.14.5-alpha, Daniel210191 (#134), codeApe-7 (#160), Syarx (#100)
+https://github.com/ACDevkit/Kerosene/blob/b7c889337af42b31fd467815cd65faa8f42b17cd/research/training/NOTES.md
+Adapted for Kestrel in Rust: checked current-lead model, bounded discovery,
+single-transaction changes, monotonic training floor and verified backups.
+Focus capacity attribute: also documented by the VIper Max Fitness Stats
+contributors (https://github.com/viper-mods/mod-max-fitness-stats, 50ca78d).
+No community mod binaries are included.
+
+MIT License
+
+Copyright (c) 2026 ACDevkit and the Kerosene contributors (https://github.com/ACDevkit/Kerosene, https://kerosene.gg)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 
 The optional F10 story integration targets the public
 [ViceHook 0.15.0 SDK](https://github.com/0x000NULL/vicehook/tree/b1ac3a08b071a6f25ce2f0845652244e07f32f73),
@@ -55,7 +88,7 @@ keyboard prompts in its own input and UI modules.
   number of images by the active adapter's budget and waits at reuse
   when the ring is constrained.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.20.9).
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.30.0).
 
 ## Background mip preparation
 

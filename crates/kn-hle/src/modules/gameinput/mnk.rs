@@ -8,6 +8,7 @@
 //! - mouse wheel weapon/radio cycling, scoped rifle zoom (`scroll_scope_zoom`), and
 //!   Pause / Frontend / Shop menu scrolling & sweep navigation;
 //! - contextual reading (wheel up/down) and fishing (down winds the reel);
+//! - tap F5 for manual trigger pressure; hold F5 and scroll for text;
 //! - seat-aware driving (`W`/`S` throttle/brake, optional `smooth_steering`) and pilot-seat
 //!   aircraft controls (`flight_*` / `flight_preset = classic`).
 
@@ -551,6 +552,47 @@ pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
     }
 }
 
+/// Ordered as the actual input route: Horn in bindings.ini takes priority,
+/// followed by the inherited controls.ini setting and the E fallback.
+/// Never substitute sprint for the driver's stick click.
+pub fn driver_horn_keys() -> Vec<u8> {
+    if enabled() {
+        horn_keys_for(&BINDINGS, *BINDINGS_ONLY)
+    } else if super::mouse::mnk_enabled() {
+        super::mouse::configured_horn_keys()
+    } else {
+        Vec::new()
+    }
+}
+
+fn horn_keys_for(b: &Bindings, only: bool) -> Vec<u8> {
+    // Resolve once, before the prompt movie is built. Ask the very same
+    // pure seat mapping used by the poller so an E rebound to another
+    // action or a key claimed by the wheel cannot become a false hint.
+    let direct = b.buttons.iter().filter_map(|&(key, bit)| (bit == LEFT_STICK).then_some(key));
+    let candidates = b.horn.iter().copied().chain(direct).chain(std::iter::once(b'E'));
+    let mut keys = Vec::new();
+    for vk in candidates {
+        if vk < 8 || keys.contains(&vk) {
+            continue;
+        }
+        let key = KeyState {
+            scan_code: kn_core::pad::letter_position(vk).unwrap_or(0),
+            virtual_key: vk,
+            ..KeyState::default()
+        };
+        let pad = stand_in_pad_for_seat(
+            &[key], b, only, true, false, false, false, DriverStickMode::Driving,
+        );
+        if pad.buttons == LEFT_STICK && pad.left_trigger == 0.0 && pad.right_trigger == 0.0
+            && pad.left_x == 0.0 && pad.left_y == 0.0 && pad.right_x == 0.0 && pad.right_y == 0.0
+        {
+            keys.push(vk);
+        }
+    }
+    keys
+}
+
 /// The legacy controls.ini route has its own reload, back, wheel and
 /// cover/claw bindings. Do not label its RB as the fallback E (interact).
 fn legacy_prompt_keys(buttons: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
@@ -562,6 +604,7 @@ fn legacy_prompt_keys(buttons: &[(u8, u32)]) -> Vec<(PadControl, Vec<u8>)> {
                 PadControl::B => B,
                 PadControl::LeftShoulder => LEFT_SHOULDER,
                 PadControl::RightShoulder => RIGHT_SHOULDER,
+                PadControl::LeftStick => LEFT_STICK,
                 _ => return (control, vec![kn_core::pad::fallback_key(control)]),
             };
             let keys = buttons
@@ -707,9 +750,23 @@ fn any_alt_held(keys: &[KeyState]) -> bool {
         .any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5))
 }
 
-/// F5 is momentary, never a toggle. A player's explicit binding wins.
+pub(super) fn f5_available(keys: &[KeyState]) -> bool {
+    reading_fallback(keys, &BINDINGS)
+}
+
+pub(super) fn wheel_pending() -> bool {
+    MNK_WHEEL_ACCUM.load(Ordering::Relaxed) != 0
+}
+
+pub(super) fn swallow_selectors() {
+    let held = LATCHED.load(Ordering::Relaxed);
+    SWALLOWED.fetch_or(held & ((1 << 1) | (1 << 2)), Ordering::Relaxed);
+}
+
+/// Holding F5 while scrolling still reads. Only an unused tap toggles
+/// pressure mode. A player's explicit binding always wins.
 fn reading_fallback(keys: &[KeyState], b: &Bindings) -> bool {
-    const F5: u8 = 0x74;
+    use super::pressure::F5;
     keys.iter().any(|k| k.virtual_key == F5)
         && !any_alt_held(keys)
         && !b.focus.contains(&F5)
@@ -1347,7 +1404,7 @@ fn look_camera_paused_for_minigame(now: u64) -> bool {
 /// A real, captured right-button hold. Swallow the menu's clicks and
 /// never interpret a fishing or driver control as on-foot aim.
 pub(crate) fn story_aim_held() -> bool {
-    native_mouse_enabled() && mouse_captured() && !driver_aim_held() && right_look(
+    native_mouse_enabled() && mouse_captured() && !super::pressure::active() && !driver_aim_held() && right_look(
         LATCHED.load(Ordering::Relaxed),
         SWALLOWED.load(Ordering::Relaxed),
         true,
@@ -1473,6 +1530,10 @@ extern "system" fn mnk_window_proc(
             }
             if mouse_captured() {
                 let delta = ((wparam >> 16) as u16) as i16;
+                if super::pressure::wheel(wparam) {
+                    PROMPT_WHEEL.store(true, Ordering::Relaxed);
+                    return 0;
+                }
                 // Keep physical direction until we know which control owns it.
                 let _ = MNK_WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
                     |prev| Some(reel::wheel_packet(prev, delta)));
@@ -1567,6 +1628,9 @@ pub(crate) fn on_raw_input(lparam: isize) {
         }
         PROMPT_DX.fetch_add(dx, Ordering::Relaxed);
         PROMPT_DY.fetch_add(dy, Ordering::Relaxed);
+        if super::pressure::active() {
+            return;
+        }
         let radial_wheel = mousehook::cached_radial_wheel_active();
         let game_menu_open = !crate::settings::is_open()
             && !mousehook::is_map_active()
@@ -1682,6 +1746,7 @@ fn apply_capture(capture: bool) {
     MENU_DY.store(0, Ordering::Relaxed);
     MNK_WHEEL_ACCUM.store(0, Ordering::Relaxed);
     PROMPT_WHEEL.store(false, Ordering::Relaxed);
+    super::pressure::suspend();
     reel::suspend();
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
@@ -1703,7 +1768,7 @@ fn apply_capture(capture: bool) {
     notify_window_cursor(hwnd);
 }
 
-fn focused() -> bool {
+pub(super) fn focused() -> bool {
     let hwnd = GAME_HWND.load(Ordering::Relaxed);
     // SAFETY: a plain query.
     hwnd != 0 && unsafe { wm::GetForegroundWindow() } as usize == hwnd
@@ -1738,6 +1803,9 @@ pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
         LATCHED.fetch_and(!bit, Ordering::Relaxed);
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
     }
+    if super::pressure::active() && bit & ((1 << 1) | (1 << 2)) != 0 {
+        return true;
+    }
     // A left click in the window while the player let the mouse go takes it back.
     if message == wm::WM_LBUTTONDOWN && !mouse_captured() && !USER_WANTS.load(Ordering::Relaxed) {
         USER_WANTS.store(true, Ordering::Relaxed);
@@ -1748,7 +1816,7 @@ pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
 
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
-    kn_game::prompts::set_driver_axes(false);
+    super::driver_prompt(false, 0);
     LAST_RIGHT_STICK_KEY_US.store(0, Ordering::Relaxed);
     LATCHED.store(0, Ordering::Relaxed);
     DRIVER_AIMING.store(false, Ordering::Relaxed);
@@ -1927,7 +1995,7 @@ fn focus_shortcut(
 
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
-pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
+pub(super) fn pad(keys: &[KeyState], pad_stick: bool, has_focus: bool) -> PadState {
     let settings_open = crate::settings::is_open();
     let map_open = mousehook::is_map_active();
     let wheel_open = mousehook::cached_radial_wheel_active();
@@ -1938,7 +2006,7 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
         || release_for_map
         || (mousehook::is_menu_or_paused() && !game_menu_open && !map_open);
     let active_capture =
-        SIZE_MOVE.permits(USER_WANTS.load(Ordering::Relaxed) && focused() && !release_for_ui);
+        SIZE_MOVE.permits(USER_WANTS.load(Ordering::Relaxed) && has_focus && !release_for_ui);
     apply_capture(active_capture);
 
     let now = now_us();
@@ -1993,7 +2061,7 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
 
     if let Some(menu_btns) = game_menu_btns {
-        kn_game::prompts::set_driver_axes(false);
+        super::driver_prompt(false, 0);
         LAST_RIGHT_STICK_KEY_US.store(0, Ordering::Relaxed);
         DRIVER_AIMING.store(false, Ordering::Relaxed);
         lock(&MNK_WHEEL_PHONE).step(Instant::now(), false, false, false);
@@ -2064,6 +2132,15 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
         }
     }
 
+    if super::pressure::active() {
+        // The two selectors must not also press their normal 100% triggers.
+        // An automatic text/rod match cannot consume the minigame's wheel.
+        reel::suspend();
+        k.buttons |= mouse_pad_with(seat, false).buttons;
+        let _ = super::mouse::wheel_buttons(0, now, false);
+        return super::pressure::apply(k);
+    }
+
     let mut m = mouse_pad_with(seat, (alt_held || (look_paused && !reel::reading())) && !reel::moving());
     let left_trigger = further(k.left_trigger, m.left_trigger);
     let right_trigger = further(k.right_trigger, m.right_trigger);
@@ -2092,8 +2169,9 @@ pub(super) fn pad(keys: &[KeyState], pad_stick: bool) -> PadState {
         && mode != DriverStickMode::DualStick
         && !wheel_open
         && !map_open;
-    kn_game::prompts::set_driver_axes(
+    super::driver_prompt(
         steer_active && !phone_open && !cinematic && !settings_open && !game_menu_open,
+        k.buttons | m.buttons,
     );
     let left_x = super::mouse::filter_vehicle_steering(k.left_x, steer_active);
 
@@ -2500,6 +2578,128 @@ mod tests {
     }
 
     #[test]
+    fn horn_legends_use_real_parked_mapping_and_ignore_a_reassigned_e() {
+        for only in [false, true] {
+            let mut cfg = parse(DEFAULT_BINDINGS).unwrap();
+            assert_eq!(horn_keys_for(&cfg, only), b"E");
+            cfg.horn = vec![b'G'];
+            assert_eq!(horn_keys_for(&cfg, only), b"GE");
+            cfg.buttons.push((b'E', RIGHT));
+            assert_eq!(horn_keys_for(&cfg, only), b"G");
+            cfg.horn = vec![VK_TAB, b'N', b'N'];
+            assert_eq!(horn_keys_for(&cfg, only), b"N");
+            cfg.horn.clear();
+            assert!(horn_keys_for(&cfg, only).is_empty());
+        }
+    }
+
+    #[test]
+    fn horn_parked_press_hold_release_does_not_require_movement_or_press_the_pedals() {
+        let mut cfg = parse(DEFAULT_BINDINGS).unwrap();
+        cfg.horn = vec![b'G'];
+        for only in [false, true] {
+            for cinematic in [false, true] {
+                for phone in [false, true] {
+                    let poll = |vks: &[u8]| stand_in_pad_for_seat(
+                        &held(vks), &cfg, only, true, cinematic, phone, false, DriverStickMode::Driving,
+                    );
+                    for keys in [b"G", b"E"] {
+                        assert_eq!(poll(&[]).buttons, 0);
+                        let horn = poll(keys);
+                        assert_eq!(horn.buttons, LEFT_STICK);
+                        assert_eq!((horn.left_trigger, horn.right_trigger, horn.left_x, horn.left_y), (0., 0., 0., 0.));
+                        assert_eq!(poll(keys).buttons, LEFT_STICK);
+                        assert_eq!(poll(&[]).buttons, 0);
+                    }
+                    assert_eq!(poll(&[VK_TAB,b'G']).buttons, LEFT_SHOULDER);
+                    assert_eq!(poll(&[VK_TAB,b'Q']).buttons, LEFT_SHOULDER | RIGHT_SHOULDER);
+                    if !cinematic {
+                        assert_eq!(poll(&[0xA0]).buttons & LEFT_STICK, 0);
+                        assert_eq!(poll(&[0xA0]).left_y, 1.);
+                        let ctrl = poll(&[0xA2]);
+                        if phone {
+                            assert_eq!((ctrl.left_y, ctrl.buttons), (0., B));
+                        } else {
+                            assert_eq!((ctrl.left_y, ctrl.buttons), (-1., 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated keyboard / GameInput replay; needs test INIs"]
+    fn horn_from_package_to_gameinput() {
+        use super::super::{Device, FALLBACK, PADS, State, gamepad_state};
+        let _guard = lock(&MNK_GLOBAL_TEST_LOCK);
+        assert_eq!(GAME_HWND.load(Ordering::Relaxed), 0);
+        let native = enabled();
+        let letter = std::env::var("TEST_DRIVER_HORN").unwrap();
+        let vk = letter.as_bytes()[0];
+        assert!(letter.len() == 1 && vk.is_ascii_uppercase());
+        assert!(super::super::mouse::keyboard_driving_wanted());
+        assert_eq!(driver_horn_keys().first(), Some(&vk));
+        let labels = prompt_keys().unwrap();
+        let ls = labels.iter().find(|(control,_)| *control == PadControl::LeftStick).unwrap();
+        assert!(ls.1.iter().copied().any(is_shift_vk));
+        let devices = std::array::from_fn(Device::new);
+        let mut state = State {
+            slots: Default::default(), callbacks: vec![], pending: vec![], running: vec![],
+        };
+        let mut count = 0u32;
+        let mut poll = |vks: &[u8]| {
+            let mut keys = held(vks);
+            for key in &mut keys {
+                if key.virtual_key == b'G' { key.scan_code = 0x22; }
+                if key.virtual_key == b'N' { key.scan_code = 0x31; }
+            }
+            state.poll(&devices, [None; PADS], keys, true);
+            count += 1;
+            let reading = state.slots[FALLBACK].history.back().unwrap();
+            let mut actual = PadState::default();
+            assert!(gamepad_state(reading.0.as_ptr(), &mut actual));
+            actual
+        };
+        mousehook::REPLAY_SEAT.set(Some(VehicleSeat::None));
+        assert_eq!(poll(&[vk]).buttons & LEFT_STICK, 0);
+        assert_eq!(poll(&[0xA0, b'W']).buttons & LEFT_STICK, LEFT_STICK);
+        mousehook::REPLAY_SEAT.set(Some(VehicleSeat::Driver));
+        for _ in 0..4 {
+            assert_eq!(poll(&[]).buttons, 0);
+            for _ in 0..125 {
+                let pad = poll(&[vk]);
+                assert_eq!(pad.buttons, LEFT_STICK);
+                assert_eq!((pad.left_x, pad.left_y, pad.left_trigger, pad.right_trigger), (0., 0., 0., 0.));
+            }
+            assert_eq!(poll(&[]).buttons, 0);
+        }
+        let arm = poll(&[0xA0]);
+        assert_eq!((arm.buttons, arm.left_y, arm.right_trigger), (0, 1., 0.));
+        let arm = poll(&[0xA2]);
+        assert_eq!((arm.buttons, arm.left_y, arm.left_trigger), (0, -1., 0.));
+        let forward = poll(&[b'W',vk]);
+        assert_eq!((forward.buttons,forward.right_trigger), (LEFT_STICK,1.));
+        assert_eq!(poll(&[VK_TAB,vk]).buttons & LEFT_STICK, 0);
+        assert_eq!(poll(&[VK_TAB,b'Q']).buttons, LEFT_SHOULDER | RIGHT_SHOULDER);
+        if native {
+            assert_eq!(poll(b"E").buttons, LEFT_STICK);
+        }
+        if vk == b'N' {
+            assert_eq!(poll(b"G").buttons & LEFT_STICK, 0);
+        }
+        mousehook::REPLAY_SEAT.set(Some(VehicleSeat::Passenger));
+        assert_eq!(poll(&[vk]).buttons & LEFT_STICK, 0);
+        mousehook::REPLAY_SEAT.set(Some(VehicleSeat::None));
+        assert_eq!(poll(&[vk]).buttons & LEFT_STICK, 0);
+        assert_eq!(poll(&[0xA0,b'W']).buttons & LEFT_STICK, LEFT_STICK);
+        assert_eq!(poll(&[]).buttons, 0);
+        mousehook::REPLAY_SEAT.set(None);
+        println!("PASS route={} strict={} driver_horn={letter} polls={count} holds=500 stop=4 exits=2 sprint=Shift boom=Shift/Ctrl",
+            if native { "mnk" } else { "legacy" }, *BINDINGS_ONLY);
+    }
+
+    #[test]
     fn on_foot_and_driving_space_shift_ctrl_x_and_horn_follow_pc_defaults() {
         let defaults = parse(DEFAULT_BINDINGS).unwrap();
         let eval = |vks: &[u8], seat: VehicleSeat| stand_in_pad_with(&held(vks), &defaults, false, seat);
@@ -2541,6 +2741,88 @@ mod tests {
     }
 
     static MNK_GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// No real window, clicks or title: feed Win32 packets to the captured
+    /// mouse path and inspect the same GameInput reading a title receives.
+    #[test]
+    #[ignore = "run alone: exercises the global capture and overlay state"]
+    fn pressure_capture_to_gameinput() {
+        use super::super::{Device, FALLBACK, PADS, State, gamepad_state, pressure};
+        let _guard = lock(&MNK_GLOBAL_TEST_LOCK);
+        assert!(GAME_HWND.load(Ordering::Relaxed) == 0 && *NATIVE_MOUSE_ALLOWED);
+        assert!(!crate::settings::is_open() && !pressure::active());
+        let prev_on = ON.swap(true, Ordering::SeqCst);
+        let prev_cap = CAPTURED.swap(true, Ordering::SeqCst);
+        let devices = std::array::from_fn(Device::new);
+        let mut state = State {
+            slots: Default::default(), callbacks: vec![], pending: vec![], running: vec![],
+        };
+        let mut poll = |keys: &[u8]| {
+            state.poll(&devices, [None; PADS], held(keys), true);
+            let reading = state.slots[FALLBACK].history.back().unwrap();
+            let mut actual = PadState::default();
+            assert!(gamepad_state(reading.0.as_ptr(), &mut actual));
+            actual
+        };
+        let wheel = |delta: i16, modifiers: usize| {
+            assert!(mouse_captured() && enabled());
+            let word = ((delta as u16 as usize) << 16) | modifiers;
+            assert_eq!(mnk_window_proc(std::ptr::null_mut(), wm::WM_MOUSEWHEEL, word, 0), 0);
+        };
+        let triggers = |p: PadState| (p.left_trigger, p.right_trigger);
+        let f5 = &[pressure::F5];
+        assert_eq!(triggers(poll(f5)), (0., 0.));
+        assert_eq!(triggers(poll(&[])), (0., 0.));
+        assert!(pressure::active());
+        assert!(on_button(wm::WM_RBUTTONDOWN, 2));
+        assert!(!story_aim_held());
+        assert_eq!(triggers(poll(&[])), (0., 0.));
+        wheel(840, 2); // MK_RBUTTON
+        assert!(on_button(wm::WM_RBUTTONUP, 0));
+        assert!(on_button(wm::WM_LBUTTONDOWN, 1));
+        wheel(1680, 1);
+        wheel(-240, 1 | 4); // MK_LBUTTON | MK_SHIFT
+        assert!(on_button(wm::WM_LBUTTONUP, 0));
+        assert!(!wheel_pending());
+        let fine = poll(&[0xa0, b'W']);
+        assert_eq!((fine.left_y, fine.buttons), (1., 0));
+        assert_eq!(triggers(fine), (0.35, 0.68));
+        for _ in 0..128 {
+            let p = poll(&[]);
+            assert_eq!((triggers(p), p.buttons, p.right_y), ((0.35, 0.68), 0, 0.));
+        }
+        // Exit with BOTH selectors held: no aim/fire until fresh clicks.
+        assert!(on_button(wm::WM_LBUTTONDOWN, 1));
+        assert!(on_button(wm::WM_RBUTTONDOWN, 3));
+        assert_eq!(triggers(poll(f5)), (0., 0.));
+        assert!(!pressure::active() && !story_aim_held());
+        assert_eq!(triggers(poll(&[])), (0., 0.));
+        on_button(wm::WM_LBUTTONUP, 2);
+        on_button(wm::WM_RBUTTONUP, 0);
+        assert!(!on_button(wm::WM_LBUTTONDOWN, 1));
+        assert_eq!(triggers(poll(&[])), (0., 1.));
+        on_button(wm::WM_LBUTTONUP, 0);
+        assert!(!on_button(wm::WM_RBUTTONDOWN, 2));
+        assert_eq!(triggers(poll(&[])), (1., 0.));
+        on_button(wm::WM_RBUTTONUP, 0);
+        wheel(120, 0);
+        assert!(wheel_pending());
+        assert_ne!(poll(&[]).buttons & (LEFT | RIGHT), 0);
+        poll(f5);
+        wheel(-120, 0);
+        assert!(wheel_pending());
+        poll(&[]);
+        assert!(!pressure::active(), "reading gesture must not toggle pressure");
+        poll(f5);
+        assert_eq!(triggers(poll(&[])), (0., 0.));
+        wheel(1200, 2);
+        assert_eq!(triggers(poll(&[])), (0.5, 0.));
+        let back = poll(b"X");
+        assert_eq!((triggers(back), back.buttons), ((0., 0.), B));
+        assert!(!pressure::active());
+        ON.store(prev_on, Ordering::SeqCst);
+        CAPTURED.store(prev_cap, Ordering::SeqCst);
+    }
 
     #[test]
     fn driving_rmb_engages_precision_aim_without_triggering_lb_weapon_wheel() {
