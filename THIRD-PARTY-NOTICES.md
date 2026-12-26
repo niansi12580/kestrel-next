@@ -1,4 +1,4 @@
-# Kestrel-Next 0.30.1 — third-party notices
+# Kestrel-Next 0.30.2 — third-party notices
 
 ## Offline F10 story tools
 
@@ -101,7 +101,19 @@ keyboard prompts in its own input and UI modules.
   Captions use rasterized [Noto Sans CJK](https://github.com/notofonts/noto-cjk)
   lettering. No font file or game texture is included.
 
-[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.30.1).
+## Rendering fixes in 0.30.2
+
+- The FSR 3.1 chase-camera work draws on the separate motion and occlusion
+  approaches discussed in [FixFSRVI](https://github.com/P2xe1/FixFSRVI),
+  [Kalinka #2550](https://github.com/Mrsalai/kalinka/pull/2550) and
+  [VIllow](https://github.com/dafaprasetya/VIllow). Kestrel uses its existing
+  mask and resolve passes; no AMD DLL is patched.
+- The makeup fix was informed by [Clancy's shader work](https://github.com/ka1qux/clancy-larp/commit/82fd0f60e7563c4794b90ff4febea8a6356b99ae)
+  and [Jaxe #225](https://github.com/JaxeMaster/Jaxe/issues/225).
+  The targeted RDNA 3 indirect-draw ordering also takes account of
+  [community device-loss reports](https://github.com/JaxeMaster/Jaxe/issues/158#issuecomment-8026571832).
+
+[Corresponding source and build scripts](https://github.com/niansi12580/kestrel-next/tree/v0.30.2).
 
 ## Background mip preparation
 

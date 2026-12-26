@@ -203,10 +203,10 @@ mod gpu {
     fn build_cs_with_table_entry(
         body: &[u32],
         heap: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, check)
     }
 
     fn build_cs_full(
@@ -215,7 +215,7 @@ mod gpu {
         threads: [u32; 3],
         wave64: bool,
         emitted: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -264,8 +264,8 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((table_offset_dwords, kind)) = extra_view {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -339,6 +339,30 @@ mod gpu {
     }
 
     #[test]
+    fn decoration_blur_bounds_only_computed_table_srv_reads() {
+        use super::super::by_hash::enter_hash;
+        let mut view = s_load_dwordx4(12, 4);
+        view[1] |= 8 * 4; // table dword 8
+        for hash in [0, 0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let _scope = enter_hash(hash);
+            for kind in [ResourceType::Srv, ResourceType::Cbv] {
+                for dynamic in [false, true] {
+                    let mut code = view.to_vec();
+                    // s_buffer_load_dwordx2 s[16:17], s[12:15], s0 or byte 8.
+                    code.extend([0xf424_0406, if dynamic { 0 } else { (125 << 25) | 8 }]);
+                    code.push(vop1(1, 0, sgpr(17)));
+                    let shader = build_cs_with_table_entry(&code, false, Some((8, kind)), |_| {});
+                    assert_eq!(
+                        shader.slot_views.contains(&(1, 1)),
+                        hash != 0 && dynamic && kind == ResourceType::Srv,
+                        "{hash:016x} {kind:?} dynamic={dynamic}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
@@ -354,7 +378,7 @@ mod gpu {
             body.extend(mubuf(0x07, 1, 5, 12, true, 0));
             body.extend(mubuf(0x00, 0, 5, 12, true, 0));
             // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
-            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
                 assert_eq!(
                     lowered.typed_buffer_accesses,
                     [

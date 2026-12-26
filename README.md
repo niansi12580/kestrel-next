@@ -66,7 +66,9 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 **One launcher, one save.** For offline play, use **F10 → Cheats** in the regular desktop launcher. All effects start off. The first effect each session waits for a verified copy of the current on-disk saves in `save-backups/`. Browsing makes no backup. Confirmed training edits get a separate backup. [Tools, upgrades and restore instructions](STORY.md)
 
-**0.30.1:** On RX 7000 desktop systems running native Windows, this update addresses a driver timeout reported during the AudaCity escape after landing. It keeps the cables visible and does not turn off ray tracing or frame generation. In the phone gallery, 24 vehicle posters now show Chinese captions when you choose Simplified or Traditional Chinese. Other languages keep the original artwork.
+**0.30.2:** In **F10 → Engine**, click or drag a slider and release to confirm. Right-click or press Esc to cancel. **Reset** follows the game’s own value again. All 77 options retain their exact values and timing labels, with separate selectors for categories and presets.
+
+This update targets rear-bumper smearing and shadow flicker with FSR 3.1 frame generation, dark makeup on characters, and phone interruptions from auto repair. On native Windows desktop, it adds targeted draw ordering for RX 7000 cards and enables GPU fault breadcrumbs for diagnosis. You do not need to clear your shader cache.
 
 **Controls:** Adjust your current character’s training levels in **F10 → Cheats → Player → Training & limits**. Tap **F5** for independent trigger pressure, or press **G** to honk while driving. [Night vision and video playback options](STORY.md#night-vision-and-screen-color)
 
@@ -81,7 +83,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 | **Full AMD & NVIDIA support** | Built-in **AMD FSR 4.1.2 / 3.1.6**, **NVIDIA DLSS 4.5**, **Intel XeSS**, Frame Generation (with vehicle anti-ghosting), **NVIDIA Reflex**, and **AMD Anti-Lag 2**. |
 | **Ray tracing and indirect lighting** | With RT off, the renderer estimates indirect light in shadowed areas from the scene. If you started with RT off, restart after turning it back on. To disable the fallback for comparison, set both `KN_AMBIENT=0` and `KN_AMBIENT_SPECULAR=0` before launch. |
 | **True PC Mouse & Keyboard** | Crisp 1:1 mouse aim, **interactive world-map mouse drag & wheel zoom**, **mouse-wheel sniper scope zoom**, **true first-person driver cockpit view**, 4 independent FOV sliders (`80°–120°`), and automatic keyboard/controller button prompts. |
-| **`F10` Graphics Studio & PC Doctor** | Full mouse click & scroll menu with **4 one-click engine quality presets** (*Console Default / FPS Boost / PC High / PC Ultra+*), **77 categorized engine graphics options** (shadows, fog, water, draw distance), live **crowd & traffic density** sliders, and a one-click `doctor` PC health check. |
+| **`F10` Graphics Studio & PC Doctor** | Click, drag or scroll in the menu, with **4 one-click engine quality presets** (*Console Default / FPS Boost / PC High / PC Ultra+*), **77 categorized engine graphics options** (shadows, fog, water, draw distance), live **crowd & traffic density** sliders, and a one-click `doctor` PC health check. |
 | **Native OpenXR 6DoF VR** | Works with **Quest 2 / 3 / Pro**, **Pico**, and **SteamVR**: includes first-person **6DoF motion-tracked hands**, **independent right-hand gun aiming**, **4 stereo 3D modes**, and a **floating 3D HUD panel** (zero overhead in normal 2D play). |
 
 ---
@@ -105,7 +107,7 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 
 | Key | Action |
 | :--- | :--- |
-| **`F10`** | Open / close the **Live Settings Menu** (mouse click, scroll wheel, arrow keys, or `View + Menu` on controller) |
+| **`F10`** | Open / close the **Live Settings Menu** (click, drag sliders, scroll wheel, arrow keys, or `View + Menu` on controller) |
 | **`F9`** | Cycle **eagle + FPS → full performance HUD → hidden**. The counter uses output FPS while frame generation is active and native FPS otherwise. |
 | **`F7` / `V`** | Toggle first-person view (uses true driver cockpit camera inside vehicles) |
 | **`F8`** | Cycle vehicle camera auto-centering (*On / Auto Delay / Off*) |

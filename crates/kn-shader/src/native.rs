@@ -36,6 +36,7 @@
 //!             row (of a packed pair), u8 parameter slot, u8 flags (bit 0
 //!             flat, 1 linear, 3 fp16, 4 fp16 packed); E+0x124 u32 count
 //!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL
+//!     E+0x13c u32 CB_SHADER_MASK (four channel bits per logical MRT)
 //!     E+0x148 u32 export patch size (dwords), E+0x14c 8 patches, one per
 //!             MRT: u32 code offset (dwords, -1 none), then the export code
 //!             for each color format in 10 slots of 10 dwords (ZERO, 32_R,
@@ -104,6 +105,7 @@ const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
+const PS_CB_SHADER_MASK: usize = 0x13c;
 const PS_PATCH_SIZE: usize = 0x148;
 const PS_PATCHES: usize = 0x14c;
 const PATCH_SLOT_DWORDS: usize = 10;
@@ -267,10 +269,29 @@ pub enum StageIo {
         input_addr: u32,
         /// `DB_SHADER_CONTROL`: depth export, kill.
         db_shader_control: u32,
+        /// Four channel bits for each logical color target, before slot compaction.
+        cb_shader_mask: u32,
         patches: Vec<ExportPatch>,
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+}
+
+impl StageIo {
+    /// Bit i denotes logical SV_Target i. Only a hole before a live row
+    /// can put compact hardware color slots out of step with the signature.
+    pub(crate) fn sparse_color_rows(&self) -> Option<u8> {
+        let StageIo::Ps { cb_shader_mask, .. } = self else {
+            return None;
+        };
+        let mut rows = 0u8;
+        for i in 0..MRTS {
+            if (cb_shader_mask >> (4 * i)) & 0xf != 0 {
+                rows |= 1 << i;
+            }
+        }
+        (rows & rows.wrapping_add(1) != 0).then_some(rows)
+    }
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
@@ -660,6 +681,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        cb_shader_mask: u32_at(data, PS_CB_SHADER_MASK)?,
         patches,
     })
 }
@@ -719,4 +741,22 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_color_mask_is_separate_from_depth_control() {
+        let mut stage = vec![0; PS_PATCHES + MRTS * PATCH_BYTES];
+        stage[0x138..0x13c].copy_from_slice(&0x1000u32.to_le_bytes());
+        stage[0x13c..0x140].copy_from_slice(&0x8000_000fu32.to_le_bytes());
+        for patch in stage[PS_PATCHES..].chunks_exact_mut(PATCH_BYTES) {
+            patch[..4].fill(0xff);
+        }
+        let ps = ps_io(&stage, 0).unwrap();
+        assert_eq!(ps.sparse_color_rows(), Some(0x81));
+        assert!(matches!(ps, StageIo::Ps { db_shader_control: 0x1000, .. }));
+    }
 }

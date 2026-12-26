@@ -46,7 +46,7 @@ Manually save in offline free play. Open **F10 → Cheats → 3/9 Player → Tra
 | 2 Aim assist | Presets, strength, cone, range, turn rate, height, preference and input |
 | 3 Player | Training shortcut, regeneration, speed, jump, fall protection and invisibility |
 | 4 Wanted & AI | Clear or set stars, disable pursuit, change police or pedestrian reactions |
-| 5 Vehicle | Repair, protection, power, boost, stop, flip, tires and jump |
+| 5 Vehicle | Repair, auto repair, protection, power, boost, stop, flip, tires and jump. Auto repair pauses while you use the phone and checks for new damage or flat tires when you put it away. Use manual repair or wash for cosmetic issues. |
 | 6 World | Weather, time, speed, gravity, night vision, clear screen filter, lightning, traffic and crowds |
 | 7 Gear & garage | Cash, 91 weapon/item choices, 98 vehicle choices, wash and doors. The game may reject unavailable selections. |
 | 8 Travel | Launch, five session slots, undo last move, unstuck and confirmed ground at a nearby loaded waypoint (up to 90 m) |

@@ -17,6 +17,9 @@ mod deck;
 mod font;
 pub mod perf;
 mod pressure;
+mod slider;
+
+pub use slider::{Scale, Slider};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +34,10 @@ pub enum Tone {
     Value,
     /// A real two-state setting, not a multi-choice setting currently at "off".
     Switch(bool),
+    /// Graphic with its own hit extent, alongside a separate value caption.
+    Slider(Slider),
+    /// A muted source label, or a reset button for an explicit override.
+    Original { reset: bool },
     /// A value fixed elsewhere (by the environment).
     Fixed,
     /// "Takes effect at once".
@@ -378,7 +385,9 @@ fn tone(tone: Tone) -> [u8; 3] {
         Tone::Heading => [248, 250, 252],
         Tone::Text => [226, 232, 240],
         Tone::Dim => [158, 181, 201],
-        Tone::Value | Tone::Switch(true) => [126, 223, 244],
+        Tone::Value | Tone::Switch(true) | Tone::Slider(_) => [126, 223, 244],
+        Tone::Original { reset: false } => [137, 161, 182],
+        Tone::Original { reset: true } => [152, 221, 242],
         Tone::Switch(false) => [158, 181, 201],
         Tone::Fixed => [255, 176, 95],
         Tone::Now => [110, 231, 183],
@@ -413,6 +422,7 @@ fn chip_style(span: &Span, menu: bool) -> Option<ChipStyle> {
         Tone::BadgeNow => Some(ChipStyle::Pill { fill: [14, 52, 40], border: [26, 98, 74] }),
         Tone::BadgeLater => Some(ChipStyle::Pill { fill: [58, 40, 14], border: [112, 78, 24] }),
         Tone::BadgeFixed => Some(ChipStyle::Pill { fill: [44, 34, 62], border: [84, 64, 118] }),
+        Tone::Original { reset: true } => Some(ChipStyle::Pill { fill: [15, 42, 57], border: [43, 92, 112] }),
         Tone::ValueEdit => Some(ChipStyle::Pill { fill: [14, 78, 98], border: ACCENT_LEFT }),
         Tone::KeyCap => Some(ChipStyle::KeyCap),
         _ => None,
@@ -426,7 +436,7 @@ fn font_weight(tone: Tone, band: &Band) -> i32 {
             600
         }
         Tone::Text if *band == Band::Selected => 600,
-        Tone::Text | Tone::Dim | Tone::TabInactive | Tone::Rgb(_) => 400,
+        Tone::Text | Tone::Dim | Tone::TabInactive | Tone::Rgb(_) | Tone::Slider(_) | Tone::Original { .. } => 400,
     }
 }
 
@@ -918,8 +928,25 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
         let row_px_h = y1.saturating_sub(y0);
         let pad_y_chip = px(3);
 
+        let slider_row = menu && row.spans.iter().any(|s| matches!(s.tone, Tone::Slider(_)));
         let mut prepared = Vec::with_capacity(row.spans.len());
-        for span in &row.spans {
+        for (index, span) in row.spans.iter().enumerate() {
+            if let Tone::Slider(_) = span.tone {
+                prepared.push(PreparedSpan {
+                    column: span.column,
+                    tone: span.tone,
+                    chip: None,
+                    is_right: false,
+                    text_w: 0,
+                    text_h: 0,
+                    outer_w: px(u32::from(Slider::COLUMNS) * CELL_W),
+                    pad_x: 0,
+                    text_y0: y0,
+                    x0: 0,
+                    mask: Vec::new(),
+                });
+                continue;
+            }
             let chip = chip_style(span, menu);
             let render_text = if chip.is_some() { span.text.trim_matches(' ') } else { span.text.as_str() };
             if render_text.trim().is_empty() {
@@ -942,21 +969,41 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 (Band::Subhead { .. }, _) => 17,
                 (Band::Help | Band::Footer, _) => 18,
                 (_, Tone::BadgeNow | Tone::BadgeLater | Tone::BadgeFixed) => 17,
+                (_, Tone::Original { .. }) => 15,
+                (_, Tone::Value | Tone::ValueEdit | Tone::Fixed) if slider_row => 18,
                 _ => GLYPH_H,
             };
-            let text_h = px(em).max(1);
-            let text_y0 = y0 + row_px_h.saturating_sub(text_h) / 2;
+            let mut text_h = px(em).max(1);
             let weight = font_weight(span.tone, &row.band);
+            let raster = |h, limit| {
+                font::rasterize_span(render_text, limit, h, weight, is_zh_tw)
+                    .unwrap_or_else(|| {
+                        let zoom = if slider_row { h as f32 } else { em as f32 * look.scale };
+                        fallback_span_mask(render_text, limit, h, zoom / 20.)
+                    })
+            };
             let max_span_w = max_content_w.saturating_sub(pad_x + end_pad).max(1);
-            let (text_w, mask) = font::rasterize_span(render_text, max_span_w, text_h, weight, is_zh_tw)
-                .unwrap_or_else(|| fallback_span_mask(render_text, max_span_w, text_h, em as f32 * look.scale / 20.));
+            let (mut text_w, mut mask) = raster(text_h, max_span_w);
+            if slider_row {
+                // A long translation must never shift a slider under the mouse.
+                let here = px(look.margin + u32::from(span.column) * CELL_W);
+                let end = row.spans.get(index + 1).map_or(right_margin, |next| {
+                    px(look.margin + u32::from(next.column) * CELL_W).saturating_sub(px(7))
+                });
+                let limit = end.saturating_sub(here + pad_x + end_pad).max(1);
+                if text_w > limit {
+                    text_h = (text_h * limit / text_w).max(px(13)).max(1);
+                    (text_w, mask) = raster(text_h, limit);
+                }
+            }
+            let text_y0 = y0 + row_px_h.saturating_sub(text_h) / 2;
             if text_w == 0 {
                 continue;
             }
 
             let outer_w = text_w + pad_x + end_pad;
             let disp_w = kn_core::i18n::display_width(&span.text) as u32;
-            let is_right = span.column > 0 && u32::from(span.column) + disp_w >= u32::from(panel.columns);
+            let is_right = !slider_row && span.column > 0 && u32::from(span.column) + disp_w >= u32::from(panel.columns);
 
             prepared.push(PreparedSpan {
                 column: span.column,
@@ -1048,6 +1095,10 @@ fn raster_with_grid(panel: &Panel, look: Look) -> (Picture, PanelGrid) {
                 continue;
             }
             let chip_x1 = (p.x0 + p.outer_w).min(right_margin);
+            if let Tone::Slider(bar) = p.tone {
+                canvas.slider(look, bar, [p.x0, y0, chip_x1, y1], row.band == Band::Selected);
+                continue;
+            }
             let mut text_y = p.text_y0;
 
             if let Some(style) = p.chip {

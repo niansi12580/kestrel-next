@@ -1464,9 +1464,12 @@ extern "system" fn mnk_window_proc(
         // is off), route F10 mouse interactions directly and consume them.
         if enabled() || !super::mouse::mnk_enabled() {
             match message {
+                wm::WM_CANCELMODE | wm::WM_KILLFOCUS | wm::WM_CAPTURECHANGED | wm::WM_SIZE => {
+                    crate::settings::on_mouse_release(None);
+                }
                 wm::WM_MOUSEMOVE => {
                     if let Some((nx, ny)) = super::mouse::client_norm(hwnd, lparam) {
-                        crate::settings::on_mouse_move(nx, ny);
+                        crate::settings::on_mouse_motion(nx, ny, wparam & 1 != 0);
                     }
                     return 0;
                 }
@@ -1479,6 +1482,7 @@ extern "system" fn mnk_window_proc(
                     return 0;
                 }
                 wm::WM_LBUTTONUP => {
+                    crate::settings::on_mouse_release(super::mouse::client_norm(hwnd, lparam).map(|p| p.0));
                     LATCHED.fetch_and(!(1 << 1), Ordering::Relaxed);
                     SWALLOWED.fetch_and(!(1 << 1), Ordering::Relaxed);
                     return 0;

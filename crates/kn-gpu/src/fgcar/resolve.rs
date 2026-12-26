@@ -39,7 +39,7 @@ struct ResolveSettings {
     hud_in_picture: u32,
     zoom: f32,
     hold_rim: u32,
-    pad: u32,
+    chase_layer: u32,
 }
 const SETTINGS: u32 = (size_of::<ResolveSettings>() / 4) as u32;
 const _: () = assert!(size_of::<ResolveSettings>() == 80);
@@ -225,6 +225,7 @@ pub(crate) struct Frame<'a> {
     pub shadow_fix: bool,
     pub edge_fix: bool,
     pub hold_rim: bool,
+    pub chase_layer: bool,
 }
 
 pub(crate) struct Resolve {
@@ -344,7 +345,7 @@ impl Resolve {
                 hud_in_picture: u32::from(hud_in_picture),
                 zoom: frame_zoom,
                 hold_rim: u32::from(car_active && f.hold_rim && !hud_in_picture),
-                pad: 0,
+                chase_layer: u32::from(car_active && f.chase_layer && !hud_in_picture),
             };
 
             let held = shared.tables.take().ok_or("every resolve descriptor table is still in flight")?;

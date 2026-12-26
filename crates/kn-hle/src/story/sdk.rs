@@ -256,8 +256,13 @@ impl Game for Fiber<'_> {
                 for (i, word) in out.iter_mut().take(op.results()).enumerate() {
                     *word = result.add(i).read_unaligned();
                 }
-            } else if op == Op::IsPlayerOnline {
-                out[0] = 1;
+            } else if matches!(op, Op::IsPlayerOnline | Op::IsPedRunningMobilePhoneTask) {
+                out[0] = 1; // Defer automatic work when a guard cannot be read.
+            } else if matches!(
+                op,
+                Op::GetVehicleBodyHealth | Op::GetVehicleEngineHealth | Op::GetVehiclePetrolTankHealth
+            ) {
+                out[0] = u64::from(f32::NAN.to_bits()); // unknown, not a destroyed part
             } else if matches!(
                 op,
                 Op::CharacterRank | Op::GetAttributeRank | Op::GetPlayerIndex | Op::CharacterId

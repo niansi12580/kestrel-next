@@ -1339,16 +1339,44 @@ impl MeshCall {
     fn needs_wait(self, order_cable: bool) -> bool {
         order_cable && !matches!(self, Self::Direct(0) | Self::Indirect(0))
     }
+
+    fn needs_alpha_wait(self, order_alpha: bool) -> bool {
+        order_alpha && matches!(self, Self::Indirect(max) if max != 0)
+    }
 }
 
 /// At the last common preparation point, before the draw's own DRED
 /// marker. Record directly: this wait must not be merged with or removed
 /// by the title barrier optimizer.
 #[inline]
-pub(crate) fn before_mesh(list: &HostList, call: MeshCall, order_cable: bool) {
+pub(crate) fn before_mesh(list: &HostList, call: MeshCall, order_cable: bool, order_alpha: bool) {
     if call.needs_wait(order_cable) {
         record_cable_wait(list, call);
+    } else if call.needs_alpha_wait(order_alpha) {
+        record_alpha_wait(list);
     }
+}
+
+// Same shading-only UAV ordering as the cable path. No CPU wait, no
+// argument rewrite and no barrier for non-matching materials. The DRED
+// note here describes the barrier; the draw gets its own marker afterwards.
+fn record_alpha_wait(list: &HostList) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let text = || "RDNA3 alpha ordering before ExecuteIndirect".to_owned();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(text);
+        other_barrier(list);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_program(text);
+    record(&list.list7, &[CABLE_WAIT], &[]);
+    FIRST.call_once(|| {
+        tracing::info!(
+            frame = crate::frame::current(),
+            "RDNA3 alpha indirect barrier recorded: mesh + pixel UAV, draw retained (KN_RDNA3_ALPHA_INDIRECT)"
+        );
+    });
 }
 
 fn record_cable_wait(list: &HostList, call: MeshCall) {
@@ -2031,6 +2059,18 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_wait_is_indirect_only_and_not_a_global_draw_policy() {
+        for call in [MeshCall::Direct(0), MeshCall::Direct(1), MeshCall::Direct(65_535), MeshCall::Indirect(0)] {
+            assert!(!call.needs_alpha_wait(true));
+            assert!(!call.needs_alpha_wait(false));
+        }
+        for count in [1, 2, 128, u32::MAX] {
+            assert!(MeshCall::Indirect(count).needs_alpha_wait(true));
+            assert!(!MeshCall::Indirect(count).needs_alpha_wait(false));
+        }
+    }
 
     #[test]
     fn cable_barrier_excludes_unrelated_scopes_and_accesses() {

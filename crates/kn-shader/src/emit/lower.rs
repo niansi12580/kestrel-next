@@ -650,6 +650,8 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// Logical signature row for each hardware color export slot.
+    color_rows: [u8; 8],
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
@@ -2970,6 +2972,39 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
         .collect()
 }
 
+/// Hardware exports can be dense even when the material writes, for
+/// example, SV_Target0, 2 and 4. Match by the slot and row numbers, not
+/// declaration or instruction order. A subset, a dual-source blend, or
+/// a missing signature row is not enough evidence to change any export.
+fn color_rows(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [u8; 8] {
+    const DIRECT: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let Some(mut live) = stage.sparse_color_rows() else {
+        return DIRECT;
+    };
+    let mut slots = 0u16;
+    for e in exports {
+        if let Target::Color(n) = e.target {
+            if n >= 8 {
+                return DIRECT;
+            }
+            slots |= 1 << n;
+        }
+    }
+    if slots != (1 << live.count_ones()) - 1 {
+        return DIRECT;
+    }
+    let mut rows = DIRECT;
+    for dest in &mut rows[..live.count_ones() as usize] {
+        let row = live.trailing_zeros();
+        if !outputs.iter().any(|o| o.kind == 16 && o.row == Some(row)) {
+            return DIRECT;
+        }
+        *dest = row as u8;
+        live &= live - 1;
+    }
+    rows
+}
+
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
@@ -3465,6 +3500,7 @@ impl<'a> Lower<'a> {
             no_barrier,
             mesh_counts,
             alloc_region,
+            color_rows: color_rows(&x.native.io, &x.outputs, &x.io.exports),
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -8992,6 +9028,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // Bind the table entry as its own view so each out-of-range
+            // dword returns zero, including a load straddling the end.
+            if !matches!(addr, V::Const(_))
+                && super::by_hash::bounded_kernel(super::by_hash::current_hash())
+            {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -15142,10 +15185,13 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => {
+                    let row = *self.color_rows.get(usize::from(n)).ok_or("bad color export slot")?;
+                    outputs
+                        .iter()
+                        .position(|o| o.kind == 16 && o.row == Some(u32::from(row)))
+                        .map(|id| (id, ch))
+                }
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -16225,6 +16271,69 @@ mod rcp_tests {
 }
 
 #[cfg(test)]
+mod decoration_tests {
+    use super::*;
+
+    const DIRECT: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    fn route(mask: u32, rows: &[u8], slots: &[u8]) -> [u8; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: mask,
+            patches: vec![],
+        };
+        let outputs: Vec<_> = rows.iter().rev().map(|&n| SigElement {
+            name: "SV_Target".into(),
+            index: n.into(),
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(n.into()),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }).collect();
+        let exports: Vec<_> = [Target::Depth, Target::Null].into_iter()
+            .chain(slots.iter().rev().copied().map(Target::Color))
+            .map(|target| Export {
+                site: (0, 0),
+                target,
+                values: [None; 4],
+                compressed: false,
+                done: false,
+            }).collect();
+        color_rows(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn all_color_subsets_route_dense_slots_but_preserve_direct_exports() {
+        for bits in 0..=255u8 {
+            let rows: Vec<_> = DIRECT.into_iter().filter(|n| bits & (1 << n) != 0).collect();
+            let mask = rows.iter().fold(0u32, |m, &r| m | (1 << (r * 4 + r % 4)));
+            let n = rows.len();
+            assert_eq!(&route(mask, &rows, &DIRECT[..n])[..n], &rows, "mask {mask:#x}");
+            assert_eq!(route(mask, &rows, &rows), DIRECT, "mask {mask:#x}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_exports_are_not_partially_remapped() {
+        assert_eq!(route(0, &[0, 2], &[0, 1]), DIRECT);
+        assert_eq!(route(0xf, &[0, 1], &[0, 1]), DIRECT); // dual source
+        assert_eq!(route(0x8_0501, &[0, 2, 4], &[0, 1]), DIRECT); // subset
+        assert_eq!(route(0x8_0501, &[0, 2], &[0, 1, 2]), DIRECT); // missing row
+        assert_eq!(route(0x8_0501, &[0, 2, 4], &[0, 1, 4]), DIRECT); // mixed
+        assert_eq!(route(0x8_0501, &[0, 2, 4], &[0, 1, 2, 8]), DIRECT);
+        assert_eq!(color_rows(&StageIo::None, &[], &[]), DIRECT);
+        // Repeated stores and disabled signature rows do not consume slots.
+        assert_eq!(&route(0x8_0501, &DIRECT, &[1, 1, 0, 2])[..3], &[0, 2, 4]);
+    }
+}
+
+#[cfg(test)]
 mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -16439,6 +16548,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -16726,6 +16836,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -16822,6 +16933,7 @@ mod int_image_load_tests {
                 // PERSP_CENTER_ENA: i and j in v0 and v1.
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

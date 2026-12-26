@@ -3634,7 +3634,7 @@ impl State {
         }
         self.targets_used(list);
         if let Some(call) = call {
-            crate::barriers::before_mesh(list, call, p.order_cable);
+            crate::barriers::before_mesh(list, call, p.order_cable, p.order_alpha);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -7486,7 +7486,12 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program(|| {
+            // Reuse the pipeline already selected above. Do not touch
+            // GPU-owned argument memory just to produce diagnostics.
+            let counted = counter.is_some();
+            format!("indirect kind={kind} max={max} stride={stride} counted={counted} {}", p.name)
+        });
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,

@@ -217,6 +217,11 @@ bindings! {
     SetPedInfiniteAmmoClip 0x494358BE0455E1F9 set_ped_infinite_ammo_clip(p0: Entity, p1: bool) -> ();
     IsPedJumping 0xFF5F4068312543A6 is_ped_jumping(p0: Entity) -> bool;
     GetVehiclePedIsUsing 0xE5D157829F6B52FE get_vehicle_ped_is_using(p0: Entity, p1: bool) -> Entity;
+    IsPedRunningMobilePhoneTask 0x7D0DA88AD501AD08 is_ped_running_mobile_phone_task(p0: Entity, p1: bool) -> bool;
+    GetVehicleBodyHealth 0x81CC3E91BDEEC47A get_vehicle_body_health(p0: Entity) -> f32;
+    GetVehicleEngineHealth 0xBC4DDF7E6F240053 get_vehicle_engine_health(p0: Entity) -> f32;
+    GetVehiclePetrolTankHealth 0x92AF6741E1A564CA get_vehicle_petrol_tank_health(p0: Entity) -> f32;
+    IsVehicleTyreBurst 0x0522993D57192214 is_vehicle_tyre_burst(p0: Entity, p1: i32, p2: bool) -> bool;
     SetVehicleFixed 0x562E51A9867EED7D set_vehicle_fixed(p0: Entity) -> ();
     SetVehicleEngineHealth 0x74B9AB107423A466 set_vehicle_engine_health(p0: Entity, p1: f32) -> ();
     SetVehicleBodyHealth 0x0D73985FAA33551B set_vehicle_body_health(p0: Entity, p1: f32) -> ();

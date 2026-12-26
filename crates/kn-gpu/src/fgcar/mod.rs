@@ -10,6 +10,10 @@
 //!   shadow stays with the car while the road moves, so its edge is drawn twice
 //!   or missed at low frame rates. [`resolve`] leans toward the real frames at
 //!   this spot next to the car, adjusted for camera FOV zoom.
+//! - `KN_FG_CAR_LAYER` (FSR 3.1 proxy only): at speed, track the chassis
+//!   separately from the road. Use the two real HUD-free frames for agreement,
+//!   keep moving road detail where visible and reject other traffic. Uses the
+//!   existing mask and resolve; no additional passes or history images.
 //! - `KN_FG_EDGE_FIX` (`LARP_FG_EDGE_FIX` fallback): hands over smoothly to the
 //!   other real frame where one lookup approaches or leaves the screen (fixing
 //!   both the smeared edge band and the bottom-edge horizontal cutoff line),
@@ -38,6 +42,12 @@ impl Wanted {
     pub(crate) fn any(self) -> bool {
         self.car || self.edge
     }
+
+    // The chase resolve can terminate a pixel before the generic edge/HUD
+    // path. Never request it for a composited scene or a standalone pass.
+    fn permits_chase(self, proxy: bool, clean_scene: bool) -> bool {
+        self.car && !self.edge && proxy && clean_scene
+    }
 }
 
 pub(crate) fn on() -> bool {
@@ -53,6 +63,11 @@ pub(crate) fn edge_on() -> bool {
 pub(crate) fn shadow_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on() && switch("KN_FG_CAR_SHADOW", "car fix's shadow"))
+}
+
+fn chase_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("KN_FG_CAR_LAYER", "chase-layer resolve"))
 }
 
 pub(crate) fn wanted() -> Wanted {
@@ -165,6 +180,8 @@ impl State {
             return flight;
         }
         let shadow = shadow_on();
+        let clean_scene = inputs.hudless.is_some() || inputs.separate_ui_planes;
+        let chase_layer = wanted.permits_chase(hold_rim, clean_scene) && chase_on();
 
         let mut field_and_zoom: Option<(&ID3D12Resource, f32)> = None;
         if wanted.car {
@@ -190,6 +207,7 @@ impl State {
                     depth_inverted: inputs.depth_inverted,
                     reset: inputs.reset,
                     shadow,
+                    chase_layer,
                     fov: inputs.fov,
                 };
                 if let Ok((field, table, zoom)) = m.record(list, &mask_in).inspect_err(warn_mask) {
@@ -229,6 +247,7 @@ impl State {
                 reset: inputs.reset,
                 car_fix: wanted.car && field_and_zoom.is_some(),
                 hold_rim,
+                chase_layer,
                 shadow_fix: shadow,
                 edge_fix: wanted.edge,
             };
@@ -248,6 +267,29 @@ mod tests {
     fn as_half(x: f32) -> f32 {
         assert!(x >= 6.2e-5, "below the half floats' normal range");
         f32::from_bits((x.to_bits() + 0x1000) & !0x1fff)
+    }
+
+    #[test]
+    fn chase_requires_a_clean_proxy_without_edge_fade() {
+        let proxy = Wanted { car: true, edge: false };
+        assert!(proxy.permits_chase(true, true));
+        assert!(!proxy.permits_chase(false, true));
+        assert!(!proxy.permits_chase(true, false));
+        assert!(!Wanted { edge: true, ..proxy }.permits_chase(true, true));
+        assert!(!Wanted::default().permits_chase(true, true));
+    }
+
+    #[test]
+    fn proxy_field_distinguishes_traffic_from_the_bumper_and_its_rim() {
+        for size in [[640, 360], [2224, 1248], [1920, 1080], [3840, 2160], [4096, 4096]] {
+            let scale = size[0].max(size[1]) as f32;
+            let body = as_half(field_unit(size)) * scale;
+            let rim = as_half(zone_unit(size) * 0.48) * scale;
+            let traffic = -body;
+            assert!((-0.5..-0.4).contains(&traffic), "{size:?}");
+            assert!((0.47..0.485).contains(&rim), "{size:?}");
+            assert!((0.485..0.5).contains(&body), "{size:?}");
+        }
     }
 
     /// Stored as half floats, the field's levels still move no lookup

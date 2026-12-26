@@ -287,7 +287,8 @@ pub struct HostShader {
     /// view's size.
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
-    /// takes as a view's heap slot alone: it reads the view's descriptor as
+    /// takes as a view's heap slot alone: it needs bounds on a kernel
+    /// read, reads the view's descriptor as
     /// numbers (its size), or reads or writes the view through a handle that
     /// is no raw shader view's. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches

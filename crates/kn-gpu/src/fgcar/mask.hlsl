@@ -32,10 +32,12 @@ cbuffer Settings : register(b0)
     float ZoneUnit;       // one pixel: the zone is 0.26 to 0.38 of it, for its weight
     uint ShadowZone;      // 1: mark the shadow's zone
     float Zoom;           // from the previous frame to this: the field of view's change (1 none)
+    uint ChaseLayer;      // 1: proxy only, track the car separately from the road
 }
 
 // The zoom, 16 bits in the field's row 0 (x, highest first, 0 or Unit), for
-// downstream passes; it covers 1 +- ZoomRange.
+// downstream passes; it covers 1 +- ZoomRange. The proxy consumes Zoom
+// directly from its constant buffer and reuses these reserved texels instead.
 static const uint ZoomBits = 16;
 static const float ZoomRange = 0.1f;
 
@@ -90,11 +92,16 @@ static const float UnderLeastRoadPx = 12.0f;
 static const float UnderStillShare = 0.2f;
 
 // A pixel's motion between real frames, in render pixels.
-float MotionPx(int2 p)
+float2 MotionVectorPx(int2 p)
 {
     const float2 toVectors = float2(VectorsSize) / float2(RenderSize);
     const uint2 v = min(uint2((float2(p) + 0.5f) * toVectors), VectorsSize - 1);
-    return length(Motion.Load(int3(v, 0)) * MotionScale / toVectors);
+    return Motion.Load(int3(v, 0)) * MotionScale / toVectors;
+}
+
+float MotionPx(int2 p)
+{
+    return length(MotionVectorPx(p));
 }
 
 bool NoBox(uint4 box) { return box.x > box.z || box.y > box.w; }
@@ -102,8 +109,13 @@ bool NoBox(uint4 box) { return box.x > box.z || box.y > box.w; }
 // The road's motion just under the car, in render pixels: 0 without a box.
 float RoadMotionPx(uint4 box)
 {
-    const int2 under = int2((box.x + box.z) / 2, min(box.w + uint(BelowShare * float(RenderSize.y)) + 2, RenderSize.y - 1));
-    return NoBox(box) ? 0.0f : MotionPx(under);
+    float road = 0.0f;
+    if (!NoBox(box))
+    {
+        const int2 under = int2((box.x + box.z) / 2, min(box.w + uint(BelowShare * float(RenderSize.y)) + 2, RenderSize.y - 1));
+        road = MotionPx(under);
+    }
+    return road;
 }
 
 // How far below the body the strip reaches, in render pixels.
@@ -142,7 +154,7 @@ static const int Slack = 8;
 
 bool MarkedAt(int2 q, bool previous)
 {
-    return previous ? MarkBefore.Load(int3(q, 0)) != 0 : Mark[q] != 0;
+    return previous ? MarkBefore.Load(int3(q, 0)) == 1u : Mark[q] == 1u;
 }
 
 // The strip's weight at p (0 none), from the nearest marked pixel above in
@@ -150,15 +162,15 @@ bool MarkedAt(int2 q, bool previous)
 float StripWeight(int2 p, uint4 box, int below, int side, bool previous)
 {
     const float span = float(max(below - Dilate, 1));
-    const int step = max(1, side / 8);
+    const int step = max(1, side >> 3);
     const int least = int(box.x) - Dilate - Slack;
     const int most = int(box.z) + Dilate + Slack;
-    const int taps = side / step;
+    const int taps = int(uint(side) / uint(step));
     float best = 0.0f;
     // From the middle out (0, 1, -1, 2, ...): the nearer columns weigh most and cut the search short.
     for (int j = 0; j <= 2 * taps; ++j)
     {
-        const int k = ((j & 1) != 0 ? (j + 1) / 2 : -(j / 2)) * step;
+        const int k = ((j & 1) != 0 ? ((j + 1) >> 1) : -(j >> 1)) * step;
         const int x = p.x + k;
         const float across = 1.0f - float(abs(k)) / float(side + 1);
         if (x < max(least, 0) || x > min(most, int(RenderSize.x) - 1) || across <= best)
@@ -180,7 +192,7 @@ float StripWeight(int2 p, uint4 box, int below, int side, bool previous)
 
 bool Held(int2 p)
 {
-    return BeforeValid != 0 && MarkBefore.Load(int3(p, 0)) != 0 && MotionPx(p) <= HeldPx + ZoomPx(p);
+    return BeforeValid != 0 && MarkBefore.Load(int3(p, 0)) == 1u && MotionPx(p) <= HeldPx + ZoomPx(p);
 }
 
 bool Candidate(uint2 p)
@@ -324,6 +336,62 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 
 #elif PASS == 4
 
+// The proxy owns this private field (not an SDK distortion texture). Its
+// resolve already excludes the first 16 texels. Export the box, the body's
+// residual translation and a road sample there, once per frame, not per
+// display pixel. Zero extent or an invalid motion fit disables reconstruction.
+void ChaseInfo(uint index, uint4 box, out float2 info)
+{
+    info = 0.0f;
+    if (BeforeValid == 0 || index >= 4)
+        return;
+    const float2 origin = float2(box.xy);
+    const float2 extent = float2(box.zw - box.xy) + 1.0f;
+    if (index < 2)
+    {
+        info = index == 0 ? origin : extent;
+        return;
+    }
+    if (index == 2)
+    {
+        // Motion points current -> previous. Avoid wheels and the bottom
+        // rows: these are precisely where road vectors leak into the car.
+        float2 sum = 0.0f;
+        uint count = 0;
+        [loop]
+        for (uint i = 0u; i < 15u; ++i)
+        {
+            const float2 st = float2(0.20f + 0.15f * (i % 5u), 0.35f + 0.13f * (i / 5u));
+            const int2 q = int2(origin + extent * st);
+            const float2 mv = MotionVectorPx(q);
+            const float2 radial = (float2(q) + 0.5f - 0.5f * float2(RenderSize)) * (1.0f / Zoom - 1.0f);
+            const float2 residual = mv - radial;
+            if (Mark[q] == 1u && Vehicle(q) && (StencilAt(q) & SeedMask) != 0x41u
+                && dot(residual, residual) <= HeldPx * HeldPx)
+            {
+                const int2 old = q + int2(round(mv));
+                if (all(old >= 0) && all(old < int2(RenderSize)) && MarkBefore.Load(int3(old, 0)) == 1u)
+                {
+                    sum += residual;
+                    ++count;
+                }
+            }
+        }
+        // A half-float sentinel outside HeldPx selects the old resolve.
+        info = count >= 3 ? sum / float(max(count, 1u)) : float2(65504.0f, 65504.0f);
+        return;
+    }
+    // Sample below the wheels. A passing vehicle or a missing vector at
+    // one tap must not make the guard flicker on and off.
+    const float y = float(box.w) + max(0.03f * float(RenderSize.y), 0.15f * extent.y) + 2.0f;
+    if (y >= float(RenderSize.y))
+        return;
+    const float2 a = MotionVectorPx(int2(origin.x + 0.24f * extent.x, y));
+    const float2 b = MotionVectorPx(int2(origin.x + 0.50f * extent.x, y));
+    const float2 c = MotionVectorPx(int2(origin.x + 0.76f * extent.x, y));
+    info = max(min(a, b), min(max(a, b), c));
+}
+
 [numthreads(8, 8, 1)]
 void main(uint2 p : SV_DispatchThreadID)
 {
@@ -332,6 +400,20 @@ void main(uint2 p : SV_DispatchThreadID)
         Nearest[uint2(0, 0)] = 0;
     if (any(p >= RenderSize))
         return;
+    const uint4 box = LoadBox();
+    if (ChaseLayer != 0 && NoBox(box))
+    {
+        Field[p] = 0.0f;
+        return;
+    }
+    [branch]
+    if (ChaseLayer != 0 && p.y == 0 && p.x < ZoomBits)
+    {
+        float2 info;
+        ChaseInfo(p.x, box, info);
+        Field[p] = info;
+        return;
+    }
     bool now = false;
     bool before = false;
     const int2 last = int2(RenderSize) - 1;
@@ -340,11 +422,10 @@ void main(uint2 p : SV_DispatchThreadID)
         for (int x = -Dilate; x <= Dilate; ++x)
         {
             const int2 q = clamp(int2(p) + int2(x, y), int2(0, 0), last);
-            now = now || Mark[q] != 0;
-            before = before || (BeforeValid != 0 && MarkBefore.Load(int3(q, 0)) != 0);
+            now = now || Mark[q] == 1u;
+            before = before || (BeforeValid != 0 && MarkBefore.Load(int3(q, 0)) == 1u);
         }
     }
-    const uint4 box = LoadBox();
     const int below = BelowPx(box);
     const int side = clamp(int(SideShare * float(below)), SideLeastPx, SideMostPx);
     const bool body = now;
@@ -385,6 +466,19 @@ void main(uint2 p : SV_DispatchThreadID)
         field.y = body || now ? (body ? Unit : StripLevel(weightNow, false)) : 0.0f;
     else
         field.y = bodyBefore ? Unit : (before ? StripLevel(weightBefore, false) : 0.0f);
+    if (ChaseLayer != 0)
+    {
+        // Preserve the old (>0.47) body test. Resolve can additionally tell
+        // actual coverage (0.49) from dilation (0.48) and traffic (-0.49).
+        if (body && Mark[p] != 1u)
+            field.x = ZoneUnit * 0.48f;
+        if (bodyBefore && MarkBefore.Load(int3(p, 0)) != 1u)
+            field.y = ZoneUnit * 0.48f;
+        if (Mark[p] == 2u)
+            field.x = -Unit;
+        if (BeforeValid != 0 && MarkBefore.Load(int3(p, 0)) == 2u)
+            field.y = -Unit;
+    }
     if (p.y == 0 && p.x < ZoomBits)
         field = float2(((ZoomCode() >> (ZoomBits - 1 - p.x)) & 1u) != 0 ? Unit : 0.0f, 0.0f);
     Field[p] = field;
@@ -434,11 +528,20 @@ void main(uint2 p : SV_DispatchThreadID)
     if (any(p >= RenderSize))
         return;
     const uint4 box = LoadBox();
-    if (NoBox(box) || p.x < box.x || p.x > box.z || p.y < (box.y + box.w) / 2 || int(p.y) > int(box.w) + BelowPx(box))
+    if (NoBox(box))
         return;
-    if (Mark[p] != 0)
+    // All spreading and box reduction have finished. Code 2 is excluded
+    // from seeds, coverage and the next frame's history of the player.
+    if (ChaseLayer != 0 && Mark[p] == 0u && Vehicle(int2(p)))
+        Mark[p] = 2u;
+    if (p.x < box.x || p.x > box.z || p.y < (box.y + box.w) / 2 || int(p.y) > int(box.w) + BelowPx(box))
+        return;
+    if (Mark[p] == 1u)
         return;
     // Whatever its motion vectors say: the title may give them none.
+    // A passing pedestrian does not belong to the underside of the car.
+    if (ChaseLayer != 0 && (StencilAt(int2(p)) & SeedMask) == 0x41u)
+        return;
     const uint nearest = Nearest[uint2(0, 0)];
     if (nearest != 0 && Vehicle(int2(p)))
     {
@@ -450,6 +553,8 @@ void main(uint2 p : SV_DispatchThreadID)
             return;
         }
     }
+    if (ChaseLayer != 0 && Mark[p] == 2u)
+        return;
     const float road = RoadMotionPx(box);
     if (road >= UnderLeastRoadPx && MotionPx(int2(p)) <= max(StillPx, UnderStillShare * road) + ZoomPx(int2(p)))
         Mark[p] = 1u;
