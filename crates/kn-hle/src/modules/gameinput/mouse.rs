@@ -1154,6 +1154,9 @@ pub fn handle_window_message(
     }
 
     let menu_open = crate::settings::is_open();
+    if menu_open && matches!(message, wm::WM_CANCELMODE | wm::WM_KILLFOCUS | wm::WM_CAPTURECHANGED | wm::WM_SIZE) {
+        crate::settings::on_mouse_release(None);
+    }
     let map_open = !menu_open && mousehook::is_map_active();
     let release_ui = menu_open || (map_open && !crate::mapmouse::wheel_only());
     if release_ui {
@@ -1192,7 +1195,7 @@ pub fn handle_window_message(
             if menu_open
                 && let Some((nx, ny)) = client_norm(hwnd, lparam)
             {
-                crate::settings::on_mouse_move(nx, ny);
+                crate::settings::on_mouse_motion(nx, ny, wparam & 1 != 0);
                 return true;
             }
             false
@@ -1221,6 +1224,9 @@ pub fn handle_window_message(
             super::pressure::active()
         }
         wm::WM_LBUTTONUP => {
+            if menu_open {
+                crate::settings::on_mouse_release(client_norm(hwnd, lparam).map(|p| p.0));
+            }
             MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
             F10_SWALLOW_MB.fetch_and(!MB_LEFT, Ordering::Relaxed);
             menu_open || super::pressure::active()

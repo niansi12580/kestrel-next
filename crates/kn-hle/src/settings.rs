@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicUsize, 
 use kn_game::hooks::SettingsManager;
 use kn_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub(crate) use menu::{on_mouse_motion, on_mouse_release};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_state, is_open, on_mouse_click, on_mouse_move, on_mouse_right_click, on_mouse_wheel,

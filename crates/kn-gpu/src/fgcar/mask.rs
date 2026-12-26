@@ -55,9 +55,10 @@ struct Settings {
     zone_unit: f32,
     shadow_zone: u32,
     zoom: f32,
+    chase_layer: u32,
 }
 const SETTINGS: u32 = (size_of::<Settings>() / 4) as u32;
-const _: () = assert!(size_of::<Settings>() == 60);
+const _: () = assert!(size_of::<Settings>() == 64);
 
 struct Shared {
     root: ID3D12RootSignature,
@@ -214,6 +215,7 @@ pub(crate) struct Inputs<'a> {
     pub reset: bool,
     /// Also mark the zone where the car's shadow can fall.
     pub shadow: bool,
+    pub chase_layer: bool,
     /// Vertical field of view, in radians.
     pub fov: f32,
 }
@@ -346,6 +348,7 @@ impl Mask {
             zone_unit: super::zone_unit(f.render),
             shadow_zone: u32::from(f.shadow),
             zoom: frame_zoom,
+            chase_layer: u32::from(f.chase_layer),
         };
 
         let held = shared.tables.take().ok_or("every descriptor table is still named by a list in flight")?;

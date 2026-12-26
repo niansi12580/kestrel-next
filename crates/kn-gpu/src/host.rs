@@ -2544,6 +2544,9 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!("DRED enabled before device creation: breadcrumbs, program markers and page faults");
+            } else {
+                tracing::warn!("DRED settings unavailable; queued work is not a GPU stop marker");
             }
         }
         // With VR output (`KN_VR=1`): on the adapter the headset's
@@ -3625,8 +3628,16 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match kn_core::env_var("KN_D3D12_DRED") {
-        Ok(raw) if !raw.trim().is_empty() => match parse_switch(Some(&raw)) {
+    *ON.get_or_init(|| {
+        desktop_dred(kn_core::env_var("KN_D3D12_DRED").ok().as_deref(), on_wine(), crate::vr::enabled())
+    })
+}
+
+// Enabled by default on native Windows desktop only. An explicit
+// value still wins. This does not enable the debug layer or GPU validation.
+fn desktop_dred(raw: Option<&str>, wine: bool, vr: bool) -> bool {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => match parse_switch(Some(raw)) {
             Ok(on) => on,
             Err(other) => {
                 tracing::warn!(
@@ -3637,8 +3648,20 @@ pub(crate) fn dred_on() -> bool {
                 true
             }
         },
-        _ => false,
-    })
+        _ => !wine && !vr,
+    }
+}
+
+#[test]
+fn desktop_dred_default_and_one_run_overrides() {
+    assert!(desktop_dred(None, false, false));
+    assert!(desktop_dred(Some(" "), false, false));
+    assert!(!desktop_dred(None, true, false));
+    assert!(!desktop_dred(None, false, true));
+    assert!(!desktop_dred(Some("0"), false, false));
+    assert!(!desktop_dred(Some(" off "), false, false));
+    assert!(desktop_dred(Some("1"), false, true));
+    assert!(desktop_dred(Some("on"), true, false));
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -11315,7 +11338,16 @@ impl Host {
                             .collect()
                     });
                     if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
+                        let at = done as usize;
+                        let hint = adjacent_marker(history, &markers, at).unwrap_or("unresolved");
+                        tracing::error!(
+                            done,
+                            count = p.BreadcrumbCount,
+                            op = history[at].0,
+                            marker = %hint,
+                            "DRED partial progress: location only, not attribution"
+                        );
+                        text.push_str(&in_flight(history, &markers, at));
                     } else if let Some(r) = run {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
@@ -17710,6 +17742,40 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
+/// A marker is meaningful only at the next command. An intervening
+/// command, a missing note or an unstarted list must not inherit a label.
+fn adjacent_marker<'a>(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    markers: &'a [(u32, String)],
+    at: usize,
+) -> Option<&'a str> {
+    if at >= history.len() || history[at] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+        return None;
+    }
+    let previous = at.checked_sub(1)?;
+    if history[previous] != D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+        return None;
+    }
+    markers.iter().find(|(n, _)| *n as usize == previous).map(|(_, s)| s.as_str())
+}
+
+#[test]
+fn dred_partial_progress_never_borrows_across_a_barrier() {
+    let mark = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    let wait = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+    let draw = D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+    let history = [mark, wait, mark, draw, wait, draw];
+    let notes = [(0, "alpha order".into()), (2, "indirect alpha".into())];
+    assert_eq!(adjacent_marker(&history, &notes, 1), Some("alpha order"));
+    assert_eq!(adjacent_marker(&history, &notes, 3), Some("indirect alpha"));
+    for at in [0, 2, 4, 5, 6, usize::MAX] {
+        assert_eq!(adjacent_marker(&history, &notes, at), None);
+    }
+    assert_eq!(adjacent_marker(&history, &[], 3), None);
+    assert_eq!(adjacent_marker(&[mark, mark, draw], &notes, 1), None);
+    assert!(!in_flight(&history, &notes, 5).contains("indirect alpha"));
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
@@ -17738,11 +17804,7 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             continue;
         }
         shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
+        let marker = adjacent_marker(history, markers, i).unwrap_or("no marker");
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
         // The pixel program of the command the list stopped at, for the learned list
         // (`shader_cache::learn_from_removal`).

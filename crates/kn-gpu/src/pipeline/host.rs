@@ -526,6 +526,8 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     /// Runtime ordering only; not part of the serialized PSO or its cache identity.
     pub(crate) order_cable: bool,
+    /// Only indirect calls of the monitored alpha-tested mesh, not direct draws.
+    pub(crate) order_alpha: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -844,6 +846,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 order_cable: false,
+                order_alpha: false,
                 pso,
                 root,
                 stages: bound,
@@ -916,6 +919,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 order_cable: order_cable(&ms.hash, pixel),
+                order_alpha: order_alpha(&ms.hash, pixel),
                 pso,
                 root,
                 stages: bound,
@@ -1037,6 +1041,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             order_cable: false,
+            order_alpha: false,
             pso,
             root,
             stages: bound,
@@ -1280,6 +1285,21 @@ fn cable_pair(mesh: &str, pixel: Option<&str>) -> bool {
 fn order_cable(mesh: &str, pixel: Option<&str>) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     cable_pair(mesh, pixel) && *ENABLED.get_or_init(|| cable_switch("KN_RDNA3_CABLE_BARRIER"))
+}
+
+// This pair has been seen on partially completed RX 7900 indirect lists.
+// Presence in a queued list alone is not proof of a hang. Keep all draws
+// and their raster state; only the runtime order of this pair is changed.
+const ALPHA_MESH: &str = "4e12d1e7c112dfc2";
+const ALPHA_PIXEL: &str = "a5650efaef2741c6";
+
+fn alpha_pair(mesh: &str, pixel: Option<&str>) -> bool {
+    mesh == ALPHA_MESH && pixel == Some(ALPHA_PIXEL)
+}
+
+fn order_alpha(mesh: &str, pixel: Option<&str>) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    alpha_pair(mesh, pixel) && *ENABLED.get_or_init(|| cable_switch("KN_RDNA3_ALPHA_INDIRECT"))
 }
 
 fn cable_rasterizer(
@@ -1619,6 +1639,23 @@ mod cache_tests {
         for off in ["0", "OFF", " no ", "false", "unknown"] {
             assert!(!cable_policy(navi31, false, false, Some(off)));
         }
+    }
+
+    #[test]
+    fn alpha_barrier_is_disjoint_from_cables_and_neighbouring_materials() {
+        let ms = "4e12d1e7c112dfc2";
+        let ps = Some("a5650efaef2741c6");
+        assert!(alpha_pair(ms, ps));
+        assert!(!alpha_pair(ms, None));
+        assert!(!alpha_pair(ms, Some("a5650efaef2741c7")));
+        assert!(!alpha_pair("4e12d1e7c112dfc3", ps));
+        assert!(!alpha_pair(CABLE_MESH, Some(CABLE_PIXEL)));
+        assert!(!cable_pair(ms, ps));
+        let r = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..Default::default()
+        };
+        assert_eq!(cable_rasterizer(r, ms, ps, true), r);
     }
 
     #[test]

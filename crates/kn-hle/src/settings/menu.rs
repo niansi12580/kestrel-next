@@ -2,11 +2,15 @@
 //! d-pad or left stick, A and B and the shoulders, by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys, or directly with the mouse
 //! (hover to select rows, click tabs, left/right-click rows to step values,
-//! and scroll wheel to move through the list). While it is open, and until
+//! drag engine sliders and scroll the wheel to move through the list). While it is open, and until
 //! closing inputs are let go after it closes (bounded by [`SWALLOW_MAX`]),
 //! the title is given no pad or keyboard input. Drawn by `kn_gpu::overlay`.
 
-use std::sync::atomic::Ordering;
+mod sliders;
+#[cfg(test)]
+mod slider_tests;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use kn_game::settings::{EngineGroup, Page, Target, When};
@@ -85,6 +89,10 @@ const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
 const WHEEL_DETENT: i32 = 120;
+
+// Focus, capture and size messages can be sent synchronously by Win32
+// during an unrelated settings change. Never re-enter STATE on those paths.
+static CANCEL_DRAG: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuTab {
@@ -750,6 +758,8 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default for `Opt`, or choice index for `Control` / `EngineTool`).
     edit: Option<usize>,
+    /// Mouse-only slider preview, committed once on release.
+    drag: Option<sliders::Drag>,
     /// Active subsystem filter index on [`MenuTab::Untested`] (`0` = All).
     engine_filter: usize,
     /// Last applied preset index on [`MenuTab::Untested`] (`0` = Custom / Current).
@@ -840,8 +850,8 @@ fn item_current_index(s: &State, item: Item) -> usize {
 fn item_env_lock(s: &State, item: Item) -> Option<(&'static str, String)> {
     match item {
         Item::Opt(o) => {
-            let var = s.opts[o].def.env?;
             let (text, _) = s.opts[o].env.as_ref()?;
+            let var = s.opts[o].def.env.unwrap_or(s.opts[o].def.key);
             Some((var, text.clone()))
         }
         Item::Control(c) => c.env_lock(s),
@@ -934,12 +944,26 @@ pub fn is_open() -> bool {
 
 /// Hovering over the F10 settings overlay highlights/selects the hovered row.
 pub fn on_mouse_move(nx: f32, ny: f32) {
+    on_mouse_motion(nx, ny, false);
+}
+
+/// The Win32 button mask also cancels a lost release outside the window.
+pub(crate) fn on_mouse_motion(nx: f32, ny: f32, held: bool) {
     if !is_open() {
         return;
     }
-    let Some(layout) = overlay::middle_layout() else {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if !s.menu.open {
         return;
-    };
+    }
+    if s.menu.drag.is_some() {
+        if sliders::motion(&mut s.menu, nx, held && !CANCEL_DRAG.load(Ordering::Acquire)) {
+            show(s);
+        }
+        return;
+    }
+    let Some(layout) = overlay::middle_layout() else { return };
     let Some((u, v)) = layout.panel_uv(nx, ny) else {
         return;
     };
@@ -953,11 +977,7 @@ pub fn on_mouse_move(nx: f32, ny: f32) {
         return;
     }
     let slot = row_idx - FIRST_ITEM_ROW;
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else {
-        return;
-    };
-    if !s.menu.open || s.menu.edit.is_some() {
+    if s.menu.edit.is_some() {
         return;
     }
     let page = s.menu.page;
@@ -971,7 +991,34 @@ pub fn on_mouse_move(nx: f32, ny: f32) {
     }
 }
 
+/// None is a lost pointer/focus, never an implicit commit.
+pub(crate) fn on_mouse_release(x: Option<f32>) {
+    if !is_open() {
+        return;
+    }
+    let Some(nx) = x else {
+        CANCEL_DRAG.store(true, Ordering::Release);
+        return;
+    };
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if s.menu.open && s.menu.drag.is_some() {
+        if CANCEL_DRAG.swap(false, Ordering::AcqRel) {
+            s.menu.drag = None;
+        } else {
+            sliders::release(s, nx);
+        }
+        show(s);
+    }
+}
+
 fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, ny: f32) -> bool {
+    // A new press also abandons any unpaired mouse-down outside the window.
+    let cancelled = s.menu.drag.take().is_some();
+    handle_press(s, layout, nx, ny) || cancelled
+}
+
+fn handle_press(s: &mut State, layout: &MiddleLayout, nx: f32, ny: f32) -> bool {
     let Some((u, v)) = layout.panel_uv(nx, ny) else {
         return false;
     };
@@ -1026,9 +1073,12 @@ fn handle_mouse_click_in_layout(s: &mut State, layout: &MiddleLayout, nx: f32, n
             return false;
         };
 
+        if let Some(changed) = sliders::press(s, layout, row_idx, item, u) {
+            return changed;
+        }
         if s.menu.edit.is_some() {
             if s.menu.cursor[page] == target {
-                if let Some(vspan) = layout
+                if page != MenuTab::Untested as usize && let Some(vspan) = layout
                     .grid
                     .spans
                     .get(row_idx)
@@ -1101,6 +1151,7 @@ pub fn on_mouse_click(nx: f32, ny: f32) {
     if !s.menu.open {
         return;
     }
+    CANCEL_DRAG.store(false, Ordering::Release);
     if handle_mouse_click_in_layout(s, &layout, nx, ny) && s.menu.open {
         show(s);
     }
@@ -1119,7 +1170,7 @@ pub fn on_mouse_right_click() {
     if !s.menu.open {
         return;
     }
-    if s.menu.edit.is_some() {
+    if s.menu.drag.take().is_some() || s.menu.edit.is_some() {
         s.menu.edit = None;
         s.menu.note = None;
         show(s);
@@ -1135,7 +1186,7 @@ pub fn on_mouse_right_click() {
 }
 
 fn apply_mouse_wheel_steps(s: &mut State, steps: i32) -> bool {
-    if steps == 0 || !s.menu.open {
+    if steps == 0 || !s.menu.open || s.menu.drag.is_some() {
         return false;
     }
     if s.menu.edit.is_some() {
@@ -1272,6 +1323,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
+    if s.menu.drag.is_some() && CANCEL_DRAG.swap(false, Ordering::AcqRel) {
+        s.menu.drag = None;
+        show(s);
+    }
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -1309,6 +1364,7 @@ fn close(s: &mut State) {
     s.menu.story.show_story(false);
     s.menu.story.disarm();
     s.menu.open = false;
+    s.menu.drag = None;
     s.menu.wheel_accum = 0;
     super::set_menu_open(false);
     s.menu.edit = None;
@@ -1324,6 +1380,12 @@ fn close(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.drag.is_some() {
+        if act & BACK != 0 {
+            s.menu.drag = None;
+        }
+        return;
+    }
     let page = s.menu.page;
     let list = items_on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
@@ -1334,7 +1396,9 @@ fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = item_choice_count(s, item).max(1);
-        if act & (UP | LEFT) != 0 {
+        if page == MenuTab::Untested as usize && matches!(act & DIRECTIONS, LEFT | RIGHT) {
+            s.menu.edit = Some(sliders::nudge(s, item, e, act & RIGHT != 0));
+        } else if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
@@ -1543,6 +1607,7 @@ fn option_tone(opt: &super::Opt) -> Tone {
 fn build_panel(s: &State) -> Panel {
     let page = s.menu.page.min(s.menu.pages() - 1);
     let story = s.menu.story.snapshot();
+    let engine = page == MenuTab::Untested as usize;
     let list = items_on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1579,15 +1644,18 @@ fn build_panel(s: &State) -> Panel {
     rows.push(row(Band::Title, title));
     let counter = format!("{}/{}", if list.is_empty() { 0 } else { at + 1 }, list.len());
     let counter_w = kn_core::i18n::display_width(&counter) as u16;
-    rows.push(row(
-        Band::Subhead { first: top, visible: VISIBLE, total: list.len() },
-        vec![
-            span(LABEL_AT, kn_core::i18n::text("menu.column.item"), Tone::Dim),
-            span(VALUE_AT, kn_core::i18n::text("menu.column.value"), Tone::Dim),
-            span(WHEN_AT, kn_core::i18n::text("menu.column.when"), Tone::Dim),
-            span(COLUMNS.saturating_sub(counter_w), counter, Tone::Dim),
-        ],
-    ));
+    let mut headings = vec![span(LABEL_AT, kn_core::i18n::text("menu.column.item"), Tone::Dim)];
+    let value_at = if engine {
+        let key = if s.menu.drag.is_some() { "menu.slider.release" } else { "menu.slider.hint" };
+        headings.push(span(sliders::TRACK, kn_core::i18n::text(key), Tone::Dim));
+        sliders::READOUT
+    } else {
+        VALUE_AT
+    };
+    headings.push(span(value_at, kn_core::i18n::text("menu.column.value"), Tone::Dim));
+    headings.push(span(WHEN_AT, kn_core::i18n::text("menu.column.when"), Tone::Dim));
+    headings.push(span(COLUMNS.saturating_sub(counter_w), counter, Tone::Dim));
+    rows.push(row(Band::Subhead { first: top, visible: VISIBLE, total: list.len() }, headings));
     let label_max = (VALUE_AT - LABEL_AT - 2) as usize;
     let value_max = (WHEN_AT - VALUE_AT) as usize;
     for slot in 0..VISIBLE {
@@ -1596,6 +1664,10 @@ fn build_panel(s: &State) -> Panel {
             continue;
         };
         let selected = top + slot == at;
+        if engine {
+            rows.push(sliders::engine_row(s, item, selected));
+            continue;
+        }
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         match item {
             Item::Opt(o) => {
@@ -1714,34 +1786,7 @@ fn build_panel(s: &State) -> Panel {
                     ],
                 ));
             }
-            Item::EngineTool(tool) => {
-                let mut spans = vec![span(
-                    LABEL_AT,
-                    fit_cols(tool.label(), label_max),
-                    label_tone,
-                )];
-                if let Some(e) = s.menu.edit.filter(|_| selected) {
-                    let val = fit_cols(
-                        &tool.display_choice_at(s, e),
-                        value_max.saturating_sub(4),
-                    );
-                    spans.push(span(VALUE_AT, format!("‹ {val} ›"), Tone::ValueEdit));
-                } else {
-                    let cur = tool.current_index(s);
-                    let val = fit_cols(&tool.display_choice_at(s, cur), value_max);
-                    spans.push(span(VALUE_AT, val, Tone::Value));
-                }
-                let (w, t) = when_badge(When::Now);
-                spans.push(span(WHEN_AT, w, t));
-                rows.push(row(
-                    if selected {
-                        Band::Selected
-                    } else {
-                        Band::Plain
-                    },
-                    spans,
-                ));
-            }
+            Item::EngineTool(_) => unreachable!("engine tools belong to the engine tab"),
         }
     }
     rows.push(rule());
@@ -1823,7 +1868,12 @@ fn build_panel(s: &State) -> Panel {
             status_tone,
         )],
     ));
-    let footer = if s.menu.edit.is_some() {
+    let footer = if s.menu.drag.is_some() {
+        vec![
+            span(2, "Esc", Tone::KeyCap),
+            span(8, kn_core::i18n::text("menu.key.cancel"), Tone::Dim),
+        ]
+    } else if s.menu.edit.is_some() {
         vec![
             span(2, "←/→", Tone::KeyCap),
             span(8, kn_core::i18n::text("menu.key.choose"), Tone::Dim),
@@ -2028,7 +2078,7 @@ mod swallow_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn full_test_state(path: std::path::PathBuf) -> State {
+    pub(super) fn full_test_state(path: std::path::PathBuf) -> State {
         State {
             path,
             file: file::File::parse(""),

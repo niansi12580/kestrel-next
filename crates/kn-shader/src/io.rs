@@ -147,6 +147,7 @@ pub enum Interp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    /// Hardware color slot, not necessarily the logical SV_Target row.
     Color(u8),
     /// Depth, stencil, sample mask (channels as `DB_SHADER_CONTROL` enables).
     Depth,

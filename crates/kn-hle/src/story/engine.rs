@@ -53,6 +53,11 @@ pub(super) fn without(s: &mut Support, op: Op) -> bool {
         ViGetPlayerSpecialAbilityAmount => &[Focus],
         SetPedInfiniteAmmoClip => &[Ammo],
         IsPedJumping => &[HighJump],
+        IsPedRunningMobilePhoneTask
+        | GetVehicleBodyHealth
+        | GetVehicleEngineHealth
+        | GetVehiclePetrolTankHealth
+        | IsVehicleTyreBurst => &[AutoFix],
         SetVehicleFixed
         | SetVehicleEngineHealth
         | SetVehicleBodyHealth

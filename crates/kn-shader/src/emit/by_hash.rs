@@ -324,6 +324,12 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// The decoration blur's two passes index a short table SRV in a loop.
+/// Whole-heap reads beyond the kernel can pick up unrelated constants.
+pub(super) fn bounded_kernel(h: u64) -> bool {
+    matches!(h, 0xfd67_a8f1_ed9d_bd52 | 0x99c7_7b68_6a2d_332c)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -511,7 +517,8 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 19/20 for sparse PS outputs and bounded blur reads,
+/// tags 1–7 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
@@ -712,6 +719,18 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_digest(&SOURCE, crate::SCOPED_RAYS));
         any = true;
     }
+    // Separate revisions for sparse PS exports and for bounded blur taps.
+    // Write no new bits for programs using neither path.
+    if program.is_some_and(|p| p.io.sparse_color_rows().is_some()) {
+        push_tag!(19);
+        f.u32(1);
+        any = true;
+    }
+    if bounded_kernel(h) {
+        push_tag!(20);
+        f.u32(1);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -830,6 +849,30 @@ mod tests {
             used: Vec::new(),
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
             code: 0xBF81_0000u32.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn decoration_cache_keys_are_local_to_each_fix() {
+        use crate::native::{HwStage, StageIo};
+        let mut p = cs_program(false, [1; 3]);
+        p.stage = HwStage::Ps;
+        for (mask, sparse) in [(0, false), (0xf, false), (0xffff_ffff, false), (0x101, true), (0xf0, true)] {
+            p.io = StageIo::Ps {
+                inputs: Vec::new(), patches: Vec::new(), db_shader_control: 0,
+                input_addr: 0, cb_shader_mask: mask,
+            };
+            for (h, blur) in [
+                (0xdead_beef_cafe_0001, false),
+                (0xfd67_a8f1_ed9d_bd52, true),
+                (0x99c7_7b68_6a2d_332c, true),
+            ] {
+                let mut tags = Vec::new();
+                let digest = rules_digest(h, Some(&p), Rules::default(), false, Some(&mut tags));
+                assert_eq!(tags.contains(&19), sparse);
+                assert_eq!(tags.contains(&20), blur);
+                assert_eq!(digest == NO_RULES, !sparse && !blur);
+            }
         }
     }
 

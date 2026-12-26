@@ -25,6 +25,10 @@ struct Fixture {
     history: RefCell<Vec<(Op, Vec<u64>)>>,
     player: Cell<Entity>,
     car: Cell<Entity>,
+    phone: Cell<bool>,
+    vehicle_hp: Cell<[f32; 3]>,
+    burst: Cell<u8>,
+    ignore_repair: Cell<bool>,
     pos: Cell<Point>,
     rotation: Cell<Point>,
     other: Cell<Point>,
@@ -54,6 +58,10 @@ impl Default for Fixture {
             history: RefCell::default(),
             player: Cell::new(PLAYER),
             car: Cell::default(),
+            phone: Cell::default(),
+            vehicle_hp: Cell::new([1000.0; 3]),
+            burst: Cell::default(),
+            ignore_repair: Cell::default(),
             pos: Cell::new(Point::new(10.0, 11.0, 12.0)),
             other: Cell::new(Point::new(17.0, 15.0, 15.0)),
             rotation: Cell::default(),
@@ -111,6 +119,32 @@ impl Game for Fixture {
             PlayerPedId => return [self.player.get().0, self.player.get().1],
             GetVehiclePedIsUsing => return [self.car.get().0, self.car.get().1],
             DoesEntityExist => u64::from(entity.valid()),
+            IsPedRunningMobilePhoneTask => {
+                assert_eq!(entity, self.player.get());
+                assert_eq!(a.len(), 3);
+                assert!(a[2] <= 1);
+                u64::from(self.phone.get())
+            }
+            GetVehicleBodyHealth | GetVehicleEngineHealth | GetVehiclePetrolTankHealth => {
+                assert_eq!(entity, self.car.get());
+                let index = match op {
+                    GetVehicleBodyHealth => 0,
+                    GetVehicleEngineHealth => 1,
+                    _ => 2,
+                };
+                u64::from(self.vehicle_hp.get()[index].to_bits())
+            }
+            IsVehicleTyreBurst => {
+                assert_eq!(entity, self.car.get());
+                assert_eq!(a.len(), 4);
+                assert!(a[2] < 8 && a[3] == 0);
+                u64::from(self.burst.get() & (1 << a[2]) != 0)
+            }
+            SetVehicleFixed if !self.ignore_repair.get() => {
+                self.vehicle_hp.set([1000.0; 3]);
+                self.burst.set(0);
+                0
+            }
             GetEntityHealth => self.health.get() as u64,
             GetEntityMaxHealth => 200,
             SetEntityHealth => {
@@ -703,9 +737,174 @@ fn god_off_does_not_touch_unprotected_actors_or_force_damage_every_frame() {
 }
 
 #[test]
+fn automatic_repair_leaves_the_phone_and_pristine_cars_alone() {
+    for god in [true, false] {
+        let mut lab = Lab::ready();
+        lab.g.car.set(CAR);
+        lab.deck.apply(CarGod, usize::from(god));
+        lab.deck.apply(AutoFix, 1);
+        for _ in 0..350 {
+            lab.tick();
+        }
+        assert_eq!(lab.g.count(Op::SetVehicleFixed), 0);
+        assert_eq!(lab.g.count(Op::SetVehicleTyreFixed), 0);
+        assert_eq!(lab.g.count(Op::SetVehicleDirtLevel), 0);
+        let reads = lab.g.count(Op::GetVehicleBodyHealth);
+        assert!((13..=15).contains(&reads), "poll rate changed: {reads}");
+        lab.g.phone.set(true);
+        lab.g.vehicle_hp.set([600.0, 900.0, 1000.0]);
+        lab.g.burst.set(1 << 5);
+        // Hold past the keyboard's 8 s put-away heuristic. No repairs,
+        // including when an unrelated toggle requests a forced refresh.
+        for i in 0..1000 {
+            if i == 500 {
+                lab.deck.apply(Ammo, 1);
+            }
+            lab.tick();
+        }
+        assert_eq!(lab.g.count(Op::GetVehicleBodyHealth), reads);
+        assert_eq!(lab.g.count(Op::SetVehicleFixed), 0);
+        assert_eq!(lab.g.count(Op::SetVehicleTyreFixed), 0);
+        assert_eq!(lab.g.protection(CAR), (god, !god));
+        lab.g.phone.set(false);
+        for _ in 0..300 {
+            lab.tick();
+        }
+        assert_eq!(lab.g.count(Op::SetVehicleFixed), 1);
+        assert_eq!(lab.g.count(Op::SetVehicleTyreFixed), 8);
+        assert_eq!(lab.g.vehicle_hp.get(), [1000.0; 3]);
+        assert_eq!(lab.g.burst.get(), 0);
+        assert_eq!(lab.g.last(Op::SetVehicleFixed), [CAR.0, CAR.1]);
+        assert_eq!(lab.g.protection(CAR), (god, !god));
+    }
+}
+
+#[test]
+fn automatic_repair_rearms_for_each_component_and_new_flat() {
+    let mut lab = Lab::ready();
+    lab.g.car.set(CAR);
+    lab.deck.apply(AutoFix, 1);
+    lab.tick();
+    for i in 0..3 {
+        let mut hp = [1000.0; 3];
+        hp[i] = 912.0;
+        lab.g.vehicle_hp.set(hp);
+        lab.now += Duration::from_millis(400);
+        lab.tick();
+        assert_eq!(lab.g.count(Op::SetVehicleFixed), i + 1);
+    }
+    for tyre in 0..8 {
+        lab.g.burst.set(1 << tyre);
+        lab.now += Duration::from_millis(400);
+        lab.tick();
+        assert_eq!(lab.g.count(Op::SetVehicleFixed), 4 + tyre);
+    }
+    lab.deck.apply(AutoFix, 0);
+    lab.g.vehicle_hp.set([740.0; 3]);
+    let calls = lab.g.count(Op::IsPedRunningMobilePhoneTask);
+    for _ in 0..120 {
+        lab.tick();
+    }
+    assert_eq!(lab.g.count(Op::IsPedRunningMobilePhoneTask), calls);
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 11);
+    lab.run(Fix);
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 12);
+}
+
+#[test]
+fn automatic_repair_never_replays_stale_phone_work() {
+    let mut lab = Lab::ready();
+    lab.g.car.set(CAR);
+    lab.g.phone.set(true);
+    lab.g.vehicle_hp.set([200.0; 3]);
+    lab.deck.apply(AutoFix, 1);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 0);
+    lab.g.car.set(Entity::default());
+    lab.g.phone.set(false);
+    for _ in 0..40 {
+        lab.tick();
+    }
+    assert_eq!(lab.g.count(Op::IsPedRunningMobilePhoneTask), 1);
+    lab.g.car.set(SECOND);
+    lab.g.vehicle_hp.set([1000.0; 3]);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 0);
+    lab.g.vehicle_hp.set([990.0; 3]);
+    lab.g.phone.set(true);
+    lab.now += Duration::from_secs(1);
+    lab.tick();
+    lab.run(Fix); // a one-shot manual request still works
+    lab.g.phone.set(false);
+    for _ in 0..120 {
+        lab.tick();
+    }
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 1);
+    assert_eq!(lab.g.last(Op::SetVehicleFixed), [SECOND.0, SECOND.1]);
+}
+
+#[test]
+fn automatic_repair_does_not_loop_on_unknown_or_stuck_readings() {
+    let mut lab = Lab::ready();
+    lab.g.car.set(CAR);
+    lab.g.ignore_repair.set(true);
+    lab.deck.apply(AutoFix, 1);
+    for missing in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        lab.g.vehicle_hp.set([450.0, missing, 980.0]);
+        lab.now += Duration::from_secs(1);
+        lab.tick();
+    }
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 0);
+    lab.g.vehicle_hp.set([450.0, 0.0, 1000.0]);
+    lab.g.burst.set(4);
+    for _ in 0..500 {
+        lab.tick();
+    }
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 1);
+    lab.g.vehicle_hp.set([449.9, 0.0, 1000.0]);
+    lab.now += Duration::from_secs(1);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 1);
+    lab.g.vehicle_hp.set([440.0, 0.0, 1000.0]);
+    lab.now += Duration::from_secs(1);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 2);
+    lab.g.car.set(SECOND);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 3);
+    assert_eq!(lab.g.last(Op::SetVehicleFixed), [SECOND.0, SECOND.1]);
+    lab.deck.apply(AutoFix, 0);
+    lab.tick();
+    lab.deck.apply(AutoFix, 1);
+    lab.tick();
+    assert_eq!(lab.g.count(Op::SetVehicleFixed), 4);
+}
+
+#[test]
+fn automatic_repair_missing_readers_do_not_disable_manual_tools() {
+    for reader in [
+        Op::IsPedRunningMobilePhoneTask,
+        Op::GetVehicleBodyHealth,
+        Op::GetVehicleEngineHealth,
+        Op::GetVehiclePetrolTankHealth,
+        Op::IsVehicleTyreBurst,
+    ] {
+        let mut support = Support::default();
+        assert!(engine::without(&mut support, reader));
+        assert!(!support.has(AutoFix));
+        for &tool in Tool::ALL {
+            if tool != AutoFix {
+                assert!(support.has(tool));
+            }
+        }
+    }
+}
+
+#[test]
 fn actor_vehicle_and_world_restore_only_on_release_or_identity_change() {
     let mut lab = Lab::ready();
     lab.g.car.set(CAR);
+    lab.g.vehicle_hp.set([720.0, 980.0, 1000.0]);
     for t in [
         God, Ghost, Stable, Ammo, Focus, Stamina, Never, Police, Everyone, NoCops, CarGod, AutoFix,
         CarGhost, Belt, Freeze, Night, Flee, Traffic, Peds, Gravity, Torque, Weather, Slow,

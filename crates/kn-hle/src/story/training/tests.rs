@@ -120,7 +120,7 @@ fn training_dependencies_do_not_disarm_ordinary_story_tools() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), Op::ALL.len());
-    assert_eq!(ids.len(), 103);
+    assert_eq!(ids.len(), 108);
 }
 
 // The synthetic roster has the same layout contract as the guest. Never

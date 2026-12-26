@@ -143,10 +143,92 @@ impl NightFilter {
     }
 }
 
+/// SET_VEHICLE_FIXED restarts the driver's held-phone pose even for a
+/// pristine vehicle. The 400 ms refresh is a poll, not a repair command.
+#[derive(Default)]
+struct AutoRepair {
+    last: Option<Condition>,
+    using_phone: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Condition {
+    // Whole health points avoid retriggering on floating-point noise.
+    health: [i32; 3],
+    tyres: u8,
+}
+
+impl Condition {
+    fn sample(g: &impl Game, car: Entity) -> Option<Self> {
+        let hp = [
+            g.get_vehicle_body_health(car),
+            g.get_vehicle_engine_health(car),
+            g.get_vehicle_petrol_tank_health(car),
+        ];
+        if hp.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut tyres = 0;
+        for wheel in 0..8 {
+            if g.is_vehicle_tyre_burst(car, wheel, false) {
+                tyres |= 1 << wheel;
+            }
+        }
+        Some(Self {
+            health: hp.map(|v| v.round() as i32),
+            tyres,
+        })
+    }
+
+    fn newly_damaged(self, previous: Option<Self>) -> bool {
+        let last = previous.unwrap_or(Self {
+            health: [1000; 3],
+            tyres: 0,
+        });
+        self.tyres & !last.tyres != 0
+            || (0..3).any(|i| self.health[i] < 1000 && self.health[i] < last.health[i])
+    }
+}
+
+impl AutoRepair {
+    fn poll(&mut self, g: &impl Game, player: Entity, car: Entity) {
+        // Ask the title, not the keyboard's timed D-pad heuristic. No timeout
+        // while reading a message, including when using a physical controller.
+        let phone = g.is_ped_running_mobile_phone_task(player, false)
+            || g.is_ped_running_mobile_phone_task(player, true);
+        if self.using_phone != phone {
+            self.using_phone = phone;
+            tracing::info!(phone, "story: auto repair phone guard");
+        }
+        if phone {
+            return;
+        }
+        // No queued action: check the current car afresh on the next poll.
+        let Some(current) = Condition::sample(g, car) else {
+            return;
+        };
+        let previous = self.last.replace(current);
+        if current.newly_damaged(previous) {
+            repair(g, car);
+            // A nonstandard part may never reach 1000. Remember its
+            // actual state rather than repairing the same reading forever.
+            if let Some(after) = Condition::sample(g, car) {
+                self.last = Some(after);
+            }
+            tracing::debug!(
+                health = ?current.health,
+                tyres = current.tyres,
+                "story: auto repair on damage"
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     player: Actor,
     vehicle: Actor,
+    auto_repair: AutoRepair,
     last: Options,
     saved_cap: Option<i32>,
     next: Option<Instant>,
@@ -209,6 +291,9 @@ impl Effects {
     fn switch(&mut self, g: &impl Game, player: Entity, car: Entity, o: Options) -> bool {
         let changed = self.player.id != player;
         let swapped = self.vehicle.id != car;
+        if changed || swapped || (self.last.on(AutoFix) && !o.on(AutoFix)) {
+            self.auto_repair = AutoRepair::default();
+        }
         if changed {
             if self.player.id.valid() && g.does_entity_exist(self.player.id) {
                 self.release_player(g, Options::default());
@@ -334,7 +419,7 @@ impl Effects {
                 self.vehicle.hide(g);
             }
             if o.on(AutoFix) {
-                repair(g, v);
+                self.auto_repair.poll(g, self.player.id, v);
             }
         }
     }
