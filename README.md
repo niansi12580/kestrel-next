@@ -41,7 +41,9 @@ On our RX 7900 XTX, the most noticeable difference in play was **a much clearer 
 | `start-kestrel-classic.cmd` | Classic desktop | `data/` |
 | `start-kestrel-classic-vr.cmd` | Classic OpenXR | Existing Classic `data/` |
 
-**Back up before upgrading.** Exit the game and keep your previous installation. Copy its `data/` to the new extraction root before first use. Keep `game_dir.txt`, `save-backups/` and custom bindings as needed. If you already have Native profiles, also preserve `native/data/`, `native/vr-data/`, `native/vr-profile/`, `native/save-backups/` and custom INIs under `native/`. Do not copy old binaries over new ones.
+**Already have the original v0.40.0?** This is a keyboard and mouse reissue under the same version. Close the game, back up your folder, download the ZIP again and extract it over the existing installation. Keep the cache. The launcher checks and reuses compatible local program and renderer files. Look for `Kestrel keyboard v1` on the desktop launch.
+
+**Moving from Classic or changing folders:** Keep the original installation. Copy `data/`, `controls.ini` and `bindings.ini` to the new extraction root before first use. Keep `game_dir.txt` and `save-backups/` as needed. If you already have Native profiles, also preserve `native/data/`, `native/vr-data/`, `native/vr-profile/`, `native/save-backups/` and custom INIs under `native/`. Do not copy old binaries over new ones.
 
 Native desktop and Native VR **each make a separate, verified copy on first preparation** of `saves/` and `storage/` from this installation's `data/7952987A/`. Without a Classic save, each starts fresh. Existing Native progress is never re-imported. The three profiles do not sync back and forth. Native desktop and VR share only the rebuildable renderer files and pipeline cache.
 
@@ -51,11 +53,24 @@ Native desktop and Native VR **each make a separate, verified copy on first prep
 
 - **Rendering:** Revised vehicle reprojection and edge handling for FSR frame generation, a separate high-resolution HUD and a road shading correction. Frame generation starts off; enable it in F10 if desired.
 - **Latency:** Common settings on AMD show Anti-Lag 2. Expert also lists Reflex as NVIDIA-only. NVIDIA users retain Reflex Off / On / Boost. Availability depends on your adapter and driver.
-- **Keyboard and mouse:** `R` or Mouse4 reloads, `X` or Backspace goes back, `T` activates focus, `G` sounds the horn. Right-click aim defaults to 0.60×. Edit `native/bindings.ini` for desktop or `native/vr-profile/bindings.ini` for VR. Classic-specific gestures are listed below.
+- **Desktop controls:** Classic gestures with Native's automatic right stick. **Just move the mouse** for lockpicking or hotwiring. No Alt required. You can still hold `Alt` to take over manually.
 - **Story tools:** The regular desktop launch includes **F10 → Cheats**, with 79 entries across nine categories. Effects start off. The first effect requires a verified backup; training edits get separate backups. Use `-NoStoryTools` to opt out. [Controls and recovery](STORY.md)
 - **OpenXR:** Start your OpenXR runtime before playing in VR. `F11` recenters; `Ctrl + F11` switches cinema and immersive modes. F10 includes stereo, head tracking, motion controls and HUD settings. VR uses real frames only, without desktop story tools.
 
-> **Verification:** Native story tools and VR have passed offscreen checks including save copies, D3D12 eye readback and simulated OpenXR sessions. In-game tool effects, physical headsets and tracked controllers still need hands-on validation. No physical NVIDIA GPU was tested.
+### Native desktop keyboard and mouse
+
+| Context | Defaults |
+| :--- | :--- |
+| On foot | `R` / `Mouse4` reload, `X` / `Backspace` back, `T` focus. Hold `Shift` while moving to sprint. |
+| Aiming | **F10 → Controls** has separate right-click aim (60%) and rifle scope (100%) sensitivity settings. Wheel zoom in a magnified scope is optional. |
+| Driving | `W / S` gas and brake, `A / D` steer, Space handbrake, `G` horn, `H` headlights, `Ctrl` put phone away. On an excavator use `Shift / Ctrl` for the arm and `Q` for the claw. Shift alone does not accelerate. |
+| Fishing | Steer with `A / D`. Scroll down to reel faster as you scroll faster. Stop scrolling to return the stick to the mouse, or scroll up to stop immediately. Hold `Alt` and scroll down if not detected. |
+| Reading | Scroll the text with the wheel. Hold `F5` while scrolling for manual reading without toggling pressure. |
+| Safe dial | **Tap F5**. Right mouse + wheel adjusts the left ring, left mouse + wheel adjusts the right. Each notch changes 5%, or 1% with Shift. Release to hold both levels. Press F5 again to clear and exit. A custom F5 binding takes priority. |
+
+On first desktop preparation only, compatible root bindings are imported into missing files or untouched original defaults. Replaced defaults get a `.before-kbm` copy. Edit in F10 or `native/bindings.ini` and `native/controls.ini` afterward. Classic and `native/vr-profile/` stay separate. The game window defaults to the English (US) layout if installed. Disable it in F10 → Controls, or use `-KeepIme` for one launch.
+
+> **Verification:** Offscreen tests cover input replay, save copies, D3D12 eye readback and simulated OpenXR sessions. Control feel, in-game tool effects, physical headsets and tracked controllers still need hands-on validation. No physical NVIDIA GPU was tested.
 
 ## Requirements and troubleshooting
 

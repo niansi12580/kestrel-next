@@ -35,7 +35,20 @@ class Portable(unittest.TestCase):
                 k, v = line.split(" = ", 1)
                 self.assertEqual(values[k], v)
         self.assertEqual(values["Horn"], "G")
+        self.assertEqual(values["VehicleAutoCenter"], "on")
+        self.assertEqual(values["RightStickMouse"], "Alt")
+        self.assertEqual(values["NativeAim"], "1")
+        self.assertEqual(values["NativeActions"], "1")
+        self.assertEqual(values["SwitchShoulder"], "none")
+        self.assertEqual(values["QuickThrow"], "none")
         self.assertEqual(len(values), sum(" = " in s for s in text.splitlines()))
+
+    def test_upgrading_never_installs_user_profiles(self):
+        self.assertIn("native-input-profile.ps1", SCRIPTS)
+        for name in ("Controls.INI", "bindings.ini", "native/controls.ini", "Native/Bindings.ini",
+                     "native/.kn-keyboard-v1", "native/controls.ini.before-kbm"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "player input profile"):
+                audit({name: b"local only"}, ROOT)
 
     def test_known_names(self):
         for name in ("../saves", "/file", "C:/data", r"..\x", "tests//extra", "D:drive"):

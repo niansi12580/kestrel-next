@@ -96,6 +96,21 @@ def main():
     # renderer tests (some intentionally simulate process/device crashes).
     if args.windows_release:
         test("windows","render::kn_boot::tests::",require=["2 passed"])
+        desktop=tmp/"desktop-keys"
+        scripts=Path(__file__).resolve().parents[2]/"scripts"
+        install(desktop,"bindings.ini",(scripts/"native-bindings.default.ini").read_bytes())
+        install(desktop,"controls.ini",(scripts/"controls.ini").read_bytes())
+        keyboard=dict(settings, KN_CLASSIC_INPUT="1", DARNER_HOME=str(desktop),
+                      DARNER_MNK_BINDINGS=str(desktop/"bindings.ini"),
+                      DARNER_CONTROLS_INI=str(desktop/"controls.ini"))
+        keyboard.pop("DARNER_ADS_SENS")
+        test("kn-keys","mnk::classic::","--include-ignored",exe=inp,env=keyboard,
+             require=["driver=512","held=35/68","auto_without_alt=3 wheel_only=0 release=3","KN_CLASSIC_AIM"])
+        test("kn-stick","active_context_reader_detects_lockpick_mapping",
+             "radio_skips_automatic_stick_routes_but_keeps_manual_control",
+             "radio_context_only_suppresses_stick_in_a_vehicle",exe=inp,env=keyboard,require=["3 passed"])
+        test("kn-key-hud","kn_classic_dial_and_wheel_without_performance_hud",env=keyboard)
+        test("kn-mouse-menu","kn_mouse_v1_menu",ignored=True,env=keyboard,require=["KN_MOUSE_UI"])
     test("story","story::",require=["PASS 57 effect/action routes"])
     test("story-menu","kn_story_deck_parity",ignored=True,require=["distinct=79","locales=3"])
     test("story-input","kn_story_mouse_and_trigger_gates",exe=inp)

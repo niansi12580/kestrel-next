@@ -23,7 +23,7 @@ TARGET = "x86_64-pc-windows-msvc/release"
 SCRIPTS = ("start-kestrel-next.cmd", "start-kestrel-next-vr.cmd",
            "start-kestrel-classic.cmd", "start-kestrel-classic-vr.cmd",
            "start-kestrel-next.ps1", "start-kestrel-native.ps1",
-           "story-profile.ps1", "doctor-kestrel-next.cmd", "controls.ini",
+           "story-profile.ps1", "doctor-kestrel-next.cmd", "native-input-profile.ps1",
            "bench-kestrel-next.ps1", "bench-kestrel-next.cmd")
 DOCS = ("LICENSE", "README.md", "README.zh-CN.md", "STORY.md", "STORY.zh-CN.md",
         "THIRD-PARTY-NOTICES.md")
@@ -72,7 +72,7 @@ def gather(build, classic, archive):
         files[n] = data
     files["bin/kestrel-next.exe"] = get(classic)
     files["native/defaults/bindings.ini"] = get(ROOT / "scripts/native-bindings.default.ini")
-    files["native/defaults/controls.ini"] = files["controls.ini"]
+    files["native/defaults/controls.ini"] = get(ROOT / "scripts/controls.ini")
     for n in DLLS:
         files["native/" + n] = files[n]
     upstream = build / "upstream"
@@ -95,13 +95,17 @@ def gather(build, classic, archive):
     for n in ("LICENSE", "THIRD-PARTY.md", "assets/kenney/License.txt"):
         files["licenses/truekeys/" + n] = get(upstream / "native/truekeys" / n)
     files["native/.kn-native"] = (VERSION + "\n").encode()
-    required = {n: digest(v) for n, v in files.items() if n.startswith("native/") or
+    required = {n: digest(v) for n, v in files.items() if n == "native-input-profile.ps1" or n.startswith("native/") or
                 n.startswith(("bin/fsr/", "bin/dlss/", "bin/streamline/")) and n.endswith(".dll")}
     files["native/release.json"] = json_bytes(dict(version=VERSION, upstream=REF, files=required))
     return files
 
 
 def audit(files, build):
+    check(not {"bindings.ini", "controls.ini", "native/bindings.ini", "native/controls.ini",
+               "native/.kn-keyboard-v1"}.intersection(n.casefold() for n in files)
+          and not any(".before-kbm" in n.casefold() for n in files),
+          "Never overwrite a player input profile during extraction")
     check(len(set(n.casefold() for n in files)) == len(files), "Duplicate paths")
     for n, data in files.items():
         check(good_path(n), "Unsafe path")
@@ -119,6 +123,7 @@ def audit(files, build):
                       "Embedded development data: " + n)
     runtime = files["native/bin/darner_native.dll"]
     check(b"KN_NATIVE_MODE" in runtime and b"KN_NATIVE_CHECK" in runtime and
+          b"KN_NATIVE_KBM classic-v1 title_started=false" in runtime and
           b"KN synthetic offscreen runtime" not in runtime, "Not the release runtime")
     check(b"KN_BUILD supported=true" in files["native/bin/kn-setup.exe"], "Not the release helper")
     check(b"KN_STORY_TOOLS" in files["bin/kestrel-next.exe"], "Classic desktop tools missing")

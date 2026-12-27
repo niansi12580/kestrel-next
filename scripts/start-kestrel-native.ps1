@@ -81,7 +81,7 @@ function Verify-Distribution {
     if ($spec.version -cne $Release -or [IO.File]::ReadAllText("$Native\.kn-native").Trim() -cne $Release) {
         throw 'Mixed Windows releases. Extract the complete ZIP to a clean folder.'
     }
-    $names = @('native/bin/kn-setup.exe','native/bin/kn-pack.exe','native/bin/darner_native.dll',
+    $names = @('native-input-profile.ps1','native/bin/kn-setup.exe','native/bin/kn-pack.exe','native/bin/darner_native.dll',
         'native/bin/D3D12/D3D12Core.dll','native/bin/D3D12/d3d12SDKLayers.dll',
         'native/defaults/bindings.ini','native/defaults/controls.ini',
         'bin/fsr/amd_fidelityfx_framegeneration_dx12.dll','bin/fsr/amd_fidelityfx_loader_dx12.dll',
@@ -205,9 +205,13 @@ function Check-LocalFiles {
     if (!(Test-Path -LiteralPath $Prepared)) { return $null }
     try {
         $r = Read-Receipt $Prepared
+        # The initial 0.40 setup helper has the same pc-program format.
+        # The pack compiler and all three local file hashes must still match.
+        $sameFormat = ($r.setup -ceq $Dist.files.'native/bin/kn-setup.exe') -or
+            ($Release -eq '0.40.0' -and $r.setup -ceq '245fb23b3aceac361c5e3eafc1a08d33c59ae47669b4659fadd086b13444b079')
         if ($r.pack -cne $Card -or $r.version -cne $Release -or
             $r.builder -cne $Dist.files.'native/bin/kn-pack.exe' -or
-            $r.setup -cne $Dist.files.'native/bin/kn-setup.exe' -or
+            !$sameFormat -or
             $r.programs -lt 20000 -or $r.pipelines -le 0) { return $null }
         foreach ($item in $Local) {
             Plain "$Bin\$item"
@@ -353,10 +357,8 @@ function Initialize-Profile {
     }
     Plain $Title -Directory
     foreach ($part in @('saves','storage')) { Folder "$Title\$part" }
-    foreach ($ini in @('bindings.ini','controls.ini')) {
-        if (!(Test-Path -LiteralPath "$Conf\$ini")) { [IO.File]::Copy("$Native\defaults\$ini","$Conf\$ini",$false) }
-        Plain "$Conf\$ini"
-    }
+    . (Join-Path $PSScriptRoot 'native-input-profile.ps1')
+    Initialize-KnInput
     if (!(Test-Path -LiteralPath "$Title\settings.ini")) {
         $provider = if ($Card -eq 'nvidia') { 'dlss' } else { 'fsr' }
         $lines = @('[picture]',"resolution = $InitialResolution",'frame_rate = unlimited',
@@ -388,12 +390,18 @@ function Run-Native([string]$Step) {
     $want = 'requested={0} vr={1} rows=79 sdk_loaded=false title_started=false' -f
         $Story.ToString().ToLowerInvariant(),$Vr.ToString().ToLowerInvariant()
     if (!$lines.Contains($want)) { throw "Unexpected F10 profile: $log" }
+    if ($env:KN_CLASSIC_INPUT -eq '1' -and !$lines.Contains('KN_NATIVE_KBM classic-v1 title_started=false')) {
+        throw "Native keyboard profile mismatch. Extract the complete updated Windows ZIP. See $log"
+    }
     if ($Story -and !($output+$lines).Contains('14 exports; no SDK loaded')) { throw "Story SDK check failed: $log" }
     if ($Vr -and (!$lines.Contains('KN_NATIVE_VR loader=verified runtime_started=false') -or
         !$lines.Contains('fg=off tools=off profile=isolated exports=4 interfaces=8'))) { throw "OpenXR check failed: $log" }
     if ($Step -eq 'prepare' -and (!$lines.Contains('KN_NATIVE_PREPARED ready=true title_started=false') -or
         !$lines.Contains('every pipeline is compiled'))) { throw "PSO preparation incomplete: $log" }
     if ($Step -eq 'check') {
+        if ($env:KN_CLASSIC_INPUT -eq '1') {
+            Write-Host '  Kestrel keyboard v1: automatic right stick | wheel | F5 pressure | F10 mouse settings.'
+        }
         if ($Story) { Write-Host '  F10: 79 tools, 14 SDK exports verified (not loaded).' }
         if ($Vr) { Write-Host '  VR: OpenXR loader and 8 interfaces verified. No headset session; tools and frame generation off.' }
     }
@@ -402,7 +410,7 @@ function Run-Native([string]$Step) {
 
 try {
     $allowed = @('GameDir','TitleExe','Language','Vr','VrMode','VrStereo','DryRun','PrepareOnly',
-        'NoStoryTools','StoryTools','Console','SeriesX','SeriesS','Gamepad','Controls',
+        'NoStoryTools','StoryTools','Console','SeriesX','SeriesS','Gamepad','Controls','KeepIme',
         'DisplayMode','Resolution','Rt','Fsr2x','GpuDebug','Classic','Verbose','Debug','ErrorAction')
     $other = @($Options.Keys | Where-Object { $_ -notin $allowed })
     if ($other.Count) { throw ("Classic-only options: -" + ($other -join ', -')) }
@@ -469,8 +477,13 @@ try {
     $env:KN_NO_MODS = '1'
     $env:DARNER_PROFILE = 'main'
     $env:DARNER_PC_CONTROLS = 'darner'
+    if ($Options['KeepIme']) { $env:DARNER_IME_ENGLISH = '0' }
     $env:DARNER_MNK = if ($Options['Controls'] -eq 'pad') { '0' } else { '1' }
-    $env:DARNER_ADS_SENS = '0.60'
+    if (!$Vr -and $env:DARNER_MNK -eq '1') {
+        $env:KN_CLASSIC_INPUT = '1'
+    } else {
+        $env:DARNER_ADS_SENS = '0.60'
+    }
     $env:DARNER_MNK_BINDINGS = "$Conf\bindings.ini"
     $env:DARNER_CONTROLS_INI = "$Conf\controls.ini"
     $env:DARNER_FSR_PATH = "$Root\bin\fsr"

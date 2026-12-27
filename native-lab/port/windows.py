@@ -35,6 +35,8 @@ def repeatable_build(out):
 
 def adapt(out, change, add):
     repeatable_build(out)
+    from . import kbm
+    kbm.adapt(out,change,add)
     # The development build knows its own workspace. Installed programs
     # instead check both source markers on *all* destination ancestors,
     # including the resolved build root. Don't embed a developer path.
