@@ -205,7 +205,7 @@ try {
         $env:DARNER_PC_RENDER_RAYS='1'
         $env:DARNER_PRELOAD_JOBS='5'
         $env:DARNER_PERF_OVERLAY='off'
-        $env:DARNER_REFLEX='off'
+        if($Profile.profile -ne 'nvidia'){$env:DARNER_REFLEX='off'}
         $CheckFile="$Here\logs\check-$Session-$FG.log"
         Start-B 'check' $CheckFile
         $line=[IO.File]::ReadAllText($CheckFile)

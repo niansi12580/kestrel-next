@@ -8,11 +8,9 @@
 
 <p><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
-<h3>Play your own Xbox Series copy of a supported game, natively on Windows.</h3>
+<h3>v0.40.0 · Windows Native by default — a major leap in image quality</h3>
 
-No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</code>, runs the game's own code directly on your PC or VR headset.
-
-<br><br>
+Kestrel-Next has moved to a runtime and Direct3D 12 renderer compiled natively for Windows. Classic is still included.
 
 <img alt="Windows 10 and 11, native" src="https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-native-0078D4?style=flat-square&logo=windows11&logoColor=white">
 <img alt="Direct3D 12, shader model 6.6" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.6-107C10?style=flat-square">
@@ -22,86 +20,54 @@ No virtual machine and no cloud streaming: one program, <code>kestrel-next.exe</
 <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-A42E2B?style=flat-square">
 <a href="https://github.com/niansi12580/kestrel-next/releases/latest"><img alt="Download latest release" src="https://img.shields.io/badge/download-latest%20release-2EA043?style=flat-square"></a>
 
-<br><br>
-<sub><b>WORKS TODAY</b></sub><br>
-<img alt="30 to 58 FPS 4K native, 65 to 90+ FPS with Frame Generation, uncapped clock" src="https://img.shields.io/badge/frame%20rate-30--58%20fps%204K%20native%20%C2%B7%2065--90%2B%20w%2F%20FG%20(uncapped)-2EA043?style=flat-square">
-<img alt="5.1 to 6.6 GB RAM" src="https://img.shields.io/badge/memory-5.1--6.6%20GB%20RAM%20(16%20GB%20PC%20ready)-0969DA?style=flat-square">
-<img alt="AMD FSR 4.1.2 and 3.1.6 with Frame Generation" src="https://img.shields.io/badge/AMD%20FSR%204.1.2%20%2B%203.1.6-upscaling%20%C2%B7%202%C3%97%20FG%20%C2%B7%20Anti--Lag%202-ED1C24?style=flat-square&logo=amd&logoColor=white">
-<img alt="DLSS 4.5 Super Resolution, DLAA and Frame Generation" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%202%C3%97--4%C3%97%20FG%20%C2%B7%20Reflex-76B900?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="Intel XeSS" src="https://img.shields.io/badge/Intel%20XeSS-Super%20Resolution-0071C5?style=flat-square&logo=intel&logoColor=white">
-<img alt="DXR 1.1 Ray Tracing with live hot-toggle" src="https://img.shields.io/badge/DXR%201.1%20ray%20tracing-live%20F10%20toggle-2EA043?style=flat-square">
-<img alt="DirectStorage 4x parallel SSD" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
-<img alt="Rebindable keyboard and mouse with key prompts" src="https://img.shields.io/badge/keyboard%20%26%20mouse-1%3A1%20aim%20%C2%B7%20map%20drag%20%C2%B7%20key%20prompts-2EA043?style=flat-square">
-<img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=flat-square&logo=xbox&logoColor=white">
-<img alt="DualSense, DualSense Edge and DualShock 4 native HID over USB and Bluetooth" src="https://img.shields.io/badge/DualSense%20%C2%B7%20DualShock%204-USB%20%26%20BT%20%C2%B7%20adaptive%20triggers%20%C2%B7%20PS%20prompts-003791?style=flat-square&logo=playstation&logoColor=white">
-<img alt="In-game mouse settings menu and HUD" src="https://img.shields.io/badge/in--game%20overlay-F9%20stats%20%C2%B7%20F10%20mouse%20menu-D97706?style=flat-square">
-<img alt="Hardware doctor check" src="https://img.shields.io/badge/PC%20doctor-one--click%20check-2EA043?style=flat-square">
-<img alt="OpenXR 1.1 Stereoscopic 6DoF PCVR" src="https://img.shields.io/badge/OpenXR%201.1%20PCVR-6DoF%20hands%20%C2%B7%20controller%20aim-0284C7?style=flat-square">
-
-<br><br>
-<b><a href="#quick-start">Quick start</a></b> ·
-<a href="#highlights">Highlights</a> ·
-<a href="#what-you-need">What you need</a> ·
-<a href="#controls">Controls</a> ·
-<a href="#openxr-vr-mode">VR mode</a> ·
-<a href="#faq">FAQ</a>
-
 </div>
 
-<br>
-
-> [!NOTE]
-> **Clean-room & offline:** Licensed under `GPL-3.0-or-later`. Kestrel-Next includes **no game files, keys, or copyrighted assets**. You need your own legally obtained copy of a supported Xbox Series game. It runs 100% offline and never writes to your game folder.
-
----
+On our RX 7900 XTX, the most noticeable difference in play was **a much clearer picture than Classic**. This release also targets rear-bumper trails, shadows under moving cars, road markings and the 4K HUD. This is a visual assessment, not a fixed FPS gain or a promise that all ghosting is gone.
 
 ## Quick start
 
-1. **Download & extract:** Grab the latest `Kestrel-Next-v*-win64.zip` from [**Releases**](../../releases/latest) and extract it to an SSD folder.
-2. **Launch in one click:** Double-click **`start-kestrel-next.cmd`**. On your first run, pick your game folder in the pop-up window (it is remembered automatically for next time):
-   - Want to **check your PC, drivers, and game files first?** Double-click **`doctor-kestrel-next.cmd`**.
-   - Want to **play in 6DoF VR?** Start Virtual Desktop / Quest Link / SteamVR, then double-click **`start-kestrel-next-vr.cmd`**.
-   - Kestrel-Next starts in English. Change **F10 → Picture → Language** to save a different menu and overlay language. For the diagnostic tool, use `doctor-kestrel-next.cmd -Language zh-CN` for Simplified Chinese.
-3. **Tune live in-game:** Press **`F10`** anytime to open the mouse-driven settings menu — adjust frame rate, upscaling, ray tracing, FOV, and graphics presets. If you started with RT off, restart after enabling it. Press **`F9`** for the FPS and VRAM overlay.
+1. Download **`Kestrel-Next-v0.40.0-win64.zip`** from the [v0.40.0 release](https://github.com/niansi12580/kestrel-next/releases/tag/v0.40.0). Extract the entire ZIP to a writable SSD folder separate from your game. **Upgrading? Copy your progress first, as described below.**
+2. Double-click **`start-kestrel-next.cmd`**. Pick the folder of your own supported Xbox Series **1.0.2.1** copy. Leave the window open while it prepares the Windows program, renderer pack and known pipelines locally. No development tools required.
+3. **F10 → Picture → Language** changes the menu language. New profiles start in English and remember your choice. **F9** cycles through eagle + FPS, detailed stats and hidden. The compact counter shows output FPS when generating frames and native FPS otherwise.
 
-**One launcher, one save.** For offline play, use **F10 → Cheats** in the regular desktop launcher. All effects start off. The first effect each session waits for a verified copy of the current on-disk saves in `save-backups/`. Browsing makes no backup. Confirmed training edits get a separate backup. [Tools, upgrades and restore instructions](STORY.md)
+> Windows loads the program prepared locally from the player's files. The natively compiled components are the Kestrel runtime and renderer, not a rebuild from the game's source code. The download contains no game, keys, personal saves or prebuilt game renderer pack.
 
-**0.30.2:** In **F10 → Engine**, click or drag a slider and release to confirm. Right-click or press Esc to cancel. **Reset** follows the game’s own value again. All 77 options retain their exact values and timing labels, with separate selectors for categories and presets.
+## Launchers and progress
 
-This update targets rear-bumper smearing and shadow flicker with FSR 3.1 frame generation, dark makeup on characters, and phone interruptions from auto repair. On native Windows desktop, it adds targeted draw ordering for RX 7000 cards and enables GPU fault breadcrumbs for diagnosis. You do not need to clear your shader cache.
-
-**Controls:** Adjust your current character’s training levels in **F10 → Cheats → Player → Training & limits**. Tap **F5** for independent trigger pressure, or press **G** to honk while driving. [Night vision and video playback options](STORY.md#night-vision-and-screen-color)
-
----
-
-## Highlights
-
-| Feature | What it means in practice |
-| :--- | :--- |
-| **Unlocked 60–120+ FPS** | Breaks the console 30 FPS cap (`30 / 40 / 60 / Uncapped`). Runs `30–58 FPS` native at 4K upscaled, or **`65–90+ FPS`** with 2× Frame Generation. |
-| **Lean RAM & 8 GB GPU friendly** | Uses only **`5.1–6.6 GB` of system RAM** in-game (runs smoothly on **16 GB RAM PCs**) and includes automatic VRAM protection for **8 GB GPUs**. |
-| **Full AMD & NVIDIA support** | Built-in **AMD FSR 4.1.2 / 3.1.6**, **NVIDIA DLSS 4.5**, **Intel XeSS**, Frame Generation (with vehicle anti-ghosting), **NVIDIA Reflex**, and **AMD Anti-Lag 2**. |
-| **Ray tracing and indirect lighting** | With RT off, the renderer estimates indirect light in shadowed areas from the scene. If you started with RT off, restart after turning it back on. To disable the fallback for comparison, set both `KN_AMBIENT=0` and `KN_AMBIENT_SPECULAR=0` before launch. |
-| **True PC Mouse & Keyboard** | Crisp 1:1 mouse aim, **interactive world-map mouse drag & wheel zoom**, **mouse-wheel sniper scope zoom**, **true first-person driver cockpit view**, 4 independent FOV sliders (`80°–120°`), and automatic keyboard/controller button prompts. |
-| **`F10` Graphics Studio & PC Doctor** | Click, drag or scroll in the menu, with **4 one-click engine quality presets** (*Console Default / FPS Boost / PC High / PC Ultra+*), **77 categorized engine graphics options** (shadows, fog, water, draw distance), live **crowd & traffic density** sliders, and a one-click `doctor` PC health check. |
-| **Native OpenXR 6DoF VR** | Works with **Quest 2 / 3 / Pro**, **Pico**, and **SteamVR**: includes first-person **6DoF motion-tracked hands**, **independent right-hand gun aiming**, **4 stereo 3D modes**, and a **floating 3D HUD panel** (zero overhead in normal 2D play). |
-
----
-
-## What you need
-
-| | Minimum (1080p) | Recommended (1440p / 4K / VR) |
+| Double-click | Runtime | Saves and graphics settings |
 | :--- | :--- | :--- |
-| **Windows** | Windows 10 (20H1+) or Windows 11 64-bit | Windows 11 64-bit (latest updates) |
-| **GPU** | Direct3D 12 with Shader Model 6.6 & mesh shaders (RTX 2060 / RX 6600+) | RTX 4070 / RX 7800 XT / RX 7900 XTX / RX 9070 XT or newer |
-| **VRAM** | **8 GB** (auto VRAM guard active; 6 GB cards can use `-SeriesS`) | **12 GB or more** |
-| **CPU** | 6-core CPU with AVX2 (Intel 10th Gen / Ryzen 3000+) | 8+ cores (Ryzen X3D, Dual-CCD Ryzen 9, or Intel 13th/14th Gen) |
-| **RAM** | **16 GB** (with system-managed pagefile enabled) | **32 GB** dual-channel |
-| **Storage** | **SSD** (~4 GB free for shader & pipeline cache) | NVMe SSD |
+| **`start-kestrel-next.cmd`** | **Windows Native desktop · default** | `native/data/` |
+| `start-kestrel-next-vr.cmd` | Native OpenXR | `native/vr-data/` |
+| `start-kestrel-classic.cmd` | Classic desktop | `data/` |
+| `start-kestrel-classic-vr.cmd` | Classic OpenXR | Existing Classic `data/` |
 
----
+**Back up before upgrading.** Exit the game and keep your previous installation. Copy its `data/` to the new extraction root before first use. Keep `game_dir.txt`, `save-backups/` and custom bindings as needed. If you already have Native profiles, also preserve `native/data/`, `native/vr-data/`, `native/vr-profile/`, `native/save-backups/` and custom INIs under `native/`. Do not copy old binaries over new ones.
 
-## Controls
+Native desktop and Native VR **each make a separate, verified copy on first preparation** of `saves/` and `storage/` from this installation's `data/7952987A/`. Without a Classic save, each starts fresh. Existing Native progress is never re-imported. The three profiles do not sync back and forth. Native desktop and VR share only the rebuildable renderer files and pipeline cache.
+
+**If Native cannot start, the launcher names the corresponding Classic shortcut and explains why.** It never silently switches engines or writes your new progress back to Classic. `doctor-kestrel-next.cmd` and `bench-kestrel-next.cmd` remain Classic tools.
+
+## Native highlights
+
+- **Rendering:** Revised vehicle reprojection and edge handling for FSR frame generation, a separate high-resolution HUD and a road shading correction. Frame generation starts off; enable it in F10 if desired.
+- **Latency:** Common settings on AMD show Anti-Lag 2. Expert also lists Reflex as NVIDIA-only. NVIDIA users retain Reflex Off / On / Boost. Availability depends on your adapter and driver.
+- **Keyboard and mouse:** `R` or Mouse4 reloads, `X` or Backspace goes back, `T` activates focus, `G` sounds the horn. Right-click aim defaults to 0.60×. Edit `native/bindings.ini` for desktop or `native/vr-profile/bindings.ini` for VR. Classic-specific gestures are listed below.
+- **Story tools:** The regular desktop launch includes **F10 → Cheats**, with 79 entries across nine categories. Effects start off. The first effect requires a verified backup; training edits get separate backups. Use `-NoStoryTools` to opt out. [Controls and recovery](STORY.md)
+- **OpenXR:** Start your OpenXR runtime before playing in VR. `F11` recenters; `Ctrl + F11` switches cinema and immersive modes. F10 includes stereo, head tracking, motion controls and HUD settings. VR uses real frames only, without desktop story tools.
+
+> **Verification:** Native story tools and VR have passed offscreen checks including save copies, D3D12 eye readback and simulated OpenXR sessions. In-game tool effects, physical headsets and tracked controllers still need hands-on validation. No physical NVIDIA GPU was tested.
+
+## Requirements and troubleshooting
+
+- Windows 10/11 x64, an x86-64-v3 CPU (including AVX2) and a recent graphics driver. Native checks for a supported AMD or NVIDIA GPU with D3D12 SM 6.6, resource binding tier 3, tiled resources tier 2, mesh shaders, enhanced barriers and DXR 1.1. Allow at least **8 GB free** for initial preparation, plus room for cache growth.
+- **Check only:** Run `.\start-kestrel-next.cmd -DryRun -GameDir "D:\Games\MyGame"` from the extracted folder. Before setup this checks the distribution, game build and GPU. After setup it also checks the pipeline list and selected components. `-PrepareOnly` builds local files and prepares the cache without starting gameplay. Both flags work with the Native VR shortcut too.
+- **Recompiling every time?** No. The first setup uses compatible local Classic pipeline descriptions where available. Otherwise it prepares compute pipelines, then learns draw states as you play. A driver, GPU, pack or install path change can require preparation again. Don't clear the cache for normal updates.
+- **Reporting a problem:** Include your GPU, driver, launcher and reproduction steps in an [issue](https://github.com/niansi12580/kestrel-next/issues/new). Check the current log under `native/logs/` and remove private paths. Do not upload game files, generated programs, renderer packs or saves.
+
+<details>
+<summary><b>Classic shortcuts and special gestures</b></summary>
+
+These instructions are for `start-kestrel-classic.cmd`. Use `-KeepIme` to keep your current input method in Classic.
 
 ### Overlay & Window Shortcuts
 
@@ -134,65 +100,18 @@ This update targets rear-bumper smearing and shadow flicker with FSR 3.1 frame g
 
 **Reload bindings:** Keyboard `R` sends pad X. Keyboard `X` now sends pad B; `Backspace` still goes back. Existing custom bindings take priority. To adopt the new layout in `bindings.ini`, replace the two button lines with `X = R, Mouse4` and `B = X, Backspace`, then restart.
 
----
-
-## OpenXR VR mode
-
-1. Start your headset runtime on PC first (**Virtual Desktop VDXR**, **Quest Link**, or **SteamVR**).
-2. Double-click **`start-kestrel-next-vr.cmd`** (or run `.\start-kestrel-next.ps1 -Vr -VrStereo hybrid` for alternating true-eye stereo).
-3. Put on your headset:
-   - Press **`F11`** to center your view, and press **`V`** for first-person view to activate **6DoF tracked hands & independent right-controller gun aiming**.
-   - Open **`F10`** anytime to switch between *Immersive 6DoF* and *3D Cinema Screen*, toggle the *Floating 3D HUD*, or adjust head/hand tracking.
-
----
-
-## FAQ
-
-<details>
-<summary><b>What if the game won’t start or crashes?</b></summary>
-
-Double-click `doctor-kestrel-next.cmd` and follow the report. If the problem persists, [open an issue](https://github.com/niansi12580/kestrel-next/issues/new) with your GPU model, driver version and steps to reproduce it.
-
 </details>
 
-<details>
-<summary><b>Which files should I keep when updating?</b></summary>
+## Source and builds
 
-Close the game. Keep `data/` (saves and settings), `save-backups/`, `cache/`, `game_dir.txt` and any custom `controls.ini` or `bindings.ini`. Back up these files before updating: the ZIP includes a default `controls.ini`.
-
-</details>
+The Windows Native backend is based on the Hustler work in [Darner v2026.12.26.01](https://git.gtahub.st/TrustNo1/Darner/releases/tag/v2026.12.26.01). See the [Windows build instructions](https://github.com/niansi12580/kestrel-next/blob/v0.40.0/native-lab/BUILD.md) for the exact upstream source, checksum, Kestrel changes, offscreen tests and packaging commands.
 
 <details>
-<summary><b>Does every launch recompile all pipelines?</b></summary>
-
-No. **From cache** counts reused pipelines. Only **Compiled** counts new work. A GPU, driver or shader change may require a partial rebuild.
-
-</details>
-
-<details>
-<summary><b>How do I fix low FPS or stutter?</b></summary>
-
-For low FPS, try **F10 → Engine → FPS Boost**. If stutter only starts with frame generation, turn it off and compare the same route.
-
-</details>
-
-<details>
-<summary><b>How do I keep my Chinese input method active?</b></summary>
-
-In the extracted folder, open PowerShell and run `.\start-kestrel-next.cmd -KeepIme`. This applies to one launch only.
-
-</details>
-
-[Release notes](https://github.com/niansi12580/kestrel-next/releases)
-
----
-
-<details>
-<summary><b>For developers: measured benchmarks, repository layout &amp; building from source</b></summary>
+<summary><b>Classic only: previous measurements, crates and build steps</b></summary>
 
 <br>
 
-### Measured performance (`Ryzen 9 9900X` + single-DIMM `16 GB DDR5-6000` + `RX 7900 XTX`)
+### Earlier Classic measurements — not a v0.40.0 Native benchmark (`Ryzen 9 9900X` + single-DIMM `16 GB DDR5-6000` + `RX 7900 XTX`)
 
 | Scenario (`2560x1440 -> 3840x2160` 4K output) | Frame rate | System RAM |
 | :--- | :--- | :--- |
@@ -206,7 +125,7 @@ In the extracted folder, open PowerShell and run `.\start-kestrel-next.cmd -Keep
 - `crates/kn-gpu` & `crates/kn-shader` — D3D12 host backend, GFX10.3 → SM 6.6 DXIL compiler, drain-safe DXR 1.1 ray tracing, FSR/DLSS/XeSS upscaling & frame generation, OpenXR stereo runtime, and `F9`/`F10` overlay.
 - `crates/kn-recomp` — 18 hot-function native `AVX2 / AVX-512` detours.
 - `crates/kn-hle`, `crates/kn-loader` & `crates/kn-game` — PE64 loader, system HLE, 3-zone Dual-CCD / X3D thread scheduler, 4× parallel DirectStorage, PC mouse/keyboard & 6DoF dual-arm IK.
-- `scripts/` — One-click Windows launchers (`start-kestrel-next.cmd`, `start-kestrel-next-vr.cmd`, `doctor-kestrel-next.cmd`) and default `controls.ini`.
+- `scripts/` — Windows launchers including `start-kestrel-classic.cmd`, `start-kestrel-classic-vr.cmd` and the Classic Doctor and default `controls.ini`.
 
 ### Building from source
 
@@ -221,12 +140,10 @@ The optional Streamline binaries are not in Git. To stage the same production ru
 
 </details>
 
----
-
 ## License & acknowledgements
 
 Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 
-Built upon clean-room research and open-source GPLv3 community foundations including `larp`, `larp-amd`, `Darner`, and `larp-vr`.
+Built upon clean-room research and open-source GPLv3 community foundations including `larp`, `larp-amd`, `Darner`, `Hustler`, and `larp-vr`.
 
 The NVIDIA path adapts parts of [VODKA v0.7.0](https://github.com/skuza-oss/vodka/tree/ad61e45734ef790fe2de3f16e425eb566e48fc2d). See [third-party notices](THIRD-PARTY-NOTICES.md) for changes, attribution, and separate terms for NVIDIA® DLSS, NGX and NVIDIA Reflex runtime files.

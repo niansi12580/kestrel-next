@@ -12,7 +12,7 @@ LIB = "native/crates/darner-pc/src/"
 HASH = lambda b: hashlib.sha256(b).hexdigest()
 
 
-def prepare(archive, root, *, menu_test=False):
+def prepare(archive, root, *, menu_test=False, parity=False, windows_release=False):
     if HASH(archive.read_bytes()) != PIN:
         raise ValueError("Wrong source archive, expected Darner tag v2026.12.26.01")
     if root.absolute() != root.resolve() or root.name != "upstream":
@@ -35,7 +35,12 @@ def prepare(archive, root, *, menu_test=False):
                 continue
             src[name] = z.read(info)
     prev = root.parent / "overlay-manifest.json"
-    known = json.loads(prev.read_bytes())["changes"] if prev.is_file() else {}
+    known = {}
+    if prev.is_file():
+        last=json.loads(prev.read_bytes())
+        if last.get("source")!=PIN or last.get("revision")!=REF:
+            raise ValueError("Build root belongs to another upstream revision")
+        known={**last.get("inactive",{}), **last["changes"]}
     result = dict(src)
 
     def change(file, old, new):
@@ -160,8 +165,31 @@ def prepare(archive, root, *, menu_test=False):
     result[LIB+"panels/f1/overlay/kn-eagle.rgba"]=art[:144*120*4]
     from design import adapt
     adapt(result,LIB,change,add)
+    from hud import adapt as separate_hud
+    separate_hud(change,add)
+    from car import adapt as vehicle
+    vehicle(result,LIB,change)
+    from skin import adapt as skin
+    skin(result,LIB,change,add,art)
+    from kn_shade import adapt as shade
+    shade(result,change,add)
+    from latency import adapt as latency
+    latency(result,LIB,change,add)
     if menu_test:
         add('panels/f1/look.rs', (HERE / 'kn_menu_test.rs').read_text(encoding='utf8'))
+        add('panels/f1/look.rs', (HERE / 'kn_latency_menu_test.rs').read_text(encoding='utf8'))
+        add('panels/f1/studio.rs', '''#[cfg(test)]
+pub(super) fn kn_tools_preview(s:&mut State, page:usize) {
+    // Synthetic identity: do not inspect the player's system or profiles.
+    edit(s).gpu="GPU unknown".to_owned();
+    if let Some(&p)=PAGES.get(page) {open(s,p)} else {leave(s)}
+}''')
+    if parity or windows_release:
+        from port import migrate
+        migrate.adapt(result, LIB, change, add, menu_test)
+    if windows_release:
+        from port import windows
+        windows.adapt(result,change,add)
     changes={k:HASH(v)for k,v in result.items() if src.get(k)!=v}
     for k,v in result.items():
         path=root/k
@@ -174,7 +202,14 @@ def prepare(archive, root, *, menu_test=False):
         path.parent.mkdir(exist_ok=True,parents=True)
         path.write_bytes(v)
     if prev.is_symlink() or prev.resolve()!=prev or (prev.exists() and prev.stat().st_nlink!=1):raise ValueError(prev)
-    prev.write_text(json.dumps(dict(revision=REF,source=PIN,changes=changes),indent=2)+"\n",encoding="utf8")
+    # A test-only file may disappear from the module tree on the shipping
+    # pass. Keep its previous hash, not its contents, so a later test build
+    # can refresh that file while still rejecting unexpected local edits.
+    inactive={k:h for k,h in known.items() if k not in result}
+    record=dict(revision=REF,source=PIN,changes=changes)
+    if inactive:
+        record["inactive"]=inactive
+    prev.write_text(json.dumps(record,indent=2)+"\n",encoding="utf8")
     print("Overlay:",len(changes),"local changes on top of",REF)
 
 
@@ -183,5 +218,7 @@ if __name__=="__main__":
     p.add_argument("archive",type=Path)
     p.add_argument("root",type=Path)
     p.add_argument('--menu-test', action='store_true', help='Include the opt-in F10 interaction fixture in a test build')
+    p.add_argument('--parity', action='store_true', help='Build the Native desktop story and OpenXR ports in their own test root')
+    p.add_argument('--windows-release', action='store_true', help='Portable Windows frontend, including story tools and OpenXR')
     args=p.parse_args()
-    prepare(args.archive,args.root.absolute(),menu_test=args.menu_test)
+    prepare(args.archive,args.root.absolute(),menu_test=args.menu_test,parity=args.parity,windows_release=args.windows_release)

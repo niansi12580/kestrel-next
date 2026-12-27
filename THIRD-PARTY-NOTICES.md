@@ -1,4 +1,51 @@
-# Kestrel-Next 0.30.2 — third-party notices
+# Kestrel-Next 0.40.0 — third-party notices
+
+## Windows Native
+
+The v0.40.0 portable runtime uses [Darner v2026.12.26.01](https://git.gtahub.st/TrustNo1/Darner/releases/tag/v2026.12.26.01),
+commit `152ae6a23800b91e039241df7e32b7eddcfc1a79`, including the Windows Native
+work from Hustler by CoinTosser, larp by CNF and LarpCity, under GPL-3.0-or-later.
+The Windows ZIP preserves Darner's LICENSE, NOTICE.md, CREDITS.md and
+THIRD-PARTY-NOTICES.md in `licenses/darner/`. See also the bundled
+`licenses/opus-1.5.2/COPYING` and `licenses/libdeflate-1.27/COPYING`. The
+TrueKeys components by FiveNine are GPL-3.0-only; see `licenses/truekeys/`
+for their license and the separate credits for the input symbols. The three
+MIT-licensed Menyoo DX12 dependencies by joeplenty retain their LICENSE-MIT
+files under `licenses/darner-coop/`, `licenses/darner-mp/` and
+`licenses/darner-mp-relay/`. Native does not enable online play.
+
+Corresponding source: [Kestrel v0.40.0](https://github.com/niansi12580/kestrel-next/tree/v0.40.0),
+including the [overlay and build instructions](https://github.com/niansi12580/kestrel-next/blob/v0.40.0/native-lab/BUILD.md),
+and the [exact underlying Darner source archive](https://git.gtahub.st/TrustNo1/Darner/archive/v2026.12.26.01.zip)
+(SHA-256 `dfd050240dc9271c846865db71269375d1160a9e9580cdf9624ddee84dce55ee`).
+Kestrel changes include the Windows setup and adapter checks, offline profiles,
+menus and translations, HUD and vehicle compositing, road shading, latency
+options, desktop story tools and OpenXR integration. No locally generated
+title program or game renderer pack is part of this distribution.
+
+OpenXR uses the Khronos loader and openxr-rs. Microsoft Direct3D 12 Agility SDK,
+AMD FidelityFX, NVIDIA runtime files and the optional story SDK remain subject
+to their respective licenses. No GPU driver is bundled. The optional Anti-Lag 2
+binding calls the installed driver, following the
+[GPUOpen Anti-Lag 2 SDK D3D12 interface](https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK/tree/390aa4a8c8655d0ae6e90079db2c85e103a96da3).
+
+```text
+Copyright (c) 2024 Advanced Micro Devices, Inc. All rights reserved.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+```
 
 ## Offline F10 story tools
 

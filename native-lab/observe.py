@@ -25,6 +25,80 @@ def running_log(logs, marker):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def rear_samples(lines):
+    """Count observed samples, not whole frames or all full-resolution pixels."""
+    totals = dict(samples=0, masks=0, motion_fits=0, rear_changes=0, shade_changes=0,
+                  body_but_no_mask=0, missing_stencil=0, kept_paint=0, edge_pass_samples=0, edge_changes=0, malformed=0)
+    for line in lines:
+        if "KN_NATIVE_CAR_SAMPLE " not in line:
+            continue
+        fields = dict(Report.KV.findall(line.split("KN_NATIVE_CAR_SAMPLE ",1)[1]))
+        try:
+            w, h = map(int, fields["box"].split("x"))
+            stencil,body,seed,covered,rear,shade,fr,fs,paint = (int(fields[k]) for k in
+                ("stencil","body","seed","covered","rear","shade","fixed_rear","fixed_shade","paint_kept"))
+            if not (fields["step"]=="8" and 0<=w<=4096 and 0<=h<=4096
+                    and 0<=seed<=body<=stencil and 0<=fr<=rear and 0<=fs<=shade
+                    and 0<=covered and 0<=paint<=shade):
+                raise ValueError("bad counters")
+            fit = float(fields["car_px"]) >= 0 and float(fields["road_px"]) >= 0
+            edge=int(fields.get("edge_changes","0"))
+            if edge<0: raise ValueError("bad edge counter")
+        except (KeyError,TypeError,ValueError):
+            totals["malformed"]+=1
+            continue
+        has = w > 0 and h > 0 and covered>0
+        totals["samples"]+=1
+        totals["masks"]+=int(has)
+        totals["missing_stencil"]+=int(not stencil)
+        totals["body_but_no_mask"]+=int(body>0 and not has)
+        totals["motion_fits"]+=int(has and fit)
+        totals["rear_changes"]+=int(fr>0)
+        totals["shade_changes"]+=int(fs>0)
+        totals["kept_paint"]+=int(paint>0)
+        totals["edge_pass_samples"]+=int("edge_changes" in fields)
+        totals["edge_changes"]+=int(edge>0)
+    return totals
+
+
+def amd_latency(lines):
+    """Differentiate driver initialization, accepted input ticks, and FG marks.
+
+    Values are cumulative in one process. A closed log records active=false,
+    not the absence of previously paced ticks. update_us is not click latency.
+    """
+    state = {"driver": "unknown", "event": "none", "accepted_input": False,
+             "fg_markers": False, "malformed": 0}
+    counters = ("input_ticks", "render_end", "real", "generated", "errors")
+    for line in lines:
+        if "KN_NATIVE_AL2 " in line:
+            fields = dict(Report.KV.findall(line.split("KN_NATIVE_AL2 ",1)[1]))
+            if fields.get("driver") in ("ready", "unavailable"):
+                state["driver"] = fields["driver"]
+                state["requested"] = fields.get("requested") == "true"
+            if "failed" in fields:
+                state["failure"] = fields["failed"]
+                state["active"] = False
+            continue
+        if "KN_NATIVE_AL2_SAMPLE " not in line:
+            continue
+        fields = dict(Report.KV.findall(line.split("KN_NATIVE_AL2_SAMPLE ",1)[1]))
+        try:
+            values = {k:int(fields[k]) for k in counters}
+            if (fields["event"] not in ("enabled","disabled","sample","closed")
+                    or any(fields[k] not in ("true","false") for k in ("active","requested"))
+                    or any(v<state.get(k,0) for k,v in values.items())):
+                raise ValueError("bad latency sample")
+        except (KeyError,TypeError,ValueError):
+            state["malformed"] += 1
+            continue
+        state.update(values, event=fields["event"], requested=fields["requested"]=="true",
+                     active=fields["active"]=="true" and "failure" not in state,
+                     accepted_input=values["input_ticks"]>0,
+                     fg_markers=all(values[k]>0 for k in ("render_end","real","generated")))
+    return state
+
+
 def extra(body, side, rows):
     lines = body.splitlines()
     by_line = {r["line"]: r for r in rows if not r.get("exclude")}
@@ -39,6 +113,13 @@ def extra(body, side, rows):
         info["last_window"] = {k: last.get(k) for k in
                                ("line","n","s","real","output","draws","calls","p95","p99","settings","exclude")}
     if side == "B":
+        if "KN_NATIVE_AL2" in body:
+            info["anti_lag2"] = amd_latency(lines)
+        if "KN_NATIVE_CAR ready=" in body:
+            info["car_layer"] = next((s.split("ready=",1)[1].split()[0] for s in lines
+                                      if "KN_NATIVE_CAR ready=chase-" in s), "unknown")
+            info["car_samples"] = rear_samples(lines)
+        info["hud_after_fg"] = "KN_NATIVE_HUD actual=post_fg" in body
         memory = [tuple(map(int, m)) for m in re.findall(
             r"(\d+) of (\d+) MiB on the card, (\d+) beside it",body)]
         if memory:

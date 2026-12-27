@@ -8,11 +8,9 @@
 
 <p><a href="README.md">English</a> · <b>简体中文</b></p>
 
-<h3>在 Windows 上原生畅玩你自己拥有的 Xbox Series 游戏版本</h3>
+<h3>v0.40.0 · 已转向 Windows 原生编译，画质巨幅提升</h3>
 
-没有虚拟机，也没有云串流 —— 一个 <code>kestrel-next.exe</code> 直接在你的电脑独显与 VR 头显上原生运行。
-
-<br><br>
+默认使用 Windows Native 运行库和 Direct3D 12 渲染器。经典版仍可单独启动。
 
 <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-native-0078D4?style=flat-square&logo=windows11&logoColor=white">
 <img alt="Direct3D 12" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.6-107C10?style=flat-square">
@@ -22,70 +20,54 @@
 <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-A42E2B?style=flat-square">
 <a href="https://github.com/niansi12580/kestrel-next/releases/latest"><img alt="Download Latest Release" src="https://img.shields.io/badge/下载整合包-latest%20release-2EA043?style=flat-square"></a>
 
-<br><br>
-<b><a href="#三步开玩">三步开玩</a></b> ·
-<a href="#核心亮点">核心亮点</a> ·
-<a href="#配置要求">配置要求</a> ·
-<a href="#快捷键与键位">快捷键与键位</a> ·
-<a href="#vr-模式上手">VR 模式</a> ·
-<a href="#常见问题">常见问题</a>
-
 </div>
 
-<br>
-
-> [!NOTE]
-> **纯净开源声明**：本项目基于 `GPL-3.0-or-later` 开源，**不包含任何游戏本体文件、固件密钥或受版权保护的资源**。你需要自备合法拥有的游戏文件；程序全程离线运行，且绝不会修改你的游戏目录。
-
----
+我们在 RX 7900 XTX 上实玩时，最直观的感受是**画面比经典版清晰得多**。这次还针对高速行车时的车尾、车底阴影、路面标线和 4K HUD 做了修正。画质描述来自实际观感，不代表固定的帧率增幅，也不保证每台机器都完全消除拖影。
 
 ## 三步开玩
 
-1. **下载解压**：前往 [**Releases 页面**](../../releases/latest) 下载最新的 `Kestrel-Next-v*-win64.zip`，解压到固态硬盘（SSD）任意文件夹。
-2. **双击启动**：双击 **`start-kestrel-next.cmd`**，首次运行会弹出文件夹选择框，选中你的游戏目录即可一键进入（之后会自动记住路径）：
-   - 想要 **一键硬件与环境体检**：双击 **`doctor-kestrel-next.cmd`**
-   - 想要 **戴头显玩 6DoF VR 模式**：先开 Virtual Desktop / Quest Link / SteamVR，再双击 **`start-kestrel-next-vr.cmd`**
-   - 首次启动默认使用英文。按 **F10 → Picture → Language** 选择 **简体中文**，菜单和性能面板会立即切换，下次启动仍保留你的选择。
-3. **游戏内实时调节**：进游戏后随时按 **`F10`** 打开设置菜单（帧率上限、超分、帧生成、光追、FOV、画质预设），按 **`F9`** 查看帧率与显存监控。
+1. 从 [v0.40.0 正式版](https://github.com/niansi12580/kestrel-next/releases/tag/v0.40.0) 下载 **`Kestrel-Next-v0.40.0-win64.zip`**，完整解压到可写的 SSD 目录。不要解压进游戏目录。**有旧进度？先按下面的升级说明复制存档。**
+2. 双击 **`start-kestrel-next.cmd`**，选择自己拥有的 Xbox Series **1.0.2.1** 游戏目录。第一次会在本机准备 Windows 程序、渲染包和已知管线。请等窗口完成，无需安装编译工具。
+3. 进入后按 **F10 → Picture → Language → 简体中文**。新用户默认英文，后续保留各自选择。**F9** 依次显示鹰标和帧率、详细数据、隐藏；开帧生成时精简档显示输出 FPS。
 
-**一个入口，一份进度。** 正常启动后按 **F10 → 作弊** 即可使用单机工具。每次启动默认全关。第一次使用会先将当前已落盘的存档备份到 `save-backups/`，校验通过才生效。只浏览菜单不会备份。确认修改训练数据前会另做一次备份。[单机工具、旧存档迁移与恢复](STORY.zh-CN.md)
+> 原生编译的是 Kestrel 的运行库和渲染器。Windows 直接加载从你自己的文件在本机生成的程序，并非取得游戏源码后重新编译。下载包不含游戏本体、密钥、个人存档或预制的游戏渲染包。
 
-**0.30.2 更新**：在 **F10 → 引擎画质** 里点击或拖动滑条，松开确认，右键或 Esc 取消；点「还原」可重新跟随游戏原值。77 项参数保留具体档位和生效时间，分类和预设用分段选择。
+## 启动与存档
 
-本版还针对高速开车时 FSR 3.1 插帧的车尾模糊和车影闪烁、上妆后脸部发黑、自动修车打断车内看手机做了修正。原生 Windows 桌面模式为 RX 7000 增加定向绘制同步，并默认记录 GPU 故障位置供排查。无需清空着色器缓存。
-
-**常用操作**：打开 **F10 → 作弊 → 角色 → 训练与上限** 调整当前主角的三项训练。短按 **F5** 可独立调节双扳机压力，驾驶时按 **G** 鸣笛。[夜视与视频播放选项](STORY.zh-CN.md#夜视与画面恢复)
-
----
-
-## 核心亮点
-
-| 特性 | 实际游玩体验 |
-| :--- | :--- |
-| **解锁 30 帧上限** | 支持 **`60 / 120 / 不限帧率`** 高刷运行；4K 超分下原生可达 `30 ~ 58 FPS`，开启 2x 帧生成可达 **`65 ~ 90+ FPS`**。 |
-| **省内存、不爆 8G 显存** | 游戏运行实测仅占 **`5.1 ~ 6.6 GB` 内存**，**16 GB 内存电脑**无需担心爆内存；内置 **8 GB 显卡自动显存保护**，长时间跑图不掉帧。 |
-| **A 卡 / N 卡全满血** | 开箱内置 **AMD FSR 4.1.2 / 3.1.6**、**NVIDIA DLSS 4.5**、**Intel XeSS**、帧生成（含高速行车防鬼影）及 **Reflex / Anti-Lag 2** 低延迟。 |
-| **光追与间接光照** | 关闭光追时根据场景估算背光面和反射的光照。若启动时已关闭光追，重新开启后请重启游戏。要对比关闭补光的效果，启动前同时设置 `KN_AMBIENT=0` 和 `KN_AMBIENT_SPECULAR=0`。 |
-| **真正顺手的 PC 键鼠** | **1:1 零延迟鼠标视角**、**大地图鼠标拖拽平移与滚轮缩放**、**狙击镜滚轮变倍**、**真第一人称驾驶舱视角**、四档独立 FOV（80°–120°），屏幕按键图标自动在键鼠与手柄间切换。 |
-| **`F10` 画质工作台 & 一键体检** | 支持鼠标悬浮、点击、拖动和滚轮操作：提供 **4 档一键引擎画质预设**（主机原版 / 高帧优先 / 均衡高画质 / 极致拉满），按分类解锁 **77 项底层画质参数**（阴影、体积雾、水面、视距）及实时**人群/车流密度**与**去景深开关**；自带 `doctor` 一键电脑体检。 |
-| **原生 OpenXR 6DoF VR** | 支持 **Quest 2 / 3 / Pro**、**Pico 4 / Ultra**、**SteamVR** 头显：提供第一人称**体感双手骨骼追踪**、**右手柄独立举枪瞄准**（头看左边、手朝右开枪）与 **3D 悬浮透明 HUD**；平时玩 2D 模式完全零开销。 |
-
----
-
-## 配置要求
-
-| 项目 | 最低配置（1080p 流畅游玩） | 推荐配置（2K / 4K 高画质或 VR） |
+| 双击入口 | 使用的版本 | 进度与画质设置 |
 | :--- | :--- | :--- |
-| **操作系统** | Windows 10（20H1+）或 Windows 11 64 位 | Windows 11 64 位最新版 |
-| **显卡 (GPU)** | 支持 DX12 SM 6.6 + 网格着色器：RTX 2060 / RX 6600 或更高 | RTX 4070 / RX 7800 XT / RX 7900 XTX / RX 9070 XT 或更高 |
-| **显存 (VRAM)** | **8 GB**（自动开启显存保护；6 GB 可加 `-SeriesS` 参数） | **12 GB 及以上** |
-| **处理器 (CPU)** | 支持 AVX2 的 6 核处理器（Intel 10 代 / 锐龙 3000 及以上） | 8 核及以上（锐龙 X3D / Zen 4·5 双 CCD / Intel 13·14 代自动优化） |
-| **内存 (RAM)** | **16 GB**（开启系统自动管理虚拟内存） | **32 GB** 双通道内存 |
-| **硬盘** | **固态硬盘 (SSD)**（预留约 4 GB 管线缓存空间） | NVMe 固态硬盘 |
+| **`start-kestrel-next.cmd`** | **Windows Native 桌面版，默认** | `native/data/` |
+| `start-kestrel-next-vr.cmd` | Native OpenXR | `native/vr-data/` |
+| `start-kestrel-classic.cmd` | 经典桌面版 | `data/` |
+| `start-kestrel-classic-vr.cmd` | 经典 OpenXR | 沿用经典版 `data/` |
 
----
+**升级先备份。** 退出游戏，保留原安装目录。把旧版的 `data/` 复制到新解压目录的根部，按需带上 `game_dir.txt`、`save-backups/` 和自定义键位。已有 Native 用户请另保留 `native/data/`、`native/vr-data/`、`native/vr-profile/`、`native/save-backups/` 和 `native/` 下的自定义 INI。不要用旧程序覆盖新程序。
 
-## 快捷键与键位
+Native 桌面版与 VR **分别在第一次准备时**，从当前安装的 `data/7952987A/` 复制并校验 `saves/` 和 `storage/`。没有旧档就从空档开始。已有的 Native 进度不覆盖，之后三份进度不互相同步。两种 Native 模式只共用可重建的渲染文件和管线缓存。
+
+**不满足条件时，启动器会显示原因和对应的经典版入口。** 由你决定是否切换，不会自动打开另一个版本或把新进度写回旧档。`doctor-kestrel-next.cmd` 与 `bench-kestrel-next.cmd` 仍用于经典版。
+
+## Native 亮点与操作
+
+- **渲染**：优化 FSR 帧生成时的车尾重投影和画面边缘，分离高分辨率 HUD，减少文字和车影被错误插值。新增路面着色修正。初始关闭帧生成，按需在 F10 开启。
+- **低延迟**：AMD 显卡在常用设置里显示 Anti-Lag 2；专家模式额外列出仅限 NVIDIA 的 Reflex。NVIDIA 显卡保留 Reflex 关 / 开 / 增强。功能取决于实际显卡和驱动。
+- **键鼠**：`R` 或鼠标侧键换弹，`X` 或 `Backspace` 返回，`T` 专注，`G` 喇叭。右键瞄准默认 0.60 倍。桌面版键位在 `native/bindings.ini`，VR 键位在 `native/vr-profile/bindings.ini`。经典版专用手势见下方。
+- **单机工具**：普通桌面入口的 **F10 → 作弊** 包含 9 组、79 个设置和操作，默认关闭。首次实际生效前先备份，训练修改另备份。`-NoStoryTools` 可跳过工具。[详细用法和回档](STORY.zh-CN.md)
+- **OpenXR**：先启动你使用的 OpenXR 运行时。按 `F11` 回正，`Ctrl + F11` 切换影院与沉浸模式。F10 提供双眼模式、头部跟踪、体感双手和 HUD 设置。VR 使用真实帧，不开插帧或单机工具。
+
+> **验证范围：** Native 的单机工具和 VR 已做离屏测试，包括存档副本、D3D12 双眼回读和模拟 OpenXR 会话。游戏内工具效果、真实头显与手柄仍待验收；NVIDIA 路径未做 N 卡实机验收。
+
+## 配置和排查
+
+- Windows 10/11 x64、支持 x86-64-v3（含 AVX2）的处理器、较新的显卡驱动。Native 需要受支持的 AMD 或 NVIDIA 显卡、D3D12 SM 6.6、资源绑定 Tier 3、分块资源 Tier 2、Mesh Shader、增强屏障及 DXR 1.1。以实际预检结果为准。首次准备至少留出 **8 GB**，之后缓存可能继续增长。
+- **只检查**：在解压目录运行 `.\start-kestrel-next.cmd -DryRun -GameDir "D:\Games\MyGame"`。未准备时只核对发行文件、游戏版本和显卡；已准备时还检查管线与对应组件。`-PrepareOnly` 会准备本机文件和缓存但不进入游戏。VR 入口同样支持这两个参数。
+- **每次都要编译吗？** 不用。首次先准备可识别的管线，有兼容的经典版描述表就复用。没有描述表时，先准备计算管线，游玩时逐步记录绘制状态。换显卡、驱动、渲染包或移动安装目录后可能需要重新准备。日常不要清缓存。
+- **遇到问题**：保留 `native/logs/` 下本次日志，附上显卡、驱动、启动入口和复现步骤[提交反馈](https://github.com/niansi12580/kestrel-next/issues/new)。发出前删掉私人路径，不要上传游戏、存档或本机生成的文件。
+
+<details>
+<summary><b>经典版快捷键与专用手势</b></summary>
+
+以下仅适用于 `start-kestrel-classic.cmd`。保留中文输入法可加 `-KeepIme`。
 
 ### 面板与工具快捷键
 
@@ -118,63 +100,16 @@
 
 **换弹键位：** 键盘 `R` 对应手柄 X，键盘 `X` 对应手柄 B，`Backspace` 仍可返回。已有自定义键位优先。如果保留了旧的 `bindings.ini`，想用新布局，请将对应两行改为 `X = R, Mouse4` 和 `B = X, Backspace`，重启生效。
 
----
-
-## VR 模式上手
-
-1. 先在电脑上启动你的头显串流或运行时（**Virtual Desktop (VDXR)**、**Quest Link** 或 **SteamVR**）。
-2. 双击 **`start-kestrel-next-vr.cmd`**（或命令行运行 `.\start-kestrel-next.ps1 -Vr -VrStereo hybrid` 开启混合真双目立体模式）。
-3. 戴上头显进入游戏后：
-   - 按 **`F11`** 重置正前方视角与身高；按 **`V`** 切换到第一人称即可激活 **6DoF 体感双手与右手柄独立举枪瞄准**。
-   - 按 **`F10`** 可随时开关 `VR 显示模式（沉浸 6DoF / 3D 巨幕）`、`VR 悬浮 3D 界面`、`VR 头部视角追踪` 与 `VR 体感双手`。
-
----
-
-## 常见问题
-
-<details>
-<summary><b>游戏打不开或闪退怎么办？</b></summary>
-
-双击 `doctor-kestrel-next.cmd`，按报告提示排查。若问题仍在，[提交反馈](https://github.com/niansi12580/kestrel-next/issues/new)时附上显卡型号、驱动版本和复现步骤。
-
 </details>
 
-<details>
-<summary><b>升级时要保留哪些文件？</b></summary>
+## 构建与源码
 
-退出游戏，备份并保留 `data/`（存档和设置）、`save-backups/`、`cache/`、`game_dir.txt` 以及自定义的 `controls.ini` 和 `bindings.ini`。压缩包内含默认的 `controls.ini`，升级时别覆盖自己的键位。
-
-</details>
-
-<details>
-<summary><b>每次启动都要重新编译管线吗？</b></summary>
-
-不用。进度条里的「缓存复用」不算重新编译。更换显卡、更新驱动或着色器后，可能需要重编部分管线。
-
-</details>
-
-<details>
-<summary><b>帧率低或画面卡顿怎么办？</b></summary>
-
-帧率低时，试试 **F10 → 引擎画质 → 高帧优先**。如果开帧生成后才卡顿，关掉它再跑同一路段对比。
-
-</details>
-
-<details>
-<summary><b>怎么在游戏里保留中文输入法？</b></summary>
-
-在解压目录打开 PowerShell，运行 `.\start-kestrel-next.cmd -KeepIme`。仅本次启动生效。
-
-</details>
-
-[查看更新记录](https://github.com/niansi12580/kestrel-next/releases)
-
----
+Windows Native 基于 [Darner v2026.12.26.01](https://git.gtahub.st/TrustNo1/Darner/releases/tag/v2026.12.26.01) 的 Hustler 路线。Kestrel 的 [Windows 构建说明](https://github.com/niansi12580/kestrel-next/blob/v0.40.0/native-lab/BUILD.zh-CN.md) 提供固定上游源码、校验值、代码改动、离屏测试与打包命令。经典版仍可从仓库根目录用 `cargo build --release --locked -p kestrel-next` 构建。
 
 ## 开源协议与致谢
 
 本项目基于 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 协议开源，详见 [LICENSE](LICENSE)。
 
-致谢开源社区的 clean-room 研究与 GPLv3 基础贡献（包括 `larp`、`larp-amd`、`Darner` 及 `larp-vr`）。
+致谢开源社区的 clean-room 研究与 GPLv3 基础贡献（包括 `larp`、`larp-amd`、`Darner`、`Hustler` 及 `larp-vr`）。
 
 N 卡路径参考了 [VODKA v0.7.0](https://github.com/skuza-oss/vodka/tree/ad61e45734ef790fe2de3f16e425eb566e48fc2d)。改动、署名、NVIDIA® DLSS、NGX 和 NVIDIA Reflex 运行库的独立许可见[第三方声明](THIRD-PARTY-NOTICES.md)。

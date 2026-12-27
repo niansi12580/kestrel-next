@@ -3,9 +3,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Build,
-    [Parameter(Mandatory)][ValidateSet('pack','verify','native','probe','menu')][string]$Kind,
+    [Parameter(Mandatory)][ValidateSet('pack','verify','native','probe','menu','test-compile')][string]$Kind,
     [string]$Dxc,
-    [ValidateRange(1,12)][int]$Jobs=5
+    [ValidateRange(1,12)][int]$Jobs=5,
+    [switch]$Parity,
+    [switch]$WindowsRelease
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version 3.0
@@ -61,8 +63,28 @@ $env:CARGO_ENCODED_RUSTFLAGS=@('-C','target-cpu=x86-64-v3','-C','link-arg=/Brepr
 $env:CARGO_TARGET_DIR=if($Kind -eq 'pack'){"$lab\pack-build"}else{"$lab\native-build"}
 $env:DXC=$Dxc
 $overlayFlags=@()
+$variant=@()
+if($Parity){
+    $variant=@('--parity')
+    $env:DARNER_BUILD_ID='Kestrel-Next 0.40.0-native.2 | Darner v2026.12.26.01 + KN-Lab'
+}
+if($WindowsRelease){
+    if($Parity){throw 'Choose -WindowsRelease or -Parity. Use separate build roots.'}
+    $variant=@('--windows-release')
+    $env:DARNER_BUILD_ID='Kestrel-Next 0.40.0 | Windows Native | Darner v2026.12.26.01'
+    # C assertions use __FILE__. Keep them useful without leaking the
+    # build machine path. Cargo runs each build script in its crate root.
+    $env:DARNER_OPUS_SRC='../../third-party/opus-1.5.2'
+    $env:DARNER_DEFLATE_SRC='../../third-party/libdeflate-1.27'
+    $env:CARGO_ENCODED_RUSTFLAGS+=([char]31)+'-C'+([char]31)+'link-arg=/PDBALTPATH:%_PDB%'
+}
 $flags=@('--locked','--offline','--target',$target)
 switch ($Kind) {
+    'test-compile' {
+        if(!$Parity -and !$WindowsRelease){throw 'The desktop/VR suite requires -Parity or -WindowsRelease.'}
+        $overlayFlags=@('--menu-test')
+        $opt=@('test','--no-run','-p','darner-pc','-p','darner-input','--lib')+$flags
+    }
     'pack'   {$opt=@('build','--release','-p','darner-pack','--bin','make-pack')+$flags}
     'native' {$opt=@('build','--release','-p','darner-native')+$flags}
     'verify' {$opt=@('check','-p','darner-native')+$flags}
@@ -72,6 +94,8 @@ switch ($Kind) {
         $env:KN_NATIVE_LAB='check'
         $env:KN_LAB_PREVIEW_DIR=$ck
         $env:DARNER_LANGUAGE='zh-CN'
+        $env:DARNER_PC_CONTROLS='darner'
+        $env:DARNER_MNK='1'
         $env:DARNER_CONSOLE='series-x'
         $env:DARNER_FRAME_GENERATION='2x'
         $env:DARNER_FRAME_GENERATOR='fsr'
@@ -85,7 +109,8 @@ switch ($Kind) {
         $env:DARNER_DISPLAY_MODE='borderless'
     }
 }
-& python -B -X utf8 $overlay $bundle $src @overlayFlags
+if($WindowsRelease -and $Kind -eq 'menu'){$env:KN_NATIVE_MODE='check'}
+& python -B -X utf8 $overlay $bundle $src @variant @overlayFlags
 if ($LASTEXITCODE) {throw 'Pinned source validation or integration failed.'}
 Push-Location -LiteralPath $(if($Kind -eq 'pack'){$src}else{"$src\native"})
 try {
@@ -99,7 +124,7 @@ try {
 } finally {
     Pop-Location
     if ($Kind -eq 'menu') {
-        & python -B -X utf8 $overlay $bundle $src
+        & python -B -X utf8 $overlay $bundle $src @variant
         if ($LASTEXITCODE) {throw 'Could not remove opt-in test hooks from source.'}
     }
 }
