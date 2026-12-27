@@ -220,6 +220,13 @@ fn f11_action(down:bool,was:bool,ctrl:bool,shift:bool,ours:bool)->Option<F11>{
         add("render/vr.rs","#[cfg(test)]\npub(super) mod offscreen;")
         add("render/vr.rs","#[cfg(test)]\npub(super) mod xr_mock;")
         out[PC+"render/vr/xr_mock.rs"]=read(HERE/"xr_mock.rs").encode()
+        # The production pose lifetime is 100 ms. A software rasterizer can
+        # spend longer than that on the first eye pair. Observe inputs at
+        # acquisition and correlate them with the actual submitted layers.
+        change("render/vr.rs", "        let immersive = IMMERSIVE.load(Ordering::Acquire);",
+               """        let immersive = IMMERSIVE.load(Ordering::Acquire);
+        #[cfg(test)]
+        xr_mock::observe_inputs(immersive);""")
         change("render/vr.rs","fn f11_pressed() -> Option<F11> {",
                """fn f11_pressed() -> Option<F11> {
     #[cfg(test)]

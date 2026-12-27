@@ -82,6 +82,8 @@ def gather(build, classic, archive):
     files["native/bin/kn-pack.exe"] = get(build / "pack-build" / TARGET / "make-pack.exe")
     overlay = json.loads(get(build / "overlay-manifest.json"))
     check(overlay["source"] == PIN and overlay["revision"] == REF, "Not the pinned backend")
+    check(not any(n.endswith(("/kn_test_agility.rs", "/vr/xr_mock.rs")) for n in overlay["changes"]),
+          "Test overlay is active. Rebuild with -WindowsRelease -Kind native before packaging")
     for key, expected in overlay["changes"].items():
         check(good_path(key) and digest(get(upstream / key)) == expected, "Overlay mismatch: " + key)
     for n in ("NOTICE.md", "LICENSE", "CREDITS.md", "THIRD-PARTY-NOTICES.md"):
@@ -115,7 +117,9 @@ def audit(files, build):
             for spelling in {pattern.lower().replace("\\", "/"), pattern.lower().replace("/", "\\")}:
                 check(all(spelling.encode(enc) not in low for enc in ("utf-8", "utf-16-le")),
                       "Embedded development data: " + n)
-    check(b"KN_NATIVE_MODE" in files["native/bin/darner_native.dll"], "Not the release runtime")
+    runtime = files["native/bin/darner_native.dll"]
+    check(b"KN_NATIVE_MODE" in runtime and b"KN_NATIVE_CHECK" in runtime and
+          b"KN synthetic offscreen runtime" not in runtime, "Not the release runtime")
     check(b"KN_BUILD supported=true" in files["native/bin/kn-setup.exe"], "Not the release helper")
     check(b"KN_STORY_TOOLS" in files["bin/kestrel-next.exe"], "Classic desktop tools missing")
     check(b"'-Classic'" in files["bench-kestrel-next.ps1"], "Classic benchmark misrouted")

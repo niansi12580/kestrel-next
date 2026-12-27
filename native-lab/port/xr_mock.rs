@@ -38,6 +38,8 @@ struct Model {
     hands: u32,
     aimed: u32,
     pressed: u32,
+    input: Option<InputFrame>,
+    slow_frames: u32,
     flat: bool,
     fail_system: bool,
     missing_graphics: bool,
@@ -54,6 +56,24 @@ struct Model {
 
 thread_local! {
     static MODEL:RefCell<Model>=RefCell::new(Model::default());
+}
+
+struct InputFrame {
+    frame: u32,
+    at: std::time::Instant,
+    both: bool,
+    aimed: bool,
+    pressed: bool,
+}
+
+// This callback is compiled only in the opt-in offscreen tests. It reads
+// the real controller API, not the model's expected buttons or pose data.
+pub(super) fn observe_inputs(immersive: bool) {
+    MODEL.with_borrow_mut(|m| {
+        if m.running {
+            m.record_inputs(immersive);
+        }
+    });
 }
 
 fn out_name<const N: usize>(name: &str) -> [c_char; N] {
@@ -124,6 +144,7 @@ impl Model {
         assert_eq!(f.environment_blend_mode, EnvironmentBlendMode::OPAQUE);
         self.ended += 1;
         if f.layer_count == 0 {
+            assert!(self.input.is_none(), "no inputs from another frame");
             self.blank += 1;
             return;
         }
@@ -182,10 +203,24 @@ impl Model {
         if stereo_screen && f.layer_count == 2 {
             self.paired += 1;
         }
-        if pad::aim().is_some() && pad::aim_left().is_some() {
-            self.hands += 1;
+        let read = self.input.take().expect("each submission has an input sample");
+        assert_eq!(read.frame, self.frame);
+        self.hands += u32::from(read.both);
+        self.pressed += u32::from(read.pressed);
+        self.aimed += u32::from(projected && read.aimed);
+        if read.at.elapsed() >= std::time::Duration::from_millis(100) {
+            // A delayed EndFrame must not keep a stale controller active.
+            assert!(pad::aim().is_none() && pad::aim_left().is_none());
+            self.slow_frames += 1;
         }
-        if projected && pad::aim().is_some() && pad::aim_left().is_some() {
+    }
+    fn record_inputs(&mut self, immersive: bool) {
+        assert_eq!(self.phase, 2);
+        assert!(self.input.is_none());
+        let at = std::time::Instant::now();
+        let both = pad::aim().is_some() && pad::aim_left().is_some();
+        let aimed = immersive && both;
+        if aimed {
             let p = [0., 0., 0.];
             let (right, _) = super::aim::hand_at(0, p, Some(p), None, 0.).expect("right pose");
             let (left, _) = super::aim::hand_at(1, p, Some(p), None, 0.).expect("left pose");
@@ -196,20 +231,17 @@ impl Model {
             super::set_live_hands(false);
             assert!(super::aim::ray(p, [0., 4., 0.]).is_none());
             super::set_live_hands(true);
-            self.aimed += 1;
         }
         let mut pad0 = darner_input::pad::PadState::default();
         pad0.buttons = darner_input::pad::B;
         let (merged, used) = super::controllers::input(pad0);
-        if used
+        let pressed = used
             && merged.buttons & (pad::buttons::A | pad::buttons::B) == (pad::buttons::A | pad::buttons::B)
             && merged.left_trigger == 0.25
             && merged.right_trigger == 0.75
             && merged.left_x == -0.5
-            && merged.right_y == 0.5
-        {
-            self.pressed += 1;
-        }
+            && merged.right_y == 0.5;
+        self.input = Some(InputFrame { frame: self.frame, at, both, aimed, pressed });
     }
 }
 
@@ -599,6 +631,8 @@ pub(in crate::render) fn exercise(g: &crate::render::testgpu::Gpu, p: &Picture, 
             assert_eq!(m.acquired,m.waited);
             assert_eq!(m.acquired,m.released);
             assert_eq!([m.frame,m.ended,m.synced,m.blank],[8,8,8,2]);
+            println!("KN_VR_INPUT sampled_before_draw=true expired_at_submit={}", m.slow_frames);
+            assert!(m.input.is_none());
             assert!(m.projection>=3 && m.hud>=1 && m.paired>=1 && m.hands>=4 && m.pressed>=4);
             assert!(m.aimed>=2);
             println!("KN_VR_HANDS projected_aim={} left_right_distance=0.48m trigger_off=true",m.aimed);

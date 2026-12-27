@@ -122,13 +122,15 @@ def main():
     test("vr-menu","kn_vr_controls_parity",ignored=True,env=xr,require=["ctrl_f11=live","reload=ok"])
     test("pose","kn_vr_pose_contract",ignored=True,env=xr,require=["recenter=once"])
     test("warp","kn_vr_present_queue",ignored=True,env=dict(xr,KNT_WARP_TEST="1"),
-         require=["KN_D3D_TEST WARP","cylinder_supported=false","cylinder_supported=true"])
+         require=["KN_D3D_TEST WARP","cylinder_supported=false","cylinder_supported=true",
+                  "KN_VR_INPUT sampled_before_draw=true","KN_VR_HANDS"])
     for mode in ("depth","hybrid","alternate","pairs"):
         env=dict(xr,KN_VR_STEREO=mode)
         test("camera-"+mode,"kn_vr_camera_roundtrip",ignored=True,env=env,require=["KN_VR_CAMERA"])
         for i in range(args.cycles):
             test(f"swap-{mode}-{i+1}","kn_vr_present_queue",ignored=True,env=env,
-                require=["KN_VR_HANDS","cylinder_supported=false","cylinder_supported=true",
+                require=["KN_VR_HANDS","KN_VR_INPUT sampled_before_draw=true",
+                "cylinder_supported=false","cylinder_supported=true",
                 "old_pixels_immutable=true","exit=true","misses=0","acquire/wait/release=9/9/9"]
                 +([] if mode=="depth" else ["KN_VR_PAIR"]))
     test("vr-uhd","kn_vr_present_uhd",ignored=True,env=xr,require=["real=8 separate=7 fg=0"])
