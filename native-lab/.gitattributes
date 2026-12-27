@@ -1,0 +1,5 @@
+# Stable overlay bytes (PowerShell sources retain their explicit UTF-8 BOM).
+*.ps1 text eol=lf
+*.rs text eol=lf
+*.py text eol=lf
+*.md text eol=lf

@@ -1,4 +1,4 @@
-# Kestrel-Next Portable Launcher
+﻿# Kestrel-Next Portable Launcher
 # Extracts and runs completely self-contained from its own directory (cache\, data\, logs\, mods\).
 
 [CmdletBinding()]
@@ -10,6 +10,8 @@ param(
     [switch]$SeriesS,
     [switch]$SeriesX,
     [switch]$DryRun,
+    [switch]$PrepareOnly,
+    [switch]$Classic,
     [switch]$Doctor,
     [switch]$NoRecomp,
     [switch]$GpuDebug,
@@ -114,6 +116,29 @@ if ((Split-Path -Leaf $RuntimeRoot) -ieq 'scripts' -and -not (Test-Path -Literal
     }
 }
 
+# v0.40: Windows Native is the default. Never retry a failed Native
+# launch on Classic: those engines deliberately use separate saves.
+if ($PrepareOnly -and ($Classic -or $Doctor -or $DryRun)) {
+    throw 'Use -PrepareOnly with Native, without -Classic, -Doctor or -DryRun.'
+}
+if (-not $Classic -and -not $Doctor) {
+    $fallback = if ($Vr -or $VrMode -or $VrStereo) { 'start-kestrel-classic-vr.cmd' } else { 'start-kestrel-classic.cmd' }
+    try {
+        $entry = Join-Path $PSScriptRoot 'start-kestrel-native.ps1'
+        if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) { throw 'Missing Native launcher. Extract the complete Windows ZIP.' }
+        & $entry -InstallRoot $RuntimeRoot -Options $PSBoundParameters -InitialLanguage $Language
+        exit 0
+    } catch {
+        Write-Host ("  Native: " + $_.Exception.Message) -ForegroundColor Red
+        Write-Host "  To switch to Classic, open $fallback. No automatic switch or save sync." -ForegroundColor Yellow
+        if ($Language -like 'zh*' -or (Get-UICulture).Name -like 'zh*') {
+            $msg = '原生版未能继续。未自动换版或同步存档。要改用经典版，请打开：'
+            Write-Host "  $msg $fallback" -ForegroundColor Yellow
+        }
+        exit 1
+    }
+}
+
 $BinDir           = Join-Path $RuntimeRoot 'bin'
 $ExePath          = Join-Path $BinDir 'kestrel-next.exe'
 $UpdateExe        = Join-Path $BinDir 'kestrel-next.update.exe'
@@ -135,7 +160,7 @@ $GameDirFile      = Join-Path $RuntimeRoot 'game_dir.txt'
 if ($StorySource) { throw 'External story profiles are retired. Use start-kestrel-next.cmd in your main folder.' }
 if ($StoryTools) { Write-Host '  [F10] The normal launcher now includes Cheats. Using data/, not story-data/.' }
 if (-not $Doctor -and -not $DryRun -and
-    (Get-Process -Name kestrel-next,game_scarlett_master -ErrorAction SilentlyContinue)) {
+    (Get-Process -Name kestrel-next,Kestrel-Native,game_scarlett_master -ErrorAction SilentlyContinue)) {
     throw 'Close the running game before opening the same save again.'
 }
 

@@ -4,7 +4,7 @@
 
 ## Play normally
 
-1. Start **`start-kestrel-next.cmd`**. Choose your game folder on first use. Play and use the tools on the same save in `data/`. No second launcher or restart is needed.
+1. Start **`start-kestrel-next.cmd`** for Windows Native or **`start-kestrel-classic.cmd`** for Classic. Both desktop launchers include the tools; you do not have to switch profiles or restart to use them.
 2. When you can control your character, close the game's pause menu and open **F10 → Cheats**. Left-click Category for the next group or right-click for the previous one. On the keyboard, press Enter, adjust with the arrow keys and press Enter to accept or Esc to cancel.
 3. Click or press Enter to toggle or run an action. For actions marked **Confirm**, click or press Enter a second time within three seconds. **Reset all cheats** stops active effects. It does not undo items, money, travel or progress already saved.
 
@@ -12,12 +12,17 @@
 
 - All effects start off, including extra aim assist. Browsing, changing a selection, marking a position, resetting or clicking a grant just once does not create a backup.
 - The first actual effect, including aim from Controls, waits for a verified copy of the latest **on-disk** saves and local game storage. Save in-game first to include recent progress. The F10 status changes from **Backing up** to **Save backed up**. Ordinary toggles and resets reuse this copy. Confirmed training changes get their own checkpoints.
-- If there is no committed save yet, save in-game and retry. If copying or checking fails, the request is not applied. Check disk space, write permissions and `logs/play-*.log`. Changing scenes or resetting while waiting can cancel a request.
-- To restore, **exit the game**. Keep a copy of your current `data/7952987A/`. Pick a completed timestamped folder in `save-backups/` with a `BLAKE3SUMS.txt` receipt. Move the current `saves/` and `storage/` aside and copy both from that backup's `7952987A/` into `data/7952987A/`. Do not merge versions. Leave `settings.ini` and custom controls alone. Ignore unfinished `.partial` folders.
+- If there is no committed save yet, save in-game and retry. If copying or checking fails, the request is not applied. Check disk space, write permissions and the corresponding log below. Changing scenes or resetting while waiting can cancel a request.
+- To restore, **exit the game** and choose the correct row below. Back up that progress folder first. Pick a complete timestamped backup with a `BLAKE3SUMS.txt` receipt; ignore `.partial` directories. Move the current `saves/` and `storage/` aside, then copy both from the backup’s `7952987A/` to the matching progress folder. Do not merge different versions. Leave `settings.ini` and custom bindings alone.
 
 ### Upgrading from separate profiles
 
-The launcher keeps using `data/`. It never guesses which playthrough is newer or overwrites the old `story-data/`. If you want to continue a separate playthrough instead, exit first, back up both folders, then use the restore steps above with `story-data/7952987A/` as the source. The old `01-Story.cmd` is no longer needed.
+| Desktop launcher | Progress | Backups | Logs |
+| --- | --- | --- | --- |
+| Native (default) | `native/data/7952987A/` | `native/save-backups/` | `native/logs/*-Desktop-play.log` |
+| Classic | `data/7952987A/` | `save-backups/` | `logs/play-*.log` |
+
+Each Native profile copies and checks `saves/` and `storage/` from this installation’s `data/7952987A/` only if the destination title directory does not yet exist. Native VR uses `native/vr-data/` without story tools. The three saves progress independently. Legacy `story-data/` is not imported automatically. To restore it, exit, back up both folders and follow the steps above.
 
 ## Extra aim assist (experimental)
 
@@ -59,8 +64,7 @@ Manually save in offline free play. Open **F10 → Cheats → 3/9 Player → Tra
 
 ## Troubleshooting
 
-- On desktop, the supported game and Bink versions use synchronous video decoding by default. Movies still play, but CPU time can rise during playback. Use `start-kestrel-next.cmd -NativeVideo` for the original scheduling for one launch, keeping the same save and settings. VR always keeps native scheduling.
-
-- The supported desktop launcher validates the packaged ViceHook 0.15.0 SDK at startup. VR, Doctor and new benchmark launches do not use the story tools. Run `start-kestrel-next.cmd -NoStoryTools` to skip the SDK without switching saves.
-- Extra DLL/ASI mods in the normal mod locations take precedence. Missing or altered components, unexpected files in `story-tools/` and unsupported builds disable the tools rather than blocking normal play. Keep the packaged SDK and its own logs separate from other mods.
-- `start-kestrel-next.cmd -DryRun` checks binding and eligible SDK exports without starting gameplay, loading the SDK or taking a backup. Check `logs/play-*.log` for `story: SDK script ready`, `story: gameplay ready` or `story: verified pre-effect save backup`. See [third-party notices](THIRD-PARTY-NOTICES.md) and [licenses](licenses/vicehook/).
+- Native validates `native/story-tools/` and only enables the bundled ViceHook 0.15.0 SDK. For missing or changed components, extract a fresh ZIP or run `start-kestrel-next.cmd -NoStoryTools` to skip the SDK on the same Native desktop save. VR, Doctor and benchmark launches exclude the tools.
+- On first use `-DryRun` checks the release, GPU and game build. `-PrepareOnly` prepares local files and checks 79 menu entries and 14 SDK exports without playing, loading the SDK or triggering a tool backup. Later dry runs also check the prepared profile. These offscreen checks are not in-game acceptance.
+- Classic retains the original mod priority and synchronous video compatibility settings. Use `start-kestrel-classic.cmd -NativeVideo` for one launch with the original video scheduling, or `-NoStoryTools` to opt out of tools.
+- Look for `story: SDK script ready`, `story: gameplay ready` and `story: verified pre-effect save backup` in the corresponding log. See [third-party notices](THIRD-PARTY-NOTICES.md) and [licenses](licenses/vicehook/).

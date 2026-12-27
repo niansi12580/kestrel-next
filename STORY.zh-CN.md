@@ -4,7 +4,7 @@
 
 ## 直接玩，不用换入口
 
-1. 双击 **`start-kestrel-next.cmd`**，首次启动选择游戏目录。正常玩和开作弊都使用 `data/` 里的同一份进度，不用重启。
+1. 双击 **`start-kestrel-next.cmd`** 使用 Windows Native。想继续经典版则用 **`start-kestrel-classic.cmd`**。两边的桌面入口都提供单机工具，不需要为此切换存档或重启。
 2. 进入能操控角色的场景，关闭游戏自己的暂停菜单，按 **F10 → 作弊**。左键点「功能分类」切到下一组，右键上一组。键盘可按 Enter 进入选择，方向键调整，Enter 确认，Esc 取消。
 3. 点击或按 Enter 开关功能、执行动作。标有「需确认」的操作要在 3 秒内再次点击或按 Enter。「关闭全部作弊」会停用持续效果，但不会撤销已经保存的物品、金钱、传送或任务进度。
 
@@ -12,12 +12,17 @@
 
 - 每次启动默认全关，包括增强辅助瞄准。只浏览菜单、选择物品、记录位置、重置或只点一次领取，不会创建备份。
 - 本次启动第一次真正使用功能时（包括从「控制」页调高辅助瞄准），程序会先备份**最近已经写入磁盘的存档**和游戏本地存储，校验成功才生效。想保留刚完成的进度，请先在游戏内保存。F10 会显示「备份中」和「已备份」。普通效果再次开关或重置不会重复备份。训练页的确认操作单独备份，详见下文。
-- 没有有效存档时，先在游戏内存档再试。备份或校验失败时操作不会生效，请检查磁盘空间、写入权限和 `logs/play-*.log`。等待期间切换角色、场景或重置可能取消操作。
-- **回档**：先退出游戏，另存一份现有 `data/7952987A/`。在 `save-backups/` 下按时间选一份含 `BLAKE3SUMS.txt` 的完整备份，忽略 `.partial` 临时目录。将当前的 `saves/` 和 `storage/` 移到别处，再将备份的 `7952987A/` 里的这两个文件夹整份复制到 `data/7952987A/`。不要合并不同版本，不用替换画质文件 `settings.ini` 或自定义键位。
+- 没有有效存档时，先在游戏内存档再试。备份或校验失败时操作不会生效，请检查磁盘空间、写入权限和 对应版本的日志。等待期间切换角色、场景或重置可能取消操作。
+- **回档**：先退出游戏，确认下表中的版本。另存当前进度目录，在对应备份目录中选择含 `BLAKE3SUMS.txt` 的完整时间戳备份，忽略 `.partial`。将现有 `saves/`、`storage/` 移到别处，再把备份 `7952987A/` 里的这两个文件夹整份复制到进度目录。不要混合不同版本，画质文件 `settings.ini` 和键位无需替换。
 
 ## 从旧版升级
 
-默认继续使用普通进度 `data/`，不会自行判断哪份更新，也不覆盖旧的 `story-data/`。如果想继续旧单机版的进度，请先退出并备份这两份目录，再按上面的回档步骤操作，来源改为 `story-data/7952987A/`。旧的 `01-Story.cmd` 不再需要。
+| 桌面入口 | 进度目录 | 备份目录 | 日志 |
+| --- | --- | --- | --- |
+| Native（默认） | `native/data/7952987A/` | `native/save-backups/` | `native/logs/*-Desktop-play.log` |
+| 经典版 | `data/7952987A/` | `save-backups/` | `logs/play-*.log` |
+
+首次准备 Native 桌面或 VR 时，只有目标进度目录不存在，才会从当前安装的 `data/7952987A/` 复制并校验 `saves/` 与 `storage/`。VR 的进度在 `native/vr-data/`，不开单机工具。三份进度之后独立保存。旧的 `story-data/` 不会被自动导入；如需手动恢复，先退出并备份两边，再用上面的回档步骤。
 
 ## 辅助瞄准（试验功能）
 
@@ -61,8 +66,7 @@
 
 ## 诊断
 
-- 桌面版在游戏和 Bink 版本匹配时默认使用同步视频解码。视频仍播放，播放时可能增加 CPU 耗时。若需要对照，运行 `start-kestrel-next.cmd -NativeVideo`，只在这次启动用原视频调度；不改变存档位置或其他选项。VR 保持原调度。
-
-- 普通桌面启动时会核对并加载原版 ViceHook 0.15.0 组件。VR、体检和从跑分脚本新启动的游戏不加载该组件。使用 `start-kestrel-next.cmd -NoStoryTools` 可跳过组件，仍使用相同的主存档。
-- 如果原模组位置含 DLL/ASI，优先保留原模组。组件缺失、被改动、`story-tools/` 内多出其他文件或游戏版本不支持时，停用内置工具，仍可正常启动。
-- `start-kestrel-next.cmd -DryRun` 只做绑定和适用的组件检查，不进游戏、不加载组件、不创建存档备份。可在 `logs/play-*.log` 中查找 `story: SDK script ready`、`story: gameplay ready` 和 `story: verified pre-effect save backup`。组件许可见 [第三方声明](THIRD-PARTY-NOTICES.md) 和 [licenses/vicehook](licenses/vicehook/)。
+- Native 正常启动会校验 `native/story-tools/`，只启用随附的 ViceHook 0.15.0 组件。组件缺失或校验不符时，重新完整解压，或使用 `start-kestrel-next.cmd -NoStoryTools` 跳过工具，仍使用相同的 Native 桌面进度。VR、体检和跑分入口不启用单机工具。
+- 首次 `-DryRun` 可检查发行文件、显卡与游戏版本；`-PrepareOnly` 准备本机资源并核对 79 个菜单项及 14 个 SDK 导出，不进入游戏、不加载 SDK、不触发工具备份。之后 `-DryRun` 也会核对已准备的配置。离屏测试不等于角色实机验收。
+- 经典版保留原有模组优先级和同步视频兼容设置。仅在经典版用 `start-kestrel-classic.cmd -NativeVideo` 对照原视频调度，或加 `-NoStoryTools` 禁用单机工具。
+- 在对应日志中查找 `story: SDK script ready`、`story: gameplay ready` 和 `story: verified pre-effect save backup`。组件许可见 [第三方声明](THIRD-PARTY-NOTICES.md) 和 [licenses/vicehook](licenses/vicehook/)。
