@@ -74,9 +74,22 @@ Push-Location $Src
 try {
     python -B -X utf8 test_lab.py -v
     python -B -X utf8 -m unittest port.test_windows
+    foreach ($ps in 'powershell.exe','pwsh.exe') {
+        $scratch = Join-Path $Build ("tmp\keys-" + [guid]::NewGuid().ToString('N'))
+        & $ps -NoProfile -File ..\scripts\test-native-input-profile.ps1 -OutputDirectory $scratch
+        if ($LASTEXITCODE) { throw "Keyboard profile test failed: $ps" }
+    }
     python -B -X utf8 -m port.distribute $Build "$Build\classic\release\kestrel-next.exe" $Previous "$Build\distribution"
 } finally { Pop-Location }
 ```
+
+The v0.40.0 keyboard reissue uses `port/kbm.py` in the Windows release overlay.
+The desktop-only tests exercise the original automatic stick detector, wheel
+handoff, driver combinations, pressure dial and multilingual F10 controls.
+The ZIP includes templates under `native/defaults/`, never live INIs. To check
+an in-place update, use a separate prepared copy of the first release. Verify
+that `-PrepareOnly` reports `reusing both` and `Kestrel keyboard v1`, custom
+files stay unchanged and subsequent launches leave the new profile alone.
 
 Extract the ZIP to a new writable folder. The four launchers are listed in
 [the README](../README.md). Use `-DryRun` first and `-PrepareOnly` for the

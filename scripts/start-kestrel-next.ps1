@@ -154,6 +154,14 @@ $ModsDir          = Join-Path $RuntimeRoot 'mods'
 $ControlsIni      = Join-Path $RuntimeRoot 'controls.ini'
 $GameDirFile      = Join-Path $RuntimeRoot 'game_dir.txt'
 
+# Keep this file OUT of the ZIP root. Updating an existing extraction must
+# never overwrite a player's Classic controls before Native can import them.
+$DefaultControls  = Join-Path $RuntimeRoot 'native\defaults\controls.ini'
+if (-not $Doctor -and -not $DryRun -and !(Test-Path -LiteralPath $ControlsIni) -and
+    (Test-Path -LiteralPath $DefaultControls -PathType Leaf)) {
+    [IO.File]::Copy($DefaultControls,$ControlsIni,$false)
+}
+
 # Accept the previous in-place shortcut without ever forking a second save.
 # An external source belongs to another installation; do not guess which
 # playthrough to import or start a new one there.

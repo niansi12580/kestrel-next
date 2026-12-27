@@ -11,11 +11,17 @@ pwsh -NoProfile -File .\Build-Backend.ps1 -Build $Build -WindowsRelease -Kind pa
 pwsh -NoProfile -File .\Build-Backend.ps1 -Build $Build -WindowsRelease -Kind native
 python -B -X utf8 test_lab.py -v
 python -B -X utf8 -m unittest port.test_windows
+foreach ($ps in 'powershell.exe','pwsh.exe') {
+    $scratch = Join-Path $Build ("tmp\keys-" + [guid]::NewGuid().ToString('N'))
+    & $ps -NoProfile -File ..\scripts\test-native-input-profile.ps1 -OutputDirectory $scratch
+    if ($LASTEXITCODE) { throw "Keyboard profile test failed: $ps" }
+}
 # $Classic 是本次从源码编出的经典版，$Previous 是下文指定的 v0.30.2 官方 ZIP。
 python -B -X utf8 -m port.distribute $Build $Classic $Previous "$Build\distribution"
 ```
 
 - 每条命令都需成功后再继续。发行包只从固定哈希的旧版压缩包取未改变的可分发组件和经典版替换着色器。程序、面板、脚本、默认键位、声明均来自固定源码和本次构建。打包不读取玩家目录。
+- 同版本键鼠修订由 `port/kbm.py` 接入 Windows 发行覆盖层。离屏测试包含原生右摇杆自动识别、滚轮交还、驾驶组合、F5 调压和 F10 三语言控制页。只打包 `native/defaults/` 模板。另取一份已准备好的首版测试副本，覆盖解压后运行 `-PrepareOnly`：核对 `reusing both`、`Kestrel keyboard v1`，检查改键不被覆盖，第二次启动不重复导入。
 - 另建测试目录，执行 `-WindowsRelease -Kind test-compile`，再运行 `python -B -X utf8 -m port.verify $TestBuild $Lab --windows-release --cycles 3`。这里的 `$Lab` 是已隔离的旧 A/B 实验目录。若在同一个目录验收，发布前务必再用 `-WindowsRelease -Kind native` 恢复发行覆盖层。
 - 在新的解压目录对普通和 VR 两个入口分别执行 `-DryRun` 和 `-PrepareOnly`，复查二次准备缓存命中。VR 的预检不启动 OpenXR 会话。没有经典版管线描述表时先预编译计算管线，其余绘制状态在游玩时由 Native 记录。不能分发生成的游戏程序、渲染包、管线、日志或个人进度。
 
